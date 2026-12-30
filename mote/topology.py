@@ -134,16 +134,17 @@ class DualChannelLanQoSSpec:
 
 @dataclass(frozen=True)
 class Phase1LiveHardwareScan:
-    """Exact verified Phase-1 live hardware envelope measured December 30, 2026."""
+    """Verified Phase-1 installed hardware capacity envelope (PC #1 + PC #2)."""
 
     node1_os_ram_gib: float = 58.71
     node2_os_ram_gib: float = 60.67
     node1_usable_vram_gib: float = 23.58
     node2_usable_vram_gib: float = 24.00
-    node1_free_nvme_gib: float = 551.0
-    node2_free_ext4_gib: float = 1869.0  # 469 GiB root SSD + 1.4 TiB NVMe
+    node1_nvme_tb: float = 2.0
+    node2_nvme_tb: float = 2.0
+    node1_nvme_formatted_gib: float = 1863.0  # 2 TB Samsung 9100 PRO (~1.82 TiB formatted)
+    node2_nvme_formatted_gib: float = 1863.0  # 2 TB Samsung 9100 PRO (~1.82 TiB formatted)
     switch_rtt_avg_ms: float = 0.215
-    node1_disk_quota_gib: float = 160.0
     node1_has_avx512: bool = True
     node2_has_avx512: bool = False
 
@@ -156,16 +157,28 @@ class Phase1LiveHardwareScan:
         return self.node1_usable_vram_gib + self.node2_usable_vram_gib
 
     @property
-    def total_free_ext4_gib(self) -> float:
-        return self.node1_free_nvme_gib + self.node2_free_ext4_gib
+    def total_nvme_tb(self) -> float:
+        return self.node1_nvme_tb + self.node2_nvme_tb
+
+    @property
+    def total_nvme_formatted_gib(self) -> float:
+        return self.node1_nvme_formatted_gib + self.node2_nvme_formatted_gib
+
+    @property
+    def max_nvme_rich_neurons_32b(self) -> int:
+        return int(self.total_nvme_formatted_gib * BYTES_PER_GIB) // 32
+
+    @property
+    def max_nvme_quiescent_neurons_10b(self) -> int:
+        return int(self.total_nvme_formatted_gib * BYTES_PER_GIB) // 10
 
     @staticmethod
     def usable_hot_vram_bytes(
-        free_vram_bytes: int,
+        vram_capacity_bytes: int,
         reserve_bytes: int = 1_073_741_824,
     ) -> int:
-        """Compute safe co-tenant hot VRAM pool ceiling leaving reserve headroom."""
-        return max(0, int(free_vram_bytes) - int(reserve_bytes))
+        """Compute safe hot VRAM pool ceiling leaving CUDA/L2/runtime headroom."""
+        return max(0, int(vram_capacity_bytes) - int(reserve_bytes))
 
 
 @dataclass(frozen=True)

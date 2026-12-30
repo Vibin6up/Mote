@@ -12,20 +12,20 @@ This blueprint turns those bricks into **Tori's complete, interconnected, growin
 
 ## 1. Dedicated Phase-1 Silicon Budget & Bilateral Split (`PC #1` <-> `PC #2`)
 
-When Tori runs dedicated (`Hermes` / `qwen4` stopped on PC #2), our two hooked-up workstations provide **`~47.1 GiB` usable GDDR6X VRAM + `~105+ GiB` free DDR5/DDR4 RAM + `2.36 TiB` free `ext4` NVMe/SSD**:
+When Tori runs dedicated on our two hooked-up workstations, Phase 1 provides **`47.58 GiB` usable GDDR6X VRAM (`48 GiB` nominal) + `119.38 GiB` OS-visible DDR5/DDR4 RAM + `4.0 TB` (`3.64 TiB`) `Samsung SSD 9100 PRO` NVMe capacity** (paired with `1 TB` SATA SSDs for OS/general offload):
 
 | Resource | PC #1 (`node1_primary` · `9950X` `AVX-512` + `RTX 3090` **Gen4 ×16**) | PC #2 (`node2_companion` · `1950X` **`AVX2/FMA`** + `RTX 3090` **Gen3 ×16**) | Combined Phase-1 Dedicated Total |
 | :--- | :---: | :---: | :---: |
 | **Hot VRAM Slot Pool (`8,192 B` / Mote)** | `20.0 GiB` → `2,621,440` hot Motes (**`0.671B` neurons**) | `20.0 GiB` → `2,621,440` hot Motes (**`0.671B` neurons**) | **`40.0 GiB` (`1.342B` hot VRAM neurons)** |
 | **Warm RAM Slab (`2,560 B` / Mote)** | `44.0 GiB` DDR5 → `18,454,937` Motes (**`4.724B` neurons**) | `48.0 GiB` DDR4 → `20,132,659` Motes (**`5.154B` neurons**) | **`92.0 GiB` (`9.878B` warm RAM neurons)** |
-| **Cold NVMe Cartridges (`PBKC`)** | `<= 160 GiB` local quota (`551 GiB` free on `/`) | **`1.4 TiB` free** `Samsung 9100 PRO` NVMe | **`1.56 TiB` usable** (fits `17.08B` `< 15%`!) |
+| **Cold NVMe Cartridges (`PBKC`)** | **`2 TB` (`1.82 TiB`) `Samsung 9100 PRO` NVMe** (`H_L` cartridges, up to `62.5B` rich / `200B` quiescent) | **`2 TB` (`1.82 TiB`) `Samsung 9100 PRO` NVMe** (`H_R` cartridges & CoW shadow dream extents, up to `62.5B` rich / `200B` quiescent) | **`4.0 TB` (`3.64 TiB`) NVMe** (up to `~125B` rich / `~400B` quiescent; `17.08B` `< 14%` rich!) |
 | **Primary Brain Role** | **Left Hemisphere `H_L` (`d_L = 5/64`)**, fast `25 ms` gamma language/phonemic/causal focus, PipeWire `24 kHz` duplex audio + `22 ms` sidetone, USB webcam `V4L2` `SC` fovea, `12`-DOF Kelly–Lochbaum vocal tract, `25M` Left Motor Seed, master `40 Hz` `CallosumSeqLock` | **Right Hemisphere `H_R` (`d_R = 0.0`)**, slow `200 ms` theta prosodic/spatial/face-voice `EntityID`/perspective-sheaf focus (`8×` lower churn suited to PCIe Gen3 ×16), `25M` Right Motor Seed (`50M` total), async **`ShadowDreamVerifierNode`** | **All `8/8` brain subsystems live (`11.22B` live silicon, scaling to `17.08B` w/ NVMe backing)** |
 
 ### Safety Guards Built into Allocation
-- **Dynamic VRAM Probing:** Always query `torch.cuda.mem_get_info(0)` via `Phase1LiveHardwareScan.usable_hot_vram_bytes()` at boot so PC #2 drops cleanly to `~1.7 GiB` hot VRAM if a co-tenant job is ever active, and expands automatically to `20.0 GiB` when dedicated.
+- **Dynamic VRAM Probing:** Always query `torch.cuda.mem_get_info(0)` via `Phase1LiveHardwareScan.usable_hot_vram_bytes()` at boot, reserving CUDA/L2/overlay headroom to expose `20.0 GiB` hot VRAM per `RTX 3090` while degrading gracefully if a card is shared.
 - **CPU ISA Guard:** PC #1 CPU workers may use `AVX-512F/BW`; PC #2 (`1950X`) CPU workers stay strictly **`AVX2 + FMA`** (zero `AVX-512` instructions).
 - **Prebuilt `SM_86` Kernel:** Compile `mote_column_moe_sm86.so` on PC #1 (`nvcc V13.5.79`) and ship the `.so` binary directly to PC #2 (no global `nvcc` required on PC #2).
-- **Disk Quota Guard on PC #1:** Enforce `node1_disk_quota_gib <= 160.0` so PC #1's root `/` partition always keeps `>= 390 GiB` free headroom.
+- **Symmetric `2 TB + 2 TB` NVMe Striping:** Stripe `H_L` cartridges on PC #1's `2 TB` `Samsung 9100 PRO` NVMe and `H_R` cartridges + CoW shadow dream extents on PC #2's `2 TB` `Samsung 9100 PRO` NVMe (`1 TB` SATA SSDs handle OS/general offload).
 
 ### Dual-Cable `2 × 1 Gbps` Physical Wire Mapping
 | Channel | Physical Cable & IPs | Traffic Class | Rate Cap & Latency |
@@ -166,7 +166,7 @@ Replaces `growth.py`'s prototype Python `dict` with production flat binary slabs
 - **GPU Page Table:** `int32` table `global_mote_id -> hot_vram_slot` (`-1` = warm RAM / cold NVMe).
 - **Warm RAM Slabs:** Contiguous `uint8` array `(N_warm, 2560)` (`mmap` / pinned) holding resting `int8x4` spinors + `128 B` header + `1,408 B` `NF4` chord weights (`AVX-512` copy on PC #1; `AVX2` on PC #2).
 - **Async Prefetch Stream:** Dedicated non-blocking `cudaMemcpyAsync` stream honoring `tau_dwell >= 10` ticks (`0` sync stalls on the `40 Hz` awake tick).
-- **Cold NVMe Cartridges (`0600`):** `2 MiB`-aligned read-only awake extents under `.mote_state/` (`<= 160 GiB` quota on PC #1; spillovers on PC #2's `1.4 TiB` NVMe).
+- **Cold NVMe Cartridges (`0600`):** `2 MiB`-aligned read-only awake extents under `.mote_state/` striped symmetrically across the `2 TB` `Samsung 9100 PRO` NVMe in each PC (`4.0 TB` / `3.64 TiB` total pool: up to `~125B` rich `32 B/n` or `~400B` quiescent `10 B/n` neurons).
 - **Full Brain Checkpoint Save / Resume:** Atomic double-buffered Merkle superblock saving `64`-area white-matter state, `PKM` codebooks, `VRAM + RAM` column slabs, `ObliqueNullspaceHolon`, `EntityHolonRegistry`, `RRNS` clock, and homeostat state — allowing Tori to power off cleanly and resume days later with wall-clock gap continuity.
 
 ---
