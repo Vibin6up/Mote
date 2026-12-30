@@ -54,6 +54,7 @@ class DifferentiableVocalTract12DOF:
     Driven exclusively by `CANONICAL_VOCAL_TRACT_12DOF` normalized in `[-1, 1]`. Zero external
     hardcoded TTS engines. Supports live backend upgrades across:
       - `waveguide_1d_v1`
+      - `kelly_lochbaum_1d_v2`
       - `aero_acoustic_2d_v2`
       - `human_fidelity_3d_v3`
     """
@@ -77,6 +78,13 @@ class DifferentiableVocalTract12DOF:
         self._t_grid = torch.arange(self.frame_samples, dtype=torch.float32) / float(self.sample_rate_hz)
         self._k_harm = torch.arange(1, self.n_harmonics + 1, dtype=torch.float32).unsqueeze(1)
         self._noise_gen = torch.Generator(device="cpu").manual_seed(seed)
+        from mote.vocal_waveguide import KellyLochbaumVocalWaveguide12DOF
+
+        self._kelly_lochbaum = KellyLochbaumVocalWaveguide12DOF(
+            sample_rate_hz=self.sample_rate_hz,
+            tick_dt=self.tick_dt,
+            seed=seed,
+        )
 
     def upgrade_backend(self, new_backend: str) -> str:
         """Hot-swap acoustic renderer underneath the invariant 12-DOF articulatory bus."""
@@ -130,7 +138,12 @@ class DifferentiableVocalTract12DOF:
     ) -> Tensor:
         """Render a continuous-phase 24 kHz frame (`frame_samples`, float32). Silent if `not g_spk`."""
         if not g_spk:
+            if self.active_backend == "kelly_lochbaum_1d_v2":
+                return self._kelly_lochbaum.synthesize_frame(u_art, g_spk=False, lombard_boost=lombard_boost)
             return torch.zeros((self.frame_samples,), dtype=torch.float32)
+
+        if self.active_backend == "kelly_lochbaum_1d_v2":
+            return self._kelly_lochbaum.synthesize_frame(u_art, g_spk=True, lombard_boost=lombard_boost)
 
         f0, p_sub, voicing, breath, f1, f2, f3, g_nasal, tt_c, _ = self._decode_physiology(
             u_art, lombard_boost=lombard_boost

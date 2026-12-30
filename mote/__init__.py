@@ -104,6 +104,34 @@ from mote.slab_pager import (
     pack_mote_batch_to_2560b,
     unpack_mote_batch_from_2560b,
 )
+from mote.live_devices import (
+    DeviceProbeReport,
+    LightweightNLMSAEC,
+    PipeWireDuplexAudioAdapter,
+    V4L2CameraAdapter,
+    probe_phase1_io_devices,
+    run_live_device_selftest,
+)
+from mote.observatory import (
+    AreaTelemetryEntry,
+    ObservatorySnapshot,
+    ToriBrainObservatory,
+    run_neonatal_to_first_words_smoke_benchmark,
+)
+from mote.phase1_cluster import (
+    ClusterTickSummary,
+    Phase1BilateralClusterRunner,
+    Phase1ClusterConfig,
+    RightHemisphereCompanionService,
+)
+from mote.vocal_waveguide import (
+    CANONICAL_PHONEME_GESTURES_12DOF,
+    BabbleStepResult,
+    CoarticulationMassSpringFilter,
+    KellyLochbaumVocalWaveguide12DOF,
+    VocalBabblingCurriculum,
+    compute_area_function_16,
+)
 from mote.tori import (
     GODIVACompetitiveQueue,
     LismanIdiartThetaGammaWM,
@@ -122,28 +150,48 @@ from mote.topology import (
     WorkstationNodeSpec,
 )
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "__version__",
     "AREA_INDEX_BY_NAME",
+    "AreaTelemetryEntry",
     "AuditoryTickOutput",
     "BRAIN_SUBSYSTEM_ARCHITECTURE",
+    "BabbleStepResult",
     "BrainCheckpointManager",
     "CANONICAL_64_AREAS",
+    "CANONICAL_PHONEME_GESTURES_12DOF",
     "COLD_EXTENT_HEADER_BYTES",
+    "ClusterTickSummary",
+    "CoarticulationMassSpringFilter",
     "CorticalAreaSpec",
     "CorticalPredictiveDictionarySuite",
+    "DeviceProbeReport",
     "InterArealTractPlasticity",
+    "KellyLochbaumVocalWaveguide12DOF",
+    "LightweightNLMSAEC",
     "LocalPredictiveCodingDictionary",
     "MOTES_PER_COLD_EXTENT",
     "MOTOR_SEED_AREA_IDS",
     "MultiTierSlabPager",
+    "ObservatorySnapshot",
+    "Phase1BilateralClusterRunner",
+    "Phase1ClusterConfig",
+    "PipeWireDuplexAudioAdapter",
     "PostMitosisPKMSpecializer",
+    "RightHemisphereCompanionService",
+    "ToriBrainObservatory",
+    "V4L2CameraAdapter",
+    "VocalBabblingCurriculum",
     "WHITE_MATTER_TOTAL_BYTES",
     "WhiteMatterConnectome64",
+    "compute_area_function_16",
     "detect_host_simd_isa",
     "pack_mote_batch_to_2560b",
+    "probe_phase1_io_devices",
+    "run_live_device_selftest",
+    "run_neonatal_to_first_words_smoke_benchmark",
     "unpack_mote_batch_from_2560b",
     "zero_sfu_rational_shunt",
     "BlindEvalProbe",

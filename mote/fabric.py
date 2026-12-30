@@ -168,10 +168,12 @@ class DualSocketWhiteMatterFabric:
         self,
         *,
         host: str = "127.0.0.1",
+        ch1_host: Optional[str] = None,
         ch1_cap_mb_s: float = 350.0,
         min_dwell_ticks: int = 10,
     ) -> None:
         self.host = host
+        self.ch1_host = ch1_host or host
         self.dwell = ThalamicDwellTracker(min_dwell_ticks=min_dwell_ticks)
         self.pacer = TokenBucketPacer(rate_bytes_per_sec=ch1_cap_mb_s * 1_000_000.0)
         self.stats = FabricStats()
@@ -208,7 +210,7 @@ class DualSocketWhiteMatterFabric:
 
         s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s1.bind((self.host, 0))
+        s1.bind((self.ch1_host, 0))
         s1.listen(2)
 
         self._srv0, self._srv1 = s0, s1
@@ -229,7 +231,7 @@ class DualSocketWhiteMatterFabric:
         c0 = socket.create_connection((self.host, port0), timeout=timeout)
         try:
             _tune_wave_socket(c0)
-            c1 = socket.create_connection((self.host, port1), timeout=timeout)
+            c1 = socket.create_connection((self.ch1_host, port1), timeout=timeout)
         except OSError:
             c0.close()
             raise

@@ -87,6 +87,7 @@ class VocalTractPlantSpec:
     active_backend: str = "waveguide_1d_v1"
     supported_backends: Tuple[str, ...] = (
         "waveguide_1d_v1",
+        "kelly_lochbaum_1d_v2",
         "aero_acoustic_2d_v2",
         "human_fidelity_3d_v3",
     )
