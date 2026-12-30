@@ -1,0 +1,405 @@
+# Copyright 2026 Michael Rainwater
+# Licensed under the Apache License, Version 2.0
+"""Gyrencephalic k->2k mitotic budding, real 128B hibernate/wake & 3-timescale criticality."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import torch
+from torch import Tensor
+
+from mote.column_spec import (
+    ToriSeedConfig,
+    compute_learning_progress_curiosity,
+    turrigiano_scale_step,
+)
+from mote.nf4 import AwakePlasticityOverlay, bud_nf4_zero_shock, unpack_mote_taps_nf4_u32
+from mote.pkm_router import (
+    ProductKeyThalamicRouter,
+    deflate_mote_to_quiescent_2560b,
+    inflate_quiescent_2560b_psi,
+    pack_mote_header_128b,
+    unpack_mote_header_128b,
+)
+
+
+def estimate_branching_ratio_mr(activity_trace: Tensor, max_lag: int = 4) -> float:
+    """Subsampling-invariant multistep-regression branching ratio estimator (Wilting & Priesemann 2018)."""
+    a = activity_trace.detach().float().reshape(-1)
+    if a.numel() < max_lag + 8:
+        return 0.99
+    mu = a.mean()
+    centered = a - mu
+    var = float((centered * centered).mean().item())
+    if var < 1e-10:
+        return 0.0
+
+    lags: List[float] = []
+    log_rs: List[float] = []
+    raw_rs: List[float] = []
+    for k in range(1, max_lag + 1):
+        cov = float((centered[:-k] * centered[k:]).mean().item())
+        rk = cov / var
+        if rk > 1e-4:
+            lags.append(float(k))
+            log_rs.append(math.log(rk))
+            raw_rs.append(rk)
+    if len(lags) == 0:
+        return 0.0
+    if len(lags) == 1:
+        # Honest single-lag exponential decay (NEVER falsely reports 0.99!)
+        return float(max(0.0, min(1.2, raw_rs[0] ** (1.0 / lags[0]))))
+
+    mx = sum(lags) / len(lags)
+    my = sum(log_rs) / len(log_rs)
+    num = sum((x - mx) * (y - my) for x, y in zip(lags, log_rs))
+    den = sum((x - mx) ** 2 for x in lags)
+    if den < 1e-9:
+        return float(max(0.0, min(1.2, raw_rs[0] ** (1.0 / lags[0]))))
+    slope = max(-2.0, min(0.2, num / den))
+    return float(math.exp(slope))
+
+
+@dataclass
+class MoteLifecycleRecord:
+    col_id: int
+    generation: int = 0
+    age_ticks: int = 0
+    last_routed_tick: int = 0
+    err_ema_slow: float = 0.0
+    err_ema_fast: float = 0.0
+    phi_ema: float = 0.35
+    is_awake: bool = True
+    is_neonatal_core: bool = False
+    sst_lateral_decorr: float = 0.0
+
+
+@dataclass(frozen=True)
+class GrowthTickReport:
+    mitotic_splits: int
+    hibernated_count: int
+    awake_count: int
+    quiescent_count: int
+    total_motes: int
+    estimated_sigma: float
+    exc_gain: float
+
+
+class GyrencephalicGrowthController:
+    """Manages LP-gated zero-shock readout budding, lossless 128B hibernate/wake & criticality."""
+
+    def __init__(
+        self,
+        *,
+        max_awake_motes: int = 10_000,
+        err_threshold: float = 0.25,
+        lp_threshold: float = 0.015,
+        mature_age_ticks: int = 4,
+        omega_bounds: Tuple[float, float] = (0.5, 2.0),
+        freq_break: float = 0.035,
+        sigma_target: Tuple[float, float] = (0.98, 0.998),
+        cfg: Optional[ToriSeedConfig] = None,
+    ) -> None:
+        self.cfg = cfg or ToriSeedConfig()
+        self.max_awake_motes = int(max_awake_motes)
+        self.err_threshold = float(err_threshold)
+        self.lp_threshold = float(lp_threshold)
+        self.mature_age_ticks = int(mature_age_ticks)
+        self.omega_bounds = omega_bounds
+        self.freq_break = float(freq_break)
+        self.sigma_target = sigma_target
+
+        self.records: Dict[int, MoteLifecycleRecord] = {}
+        self.quiescent_blobs: Dict[int, bytes] = {}
+        self.exc_gain: float = 1.0  # Direct excitatory coupling gain (coupled to j_scale / TRN)
+        self.splits_total: int = 0
+        self.hibernated_total: int = 0
+        self.woken_total: int = 0
+        self._activity_hist: List[float] = []
+        self._free_awake_slots: List[int] = []
+        self._next_col_id: int = 0
+        self.tick: int = 0
+
+    def register_neonatal_seed(self, n_motes: int) -> None:
+        for cid in range(n_motes):
+            self.records[cid] = MoteLifecycleRecord(
+                col_id=cid,
+                generation=0,
+                age_ticks=self.mature_age_ticks,
+                last_routed_tick=0,
+                is_awake=True,
+                is_neonatal_core=True,
+            )
+        self._next_col_id = max(self._next_col_id, n_motes)
+
+    @property
+    def awake_count(self) -> int:
+        return sum(1 for r in self.records.values() if r.is_awake)
+
+    @property
+    def quiescent_count(self) -> int:
+        return sum(1 for r in self.records.values() if not r.is_awake)
+
+    def hibernate_lru_warm_motes(
+        self,
+        psi_pool: Tensor,
+        nf4_taps_u32: Tensor,
+        scales_fp16: Tensor,
+        w_out_scale_fp16: Tensor,
+        omega_pool: Tensor,
+        col_area_ids: Tensor,
+        col_archetypes: Tensor,
+        count: int,
+        *,
+        col_awake_slots: Optional[Tensor] = None,
+        overlay: Optional[AwakePlasticityOverlay] = None,
+        router: Optional[ProductKeyThalamicRouter] = None,
+    ) -> int:
+        """Losslessly consolidate BF16 delta, pack full 128 B header, and deflate to 2,560 B."""
+        if count <= 0:
+            return 0
+        candidates = [
+            r for r in self.records.values() if r.is_awake and not r.is_neonatal_core
+        ]
+        if not candidates:
+            candidates = [r for r in self.records.values() if r.is_awake]
+        candidates.sort(key=lambda r: (r.last_routed_tick, r.age_ticks))
+
+        hibernated = 0
+        nf4_pad = torch.zeros((1408,), dtype=torch.uint8)
+        for rec in candidates[:count]:
+            cid = rec.col_id
+            if cid < psi_pool.shape[0]:
+                # 1. Consolidate pending BF16 fast weights before hibernation & free awake slot
+                if col_awake_slots is not None and overlay is not None:
+                    slot = int(col_awake_slots[cid].item())
+                    if slot >= 0:
+                        overlay.consolidate_slot_to_nf4(cid, slot, nf4_taps_u32, scales_fp16)
+                        col_awake_slots[cid] = -1
+                        self._free_awake_slots.append(slot)
+
+                # 2. Pack full 128 B header preserving ALL fp16 scales + structural metadata
+                hdr_bytes = pack_mote_header_128b(
+                    scales_fp16=scales_fp16[cid],
+                    w_out_scale_fp16=float(w_out_scale_fp16[cid].float().item()),
+                    omega_mean=float(omega_pool[cid].float().mean().item()),
+                    area_id=int(col_area_ids[cid].item()),
+                    archetype=int(col_archetypes[cid].item()),
+                    generation=rec.generation,
+                )
+                raw_taps = nf4_taps_u32[cid].detach().cpu().view(torch.uint8).reshape(1024)
+                nf4_buf = nf4_pad.clone()
+                nf4_buf[:1024] = raw_taps
+                self.quiescent_blobs[cid] = deflate_mote_to_quiescent_2560b(
+                    psi_pool[cid], hdr_bytes, nf4_buf
+                )
+            rec.is_awake = False
+            if router is not None:
+                router.set_residency(cid, False)
+            self.hibernated_total += 1
+            hibernated += 1
+        return hibernated
+
+    def wake_mote(
+        self,
+        col_id: int,
+        *,
+        psi_pool: Tensor,
+        nf4_taps_u32: Tensor,
+        scales_fp16: Tensor,
+        w_out_scale_fp16: Tensor,
+        omega_pool: Tensor,
+        col_area_ids: Tensor,
+        col_archetypes: Tensor,
+        router: Optional[ProductKeyThalamicRouter] = None,
+    ) -> bool:
+        """Inflate a 2,560 B quiescent Mote back into VRAM preserving scales, area & archetype."""
+        cid = int(col_id)
+        blob = self.quiescent_blobs.pop(cid, None)
+        if blob is None:
+            return False
+        psi_rt, hdr_u8, nf4_u8 = inflate_quiescent_2560b_psi(blob, device=psi_pool.device)
+        meta = unpack_mote_header_128b(hdr_u8.cpu().numpy().tobytes())
+        psi_pool[cid].copy_(psi_rt)
+        nf4_taps_u32[cid].copy_(nf4_u8[:1024].view(torch.int32).to(nf4_taps_u32.device))
+        scales_fp16[cid].copy_(torch.tensor(meta.scales_fp16, dtype=torch.float16, device=scales_fp16.device))
+        w_out_scale_fp16[cid] = torch.tensor(meta.w_out_scale_fp16, dtype=torch.float16, device=w_out_scale_fp16.device)
+        omega_pool[cid].fill_(meta.omega_mean_fp16)
+        col_area_ids[cid] = meta.area_id
+        col_archetypes[cid] = meta.archetype
+        rec = self.records.get(cid)
+        if rec is not None:
+            rec.generation = meta.generation
+            rec.is_awake = True
+            rec.last_routed_tick = self.tick
+        if router is not None:
+            router.set_residency(cid, True)
+        self.woken_total += 1
+        return True
+
+    def step_lifecycle(
+        self,
+        *,
+        active_ids: List[int],
+        pred_errors: Dict[int, float],
+        phi_means: Dict[int, float],
+        psi_pool: Tensor,
+        nf4_taps_u32: Tensor,
+        scales_fp16: Tensor,
+        w_out_scale_fp16: Tensor,
+        omega_pool: Tensor,
+        col_area_ids: Tensor,
+        col_archetypes: Tensor,
+        col_awake_slots: Optional[Tensor] = None,
+        overlay: Optional[AwakePlasticityOverlay] = None,
+        router: Optional[ProductKeyThalamicRouter] = None,
+        sentinel_ids: Optional[List[int]] = None,
+        max_splits_per_tick: int = 8,
+    ) -> GrowthTickReport:
+        """Advance ages, update LP EMAs, run zero-shock readout budding, hibernate & criticality."""
+        self.tick += 1
+        for rec in self.records.values():
+            if rec.is_awake:
+                rec.age_ticks += 1
+
+        # Sample activity on a fixed sentinel subsample when provided (subsampling-invariant!)
+        if sentinel_ids:
+            vals = [phi_means[s] for s in sentinel_ids if s in phi_means]
+        else:
+            vals = list(phi_means.values())
+        if vals:
+            self._activity_hist.append(sum(vals) / len(vals))
+            if len(self._activity_hist) > 128:
+                self._activity_hist.pop(0)
+
+        bud_candidates: List[MoteLifecycleRecord] = []
+        for cid in active_ids:
+            rec = self.records.get(cid)
+            if rec is None or not rec.is_awake:
+                continue
+            rec.last_routed_tick = self.tick
+            err = max(0.0, float(pred_errors.get(cid, 0.0)))
+            phi = float(phi_means.get(cid, rec.phi_ema))
+            rec.err_ema_fast = 0.70 * rec.err_ema_fast + 0.30 * err
+            rec.err_ema_slow = 0.92 * rec.err_ema_slow + 0.08 * err
+            rec.phi_ema = 0.90 * rec.phi_ema + 0.10 * phi
+
+            # Medium-timescale Turrigiano homeostasis on OUTGOING readout scale (keeps local recurrent intact!)
+            if cid < w_out_scale_fp16.shape[0]:
+                w_out_scale_fp16[cid] = turrigiano_scale_step(
+                    w_out_scale_fp16[cid : cid + 1],
+                    torch.tensor([rec.phi_ema], device=w_out_scale_fp16.device),
+                    phi_target=0.35,
+                    kappa=0.04,
+                )[0]
+
+            lp = float(
+                compute_learning_progress_curiosity(
+                    torch.tensor(rec.err_ema_slow), torch.tensor(rec.err_ema_fast)
+                ).item()
+            )
+            if (
+                rec.age_ticks >= self.mature_age_ticks
+                and rec.err_ema_fast >= self.err_threshold
+                and lp >= self.lp_threshold
+            ):
+                bud_candidates.append(rec)
+
+        splits = 0
+        hibernated = 0
+        capacity = psi_pool.shape[0]
+        for parent in bud_candidates[:max_splits_per_tick]:
+            if self._next_col_id >= capacity:
+                break
+            if self.awake_count >= self.max_awake_motes:
+                hibernated += self.hibernate_lru_warm_motes(
+                    psi_pool,
+                    nf4_taps_u32,
+                    scales_fp16,
+                    w_out_scale_fp16,
+                    omega_pool,
+                    col_area_ids,
+                    col_archetypes,
+                    count=1,
+                    col_awake_slots=col_awake_slots,
+                    overlay=overlay,
+                    router=router,
+                )
+
+            child_id = self._next_col_id
+            self._next_col_id += 1
+            pid = parent.col_id
+
+            # Consolidate parent's pending BF16 fast weights before cloning
+            if col_awake_slots is not None and overlay is not None:
+                p_slot = int(col_awake_slots[pid].item())
+                if p_slot >= 0:
+                    overlay.consolidate_slot_to_nf4(pid, p_slot, nf4_taps_u32, scales_fp16)
+
+            # Keep INTRA-COLUMN recurrent weights/scales INTACT; halve OUTGOING readout scale (Theorem 3!)
+            nf4_taps_u32[child_id].copy_(nf4_taps_u32[pid])
+            scales_fp16[child_id].copy_(scales_fp16[pid])
+            half_out = (w_out_scale_fp16[pid].float() * 0.5).to(torch.float16)
+            w_out_scale_fp16[pid] = half_out
+            w_out_scale_fp16[child_id] = half_out
+            psi_pool[child_id].copy_(psi_pool[pid])
+            col_area_ids[child_id] = col_area_ids[pid]
+            col_archetypes[child_id] = col_archetypes[pid]
+
+            detune = self.freq_break / math.sqrt(1.0 + max(0, parent.generation))
+            lo, hi = self.omega_bounds
+            p_om = omega_pool[pid].clone()
+            omega_pool[pid].copy_(torch.clamp(p_om * (1.0 - detune), min=lo, max=hi))
+            omega_pool[child_id].copy_(torch.clamp(p_om * (1.0 + detune), min=lo, max=hi))
+
+            if router is not None:
+                gen_k = torch.Generator().manual_seed(10_000 + child_id)
+                router.register_column(child_id, torch.randn(126, generator=gen_k), vram_resident=True)
+
+            parent.generation += 1
+            parent.age_ticks = 0
+            parent.err_ema_fast *= 0.5
+            parent.err_ema_slow *= 0.5
+            self.records[child_id] = MoteLifecycleRecord(
+                col_id=child_id,
+                generation=parent.generation,
+                age_ticks=0,
+                last_routed_tick=self.tick,
+                phi_ema=parent.phi_ema,
+                is_awake=True,
+                is_neonatal_core=False,
+                sst_lateral_decorr=0.0,
+            )
+            splits += 1
+            self.splits_total += 1
+
+        # Slow-timescale Wilting-Priesemann branching-ratio homeostat (subcritical 0.0 boosts gain!)
+        sigma_est = estimate_branching_ratio_mr(torch.tensor(self._activity_hist))
+        s_lo, s_hi = self.sigma_target
+        if sigma_est < s_lo:
+            self.exc_gain = min(2.0, self.exc_gain * 1.01)
+        elif sigma_est > s_hi:
+            self.exc_gain = max(0.25, self.exc_gain * 0.99)
+
+        return GrowthTickReport(
+            mitotic_splits=splits,
+            hibernated_count=hibernated,
+            awake_count=self.awake_count,
+            quiescent_count=self.quiescent_count,
+            total_motes=len(self.records),
+            estimated_sigma=sigma_est,
+            exc_gain=self.exc_gain,
+        )
+
+    def verify_nf4_split_shock(
+        self,
+        parent_nf4_u32: Tensor,
+        parent_scales_fp16: Tensor,
+    ) -> float:
+        parent_w = unpack_mote_taps_nf4_u32(parent_nf4_u32, parent_scales_fp16)
+        wa, wb, sa, sb = bud_nf4_zero_shock(parent_nf4_u32, parent_scales_fp16)
+        sum_w = unpack_mote_taps_nf4_u32(wa, sa) + unpack_mote_taps_nf4_u32(wb, sb)
+        return float((sum_w - parent_w).abs().max().item())

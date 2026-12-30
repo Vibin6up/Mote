@@ -226,12 +226,12 @@ class TestMoteFoundationInvariants(unittest.TestCase):
         for path in REPO_ROOT.rglob("*"):
             if any(part in {".git", ".lake", "__pycache__", ".mote_state"} for part in path.parts):
                 continue
-            if not path.is_file() or path.suffix not in {".py", ".lean", ".md"}:
+            if not path.is_file() or path.suffix not in {".py", ".lean", ".md", ".cu"}:
                 continue
             text = path.read_text(encoding="utf-8")
             for pat in forbidden:
                 self.assertNotIn(pat, text, f"Forbidden token {pat!r} found in {path}")
-            if path.suffix in {".py", ".lean"}:
+            if path.suffix in {".py", ".lean", ".cu"}:
                 self.assertIn("Copyright 2026 Michael Rainwater", text, f"Missing header in {path}")
                 self.assertIn("Apache License, Version 2.0", text, f"Missing license in {path}")
             checked += 1

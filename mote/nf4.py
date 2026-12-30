@@ -1,0 +1,276 @@
+# Copyright 2026 Michael Rainwater
+# Licensed under the Apache License, Version 2.0
+"""Cross-platform uint32 lane-interleaved NF4 codec & BF16 two-timescale awake plasticity overlay."""
+
+from __future__ import annotations
+
+from typing import Optional, Tuple
+
+import torch
+from torch import Tensor
+
+# IEEE-754 float16 minimum positive normal (2^-14): prevents underflow to exact 0.0 during packing
+# and preserves exact exponent-1 halving in bud_nf4_zero_shock.
+FP16_MIN_NORMAL: float = 6.103515625e-5
+
+# Standard 16-entry NormalFloat4 (Dettmers et al., 2023) quantile codebook; index 7 is exact 0.0.
+NF4_LUT16_LIST: Tuple[float, ...] = (
+    -1.0,
+    -0.6961928009986877,
+    -0.5250730514526367,
+    -0.39491748809814453,
+    -0.28444138169288635,
+    -0.18477343022823334,
+    -0.09105003625154495,
+    0.0,
+    0.07958029955625534,
+    0.16093020141124725,
+    0.24611230194568634,
+    0.33791524171829224,
+    0.44070982933044434,
+    0.5626170039176941,
+    0.7229568362236023,
+    1.0,
+)
+
+
+def nf4_lut16_tensor(device: torch.device | str = "cpu") -> Tensor:
+    return torch.tensor(NF4_LUT16_LIST, dtype=torch.float32, device=device)
+
+
+def _quantize_to_nf4_indices(
+    normed: Tensor,
+    lut: Tensor,
+    stochastic_round: bool = False,
+    generator: Optional[torch.Generator] = None,
+) -> Tensor:
+    """Quantize normalized tensor in [-1, 1] to 4-bit NF4 indices [0, 15]."""
+    x = torch.clamp(normed.float(), min=-1.0, max=1.0)
+    if not stochastic_round:
+        dists = (x.unsqueeze(-1) - lut).abs()
+        return dists.argmin(dim=-1).to(torch.int32)
+
+    idx_hi = torch.searchsorted(lut, x).clamp(min=1, max=15)
+    idx_lo = idx_hi - 1
+    lo_val = lut[idx_lo]
+    hi_val = lut[idx_hi]
+    denom = (hi_val - lo_val).clamp_min(1e-8)
+    prob_hi = ((x - lo_val) / denom).clamp(0.0, 1.0)
+    u = torch.rand(x.shape, device=x.device, dtype=torch.float32, generator=generator)
+    return torch.where(u < prob_hi, idx_hi, idx_lo).to(torch.int32)
+
+
+def pack_nf4_uint32(
+    weights: Tensor,
+    group_size: int = 32,
+    stochastic_round: bool = False,
+    generator: Optional[torch.Generator] = None,
+) -> Tuple[Tensor, Tensor]:
+    """Pack a float tensor into lane-interleaved uint32-compatible int32 NF4 words + fp16 scales."""
+    if group_size <= 0 or group_size % 8 != 0:
+        raise ValueError("group_size must be a positive multiple of 8.")
+    flat = weights.detach().float().reshape(-1)
+    if flat.numel() % group_size != 0:
+        raise ValueError(f"Element count {flat.numel()} must be divisible by group_size={group_size}.")
+
+    n_groups = flat.numel() // group_size
+    grouped = flat.view(n_groups, group_size)
+    absmax = grouped.abs().amax(dim=-1, keepdim=True)
+    scales_fp16 = absmax.squeeze(-1).clamp_min(FP16_MIN_NORMAL).to(torch.float16)
+    safe_scales = scales_fp16.float().unsqueeze(-1)
+
+    lut = nf4_lut16_tensor(weights.device)
+    idx = _quantize_to_nf4_indices(
+        grouped / safe_scales,
+        lut,
+        stochastic_round=stochastic_round,
+        generator=generator,
+    )
+    idx_8 = idx.view(-1, 8)
+    packed = torch.zeros((idx_8.shape[0],), dtype=torch.int32, device=weights.device)
+    for k in range(8):
+        packed = packed | ((idx_8[:, k] & 0xF) << (4 * k))
+    return packed, scales_fp16
+
+
+def unpack_nf4_uint32(
+    packed_u32: Tensor,
+    scales_fp16: Tensor,
+    orig_shape: Tuple[int, ...],
+    group_size: int = 32,
+) -> Tensor:
+    """Unpack lane-interleaved uint32 NF4 words + fp16 group scales back to float32."""
+    lut = nf4_lut16_tensor(packed_u32.device)
+    words = packed_u32.reshape(-1)
+    cols = []
+    for k in range(8):
+        nib = (words >> (4 * k)) & 0xF
+        cols.append(lut[nib.long()])
+    vals = torch.stack(cols, dim=-1).reshape(-1)
+    n_groups = vals.numel() // group_size
+    grouped = vals.view(n_groups, group_size) * scales_fp16.float().reshape(n_groups, 1)
+    return grouped.reshape(orig_shape)
+
+
+def pack_mote_taps_nf4_u32(
+    weights_c_s_t: Tensor,
+    stochastic_round: bool = False,
+    generator: Optional[torch.Generator] = None,
+) -> Tuple[Tensor, Tensor]:
+    """Pack per-Mote intra-column chord weights `(C, 256, 6)` into `(C, 256)` int32 words
+    and `(C, 8)` fp16 per-warp scales (clamped to FP16_MIN_NORMAL to prevent 0.0 underflow).
+    """
+    if weights_c_s_t.dim() != 3 or weights_c_s_t.shape[1] != 256 or weights_c_s_t.shape[2] != 6:
+        raise ValueError(f"Expected (C, 256, 6), got {tuple(weights_c_s_t.shape)}.")
+    c_count = weights_c_s_t.shape[0]
+    warped = weights_c_s_t.detach().float().view(c_count, 8, 32, 6)
+    absmax = warped.abs().amax(dim=(2, 3))
+    scales_fp16 = absmax.clamp_min(FP16_MIN_NORMAL).to(torch.float16)
+    safe_scales = scales_fp16.float().view(c_count, 8, 1, 1)
+
+    lut = nf4_lut16_tensor(weights_c_s_t.device)
+    idx = _quantize_to_nf4_indices(
+        warped / safe_scales,
+        lut,
+        stochastic_round=stochastic_round,
+        generator=generator,
+    ).view(c_count, 256, 6)
+
+    packed = torch.zeros((c_count, 256), dtype=torch.int32, device=weights_c_s_t.device)
+    for k in range(6):
+        packed = packed | ((idx[:, :, k] & 0xF) << (4 * k))
+    return packed, scales_fp16
+
+
+def unpack_mote_taps_nf4_u32(packed_c_s: Tensor, scales_c_8: Tensor) -> Tensor:
+    """Unpack `(C, 256)` packed NF4 tap words + `(C, 8)` fp16 warp scales -> `(C, 256, 6)` fp32."""
+    c_count = packed_c_s.shape[0]
+    lut = nf4_lut16_tensor(packed_c_s.device)
+    taps = []
+    for k in range(6):
+        nib = (packed_c_s >> (4 * k)) & 0xF
+        taps.append(lut[nib.long()])
+    raw = torch.stack(taps, dim=-1).view(c_count, 8, 32, 6)
+    return (raw * scales_c_8.float().view(c_count, 8, 1, 1)).view(c_count, 256, 6)
+
+
+def bud_nf4_zero_shock(
+    packed_u32: Tensor,
+    scales_fp16: Tensor,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Exact zero-quantization-shock NF4 mitotic budding: clone nibbles, halve fp16 scales."""
+    half_s = (scales_fp16.float() * 0.5).to(torch.float16)
+    return packed_u32.clone(), packed_u32.clone(), half_s, half_s.clone()
+
+
+class AwakePlasticityOverlay:
+    """Two-timescale sparse BF16 fast-weight & eligibility overlay over awake Motes."""
+
+    def __init__(
+        self,
+        max_awake: int = 10_000,
+        n_spinors: int = 256,
+        chord_taps: int = 6,
+        device: torch.device | str = "cpu",
+    ) -> None:
+        self.max_awake = int(max_awake)
+        self.n_spinors = int(n_spinors)
+        self.chord_taps = int(chord_taps)
+        self.device = torch.device(device)
+        # Exact 3,072 B/Mote for (256, 6) BF16 fast weights (~30 MiB at 10,000 awake Motes)
+        self.delta_w_bf16 = torch.zeros(
+            (self.max_awake, self.n_spinors, self.chord_taps),
+            dtype=torch.bfloat16,
+            device=self.device,
+        )
+        self.elig_bf16 = torch.zeros_like(self.delta_w_bf16)
+
+    @property
+    def delta_bytes_per_mote(self) -> int:
+        return self.n_spinors * self.chord_taps * 2
+
+    def saturation_fraction(self, ref_scale: float = 0.25) -> float:
+        """Mean tanh(||DeltaW_s||_F / ref_scale) proxy for physical `synaptic_thirst`."""
+        norms = self.delta_w_bf16.float().flatten(1).norm(dim=-1)
+        nz = norms > 0
+        if not bool(nz.any().item()):
+            return 0.0
+        return float(torch.tanh(norms[nz] / max(1e-6, ref_scale)).mean().item())
+
+    def three_factor_step(
+        self,
+        awake_slots: Tensor,
+        pre_post_corr: Tensor,
+        mod_gain: float | Tensor,
+        gate_vip_sst: float | Tensor = 1.0,
+        elig_decay: float = 0.85,
+        lr: float = 1.0,
+    ) -> None:
+        """Update eligibility trace and apply VIP/SST-gated three-factor BF16 delta.
+
+        Uses `new_elig` (supporting single-shot BTSP events where `prev_elig == 0`) and
+        `index_add_` so duplicate awake slots accumulate cleanly without dropped updates.
+        """
+        valid = awake_slots >= 0
+        if not bool(valid.any().item()):
+            return
+        slots = awake_slots[valid].long()
+        if int(slots.max().item()) >= self.max_awake:
+            raise IndexError(f"awake_slot out of range: max={int(slots.max().item())} >= {self.max_awake}")
+        corr = pre_post_corr[valid].float()
+
+        # Accumulate eligibility cleanly (supports duplicate slots in the same batch)
+        elig_fp32 = self.elig_bf16.float()
+        uniq_slots = torch.unique(slots)
+        elig_fp32[uniq_slots] = elig_decay * elig_fp32[uniq_slots]
+        elig_fp32.index_add_(0, slots, corr)
+        self.elig_bf16[uniq_slots] = elig_fp32[uniq_slots].to(torch.bfloat16)
+
+        new_elig = elig_fp32[slots]
+        if isinstance(mod_gain, Tensor):
+            mg = mod_gain[valid].float().view(-1, 1, 1)
+        else:
+            mg = float(mod_gain)
+        if isinstance(gate_vip_sst, Tensor):
+            gv = gate_vip_sst[valid].float().view(-1, 1, 1)
+        else:
+            gv = float(gate_vip_sst)
+
+        delta_upd = (lr * mg * gv) * new_elig
+        dw_fp32 = self.delta_w_bf16.float()
+        dw_fp32.index_add_(0, slots, delta_upd)
+        self.delta_w_bf16[uniq_slots] = dw_fp32[uniq_slots].to(torch.bfloat16)
+
+    def consolidate_slot_to_nf4(
+        self,
+        col_id: int,
+        awake_slot: int,
+        packed_c_s: Tensor,
+        scales_c_8: Tensor,
+        *,
+        nullspace_projector: Optional[Tensor] = None,
+        stochastic_round: bool = True,
+        generator: Optional[torch.Generator] = None,
+    ) -> float:
+        """Fold an awake slot's BF16 fast-weight delta back into NF4 with stochastic rounding."""
+        if not (0 <= awake_slot < self.max_awake):
+            raise IndexError(f"awake_slot {awake_slot} out of range [0, {self.max_awake}).")
+        delta = self.delta_w_bf16[awake_slot].float()
+        delta_norm = float(delta.norm().item())
+        if nullspace_projector is not None:
+            delta = nullspace_projector.to(delta.device, dtype=torch.float32) @ delta
+        base = unpack_mote_taps_nf4_u32(
+            packed_c_s[col_id : col_id + 1],
+            scales_c_8[col_id : col_id + 1],
+        )[0]
+        merged = (base + delta).unsqueeze(0)
+        new_packed, new_scales = pack_mote_taps_nf4_u32(
+            merged,
+            stochastic_round=stochastic_round,
+            generator=generator,
+        )
+        packed_c_s[col_id] = new_packed[0]
+        scales_c_8[col_id] = new_scales[0]
+        self.delta_w_bf16[awake_slot].zero_()
+        self.elig_bf16[awake_slot].zero_()
+        return delta_norm
