@@ -277,6 +277,32 @@ class ClusterTopology:
         usable_bytes = int(self.total_live_memory_gib * BYTES_PER_GIB * (1.0 - runtime_headroom_fraction))
         return usable_bytes // bytes_per_neuron
 
+    def estimate_quiescent_nf4_neurons(
+        self,
+        bytes_per_neuron: int = 10,
+        runtime_headroom_fraction: float = 0.06,
+    ) -> int:
+        """Estimate resting NF4 neuron capacity under compact quiescent chord+bus packing."""
+        return self.estimate_nf4_neurons(
+            bytes_per_neuron=bytes_per_neuron,
+            runtime_headroom_fraction=runtime_headroom_fraction,
+        )
+
+    def fits_phase1_target_brain(
+        self,
+        target_neurons: int = 17_080_000_000,
+        runtime_headroom_fraction: float = 0.06,
+    ) -> Dict[str, bool]:
+        """Check whether the Phase-1 target (16.34B cortex + 0.69B subcortex + 50M motor seed) fits."""
+        live_usable_bytes = int(
+            self.total_live_memory_gib * BYTES_PER_GIB * (1.0 - runtime_headroom_fraction)
+        )
+        nvme_bytes = self.total_nvme_tb * (1_000 ** 4)
+        return {
+            "quiescent_10b_fits_live_ram_vram": target_neurons * 10 <= live_usable_bytes,
+            "rich_32b_fits_live_plus_nvme": target_neurons * 32 <= live_usable_bytes + nvme_bytes,
+        }
+
     def summary(self) -> Dict[str, int]:
         return {
             "hardware_phase": self.hardware_phase,
@@ -292,4 +318,5 @@ class ClusterTopology:
             "total_live_memory_gib": self.total_live_memory_gib,
             "total_nvme_tb": self.total_nvme_tb,
             "estimated_nf4_neurons_32b": self.estimate_nf4_neurons(32),
+            "estimated_nf4_neurons_10b_quiescent": self.estimate_quiescent_nf4_neurons(10),
         }

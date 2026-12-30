@@ -14,6 +14,10 @@ from pathlib import Path
 import torch
 
 from mote import (
+    BRAIN_SUBSYSTEM_ARCHITECTURE,
+    HUMAN_WHOLE_BRAIN_NEURONS,
+    PHASE1_MOTOR_EMBODIMENT_SEED_NEURONS,
+    PHASE1_TARGET_BRAIN_NEURONS,
     C6320pSledSpec,
     ClusterTopology,
     MoteColumnSpec,
@@ -51,7 +55,7 @@ class TestMoteDay1Invariants(unittest.TestCase):
             for thm in lock["theorems"][filename]:
                 self.assertIn(f"theorem {thm}", text)
                 total_theorems += 1
-        self.assertEqual(total_theorems, 7)
+        self.assertEqual(total_theorems, 8)
 
     def test_02_c6320p_dual_imc_rules(self) -> None:
         for invalid in (0, 3, 5, 7):
@@ -77,6 +81,10 @@ class TestMoteDay1Invariants(unittest.TestCase):
         self.assertEqual(s1["total_live_memory_gib"], 170)
         self.assertGreaterEqual(s1["total_nvme_tb"], 4)
         self.assertGreater(s1["estimated_nf4_neurons_32b"], 5_000_000_000)
+        self.assertGreaterEqual(s1["estimated_nf4_neurons_10b_quiescent"], PHASE1_TARGET_BRAIN_NEURONS)
+        fit1 = p1.fits_phase1_target_brain(PHASE1_TARGET_BRAIN_NEURONS)
+        self.assertTrue(fit1["quiescent_10b_fits_live_ram_vram"])
+        self.assertTrue(fit1["rich_32b_fits_live_plus_nvme"])
         self.assertTrue(p1.lan_qos.check_headroom())
 
         c30 = ClusterTopology.for_c6320p_dimm_inventory(30)
@@ -103,7 +111,9 @@ class TestMoteDay1Invariants(unittest.TestCase):
 
         c72 = ClusterTopology.for_c6320p_dimm_inventory(72)
         self.assertEqual(c72.total_live_memory_gib, 2690)
+        self.assertGreater(c72.estimate_nf4_neurons(32, runtime_headroom_fraction=0.0), HUMAN_WHOLE_BRAIN_NEURONS)
         self.assertGreater(c72.estimate_nf4_neurons(32), 84_000_000_000)
+        self.assertGreater(c72.estimate_quiescent_nf4_neurons(10), 270_000_000_000)
 
     def test_04_mote_column_l2_bound_and_zero_shock_budding(self) -> None:
         spec = MoteColumnSpec()
@@ -113,6 +123,14 @@ class TestMoteDay1Invariants(unittest.TestCase):
 
         cfg = ToriSeedConfig()
         self.assertEqual(cfg.neonatal_neuron_count, 65_536)
+        self.assertEqual(cfg.phase1_growth_ceiling_neurons, PHASE1_TARGET_BRAIN_NEURONS)
+        self.assertEqual(cfg.motor_seed_ceiling_neurons, PHASE1_MOTOR_EMBODIMENT_SEED_NEURONS)
+        self.assertEqual(len(cfg.subsystems), 8)
+        self.assertIn("sensorimotor_spinocerebellar_seed", BRAIN_SUBSYSTEM_ARCHITECTURE)
+        self.assertTrue(cfg.cradle.microphone_ears)
+        self.assertTrue(cfg.cradle.speaker_voice_with_corollary_discharge)
+        self.assertTrue(cfg.cradle.camera_foveated_vision)
+        self.assertTrue(cfg.cradle.virtual_motor_efference_bus)
         self.assertAlmostEqual(cfg.d_left, 5.0 / 64.0)
         self.assertAlmostEqual(cfg.d_right, 0.0)
 

@@ -86,15 +86,15 @@ With `3` C6300 chassis (`4` sleds each), `30` sticks divides cleanly as **`10` s
 | **Sleds 2–4 (Lobe Sleds)** | `3` (`9` total) | **`2` sticks** (`18` total) | `A1, D1` | `64 GiB` + `16 GiB` = `80 GiB` | Sparse `AVX-512` Cortical Column Lobes |
 | **All 3 Chassis Total** | **`12`** | **`30` sticks** | **100% Valid** | **`960 GiB` + `192 GiB` = `1,152 GiB`** | Cortical Lobe Federation |
 
-### Complete Two-Phase Memory & Neuron Scaling Ladder (`@ 32 B/neuron` `NF4`)
+### Complete Two-Phase Memory & Neuron Scaling Ladder (`NF4` Rich `32 B/n` & Quiescent `10 B/n`)
 
-| Phase / Step | Nodes & GPUs | KNL Sticks (`32 GiB`) | Fast Tier (`GDDR6X + MCDRAM`) | Total Live Memory\* | Est. Live `NF4` Neurons\*\* |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| **Phase 1 (Live Today)** | `2` PCs, **`2 × 3090`** | `0` | `48 GiB` (`1.87 TB/s`) | **`170 GiB`** | **`~5.0B – 5.3B`** |
-| **Phase 2A (Launch)** | `+3rd 3090`, `12` sleds | **`30`** (`3×4 + 9×2`) | `264 GiB` (`~8.2 TB/s`) | **`1,346 GiB`** | **`~40B – 43B`** (`~2.5×` human cortex) |
-| **Phase 2B (`2/4/2/4`)** | `+3rd 3090`, `12` sleds | **`36`** (`6×4 + 6×2`) | `264 GiB` (`~8.2 TB/s`) | **`1,538 GiB`** | `~48B – 51B` |
-| **Phase 2C (Uniform 4)** | `+3rd 3090`, `12` sleds | **`48`** (`12×4`) | `264 GiB` (`~8.2 TB/s`) | **`1,922 GiB`** | `~60B – 64B` |
-| **Phase 2D (Full 6-Ch)** | `+3rd 3090`, `12` sleds | **`72`** (`12×6`) | `264 GiB` (`~8.2 TB/s`) | **`2,690 GiB` (`2.63 TiB`)** | **`~86B – 95B`** (`1:1` whole human brain) |
+| Phase / Step | Nodes & GPUs | KNL Sticks (`32 GiB`) | Fast Tier (`GDDR6X + MCDRAM`) | Total Live Memory\* | Rich `32 B/n` Neurons\*\* | Quiescent `10 B/n` Neurons\*\* | Target Scope |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Phase 1 (Live Today)** | `2` PCs, **`2 × 3090`** | `0` | `48 GiB` (`1.87 TB/s`) | **`170 GiB`** (+ `4 TB` NVMe) | **`~5.0B` live** (`17.08B` `< 14%` NVMe) | **`~17.16B` live** | **Full `16.34B` cortex + `0.69B` subcortex + `50M` motor seed (`17.08B`)** |
+| **Phase 2A (Launch)** | `+3rd 3090`, `12` sleds | **`30`** (`3×4 + 9×2`) | `264 GiB` (`~8.2 TB/s`) | **`1,346 GiB`** | `~40B – 43B` | `~135B` | Full brain + super-cortical lobes |
+| **Phase 2B (`2/4/2/4`)** | `+3rd 3090`, `12` sleds | **`36`** (`6×4 + 6×2`) | `264 GiB` (`~8.2 TB/s`) | **`1,538 GiB`** | `~48B – 51B` | `~155B` | Expanded robotics/association |
+| **Phase 2C (Uniform 4)** | `+3rd 3090`, `12` sleds | **`48`** (`12×4`) | `264 GiB` (`~8.2 TB/s`) | **`1,922 GiB`** | `~60B – 64B` | `~194B` | Multi-domain cluster |
+| **Phase 2D (Full 6-Ch)** | `+3rd 3090`, `12` sleds | **`72`** (`12×6`) | `264 GiB` (`~8.2 TB/s`) | **`2,690 GiB` (`2.63 TiB`)** | **`~84.8B – 90.3B`** | **`~271.5B`** | **Whole human brain (`86.06B`) & "more than full"** |
 
 \*Total Live Memory = GDDR6X + `MCDRAM` + `58 GiB` Node-1 DDR5 + `64 GiB` Node-2 DDR4 + KNL DDR4.
 \*\*Assumes `~32 B/neuron` effective budget (`NF4` 4-bit weights + scales + `float4` sub-unit spinor state + carrier/AHP/ATP metadata) after reserving `~6%` OS/runtime headroom. By Herculano-Houzel isotropic fractionator counts, the adult human cerebral cortex contains `~16.3B` neurons and the whole human brain contains `~86B` neurons.

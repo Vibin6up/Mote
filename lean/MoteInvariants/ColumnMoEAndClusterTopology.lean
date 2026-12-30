@@ -130,4 +130,32 @@ theorem two_phase_hardware_expansion_capacity_ladder :
     phase2c < phase2d := by
   decide
 
+/-- Theorem 8: Phase-1 complete human cerebral cortex (16,340M) + supporting non-motor
+    subcortex/cognitive-cerebellum (690M) + pre-wired compact sensorimotor/spinocerebellar
+    seed (50M, vs 69,030M biological skeletal-motor cerebellum) = 17,080M neurons:
+    (a) fits 100% inside Phase 1 live 170 GiB RAM+VRAM (even after 6% OS headroom)
+        at 10 B/neuron compact quiescent packing,
+    (b) fits well under Phase 1 RAM+VRAM+4TB NVMe at rich 32 B/neuron packing, and
+    (c) Phase 2D (2,690 GiB live silicon) exceeds the full 86,060M whole human brain even
+        at 32 B/neuron and exceeds 270,000M ("more than full", >16x human cortex) at 10 B/n. -/
+theorem phase1_full_cortex_with_motor_seed_fits_and_phase2_exceeds_whole_brain :
+    let cortexM := 16340
+    let supportSubcortexM := 690
+    let motorSeedM := 50
+    let phase1TargetM := cortexM + supportSubcortexM + motorSeedM
+    let fullMotorCerebellumM := 69030
+    let wholeBrainM := cortexM + supportSubcortexM + fullMotorCerebellumM
+    let gib := 1073741824
+    let phase1LiveUsableBytes := (170 * gib * 94) / 100
+    let phase1NvmeBytes := 4000000000000
+    let phase2dLiveBytes := 2690 * gib
+    phase1TargetM = 17080 ∧
+    wholeBrainM = 86060 ∧
+    motorSeedM * 1380 < fullMotorCerebellumM ∧
+    phase1TargetM * 1000000 * 10 ≤ phase1LiveUsableBytes ∧
+    phase1TargetM * 1000000 * 32 ≤ phase1LiveUsableBytes + phase1NvmeBytes ∧
+    wholeBrainM * 1000000 * 32 < phase2dLiveBytes ∧
+    270000 * 1000000 * 10 < phase2dLiveBytes := by
+  decide
+
 end Mote
