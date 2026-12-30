@@ -1,0 +1,58 @@
+Mote (Mixture of Toroidal Experts) & Tori (Toroidal Omega Resonant Intelligence)
+Copyright 2026 Michael Rainwater
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+
+This product is developed as part of the LocalRSI ecosystem
+(https://github.com/Vibin6up/LocalRSI; see MISSION.md for founding principles
+and grounded scientific non-claims) and builds conceptually and architecturally
+upon the following sibling Apache-2.0 projects:
+
+  - Vibin6up/Solis (Apache-2.0)
+    Orthogonal nullspace memory engine, AlphaEdit + Woodbury projection,
+    oblique-nullspace forget_episode(), and formal Lean v4.14 invariants.
+
+  - Vibin6up/Helion (Apache-2.0)
+    Fused SMEM-resident zero-SFU Cayley-LLG (S^2) and Poincare-ball (H^3)
+    kernels (SM_86), MoRAMBank L2 hot-set routing, and verification gates.
+
+  - Vibin6up/QCPF (Apache-2.0)
+    Quantum-Classical Possibility Field formalism, Stage-II sub-unit SU(2)
+    possibility envelopes, bilateral zero-divisor syndrome, and Lean v4.14
+    formal proof suite.
+
+  - Vibin6up/Holofield (Apache-2.0)
+    Bilateral biphasic spinor-soliton engine (v4.5.0), ecological 3D testbed,
+    OpAL* cortical action authority, and exponential mitotic spinor growth.
+
+Clean-Room Implementation Notice:
+All Mote source code, specifications, scripts, Lean proofs, and documentation
+are 100% clean-room original work under the Apache License, Version 2.0, with
+zero third-party source code, PTX, or weights copied.
+
+Key Conceptual & Scientific Attribution:
+  - Herculano-Houzel, S. (2009, 2012, 2017); Olkowicz, S., et al. (2016) —
+    Isotropic fractionator cortical/forebrain vs. whole-brain neuron counts.
+  - Mountcastle, V. B. (1997). "The columnar organization of the neocortex."
+    Brain, 120(4), 701-722.
+  - Rakic, P. (1988, 2009). Radial-unit hypothesis of horizontal cortical
+    column expansion via symmetric progenitor division.
+  - Lohe, M. A. (2009). Non-Abelian Kuramoto models on S^2 and SU(2).
+    J. Phys. A, 42(39), 395101.
+  - Yu, B. (2026). "Dual-Interaction Wave Dynamics." arXiv:2612.40287.
+  - Plate, T. A. (1995); Frady, E. P., et al. (2020); Yeung, C., et al. (2024) —
+    Holographic Reduced Representations, Resonator Networks, and GHRR.
+  - Fang, J., et al. (2025). "AlphaEdit: Null-Space Constrained Knowledge
+    Editing for Language Models." ICLR 2025, arXiv:2410.02355.
+  - Dettmers, T., et al. (2023). "QLoRA: Efficient Finetuning of Quantized
+    LLMs." NeurIPS 2023 (NormalFloat4 / NF4 4-bit quantization format).
+  - Mu, Y., et al. (2019). "Glia Accumulate Evidence that Actions Are Futile
+    and Suppress Unsuccessful Behavior." Cell, 178(1), 27-43.
+  - Harkin, E. F., et al. (2025). Serotonin dynamics and behavioral reset
+    under reward-prediction failure. Nature.
+  - Jaskir, A., & Frank, M. J. (2023). OpAL* asymmetric D1/D2 corticostriatal
+    action-value gating. eLife.
+  - Dell Inc. PowerEdge C6320p Owner's Manual — Official 6-slot dual-IMC
+    memory population guidelines ({1, 2, 4, 6} DIMMs; 3 and 5 unsupported).

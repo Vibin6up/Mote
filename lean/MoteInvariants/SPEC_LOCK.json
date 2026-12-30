@@ -1,0 +1,18 @@
+{
+  "package": "MoteInvariants",
+  "lean_version": "4.14.0",
+  "mathlib": false,
+  "theorems": {
+    "ColumnMoEAndClusterTopology.lean": [
+      "c6320p_parallel_imc_valid_counts_and_30_72_partitions",
+      "sparse_mote_active_l2_footprint_independent_of_total_columns",
+      "gyrencephalic_column_budding_zero_step0_wave_shock",
+      "atp_metabolic_budget_bounds_live_columns",
+      "thalamic_upstate_dwell_caps_lan_paging_bandwidth",
+      "omega_subunit_sample_space_complement_pos"
+    ]
+  },
+  "files": {
+    "ColumnMoEAndClusterTopology.lean": "e5ebd62abd319e377571863efccbc00e710cc0bc694033c4844eaadd91f79f5d"
+  }
+}
