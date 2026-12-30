@@ -9,10 +9,11 @@
       "gyrencephalic_column_budding_zero_step0_wave_shock",
       "atp_metabolic_budget_bounds_live_columns",
       "thalamic_upstate_dwell_caps_lan_paging_bandwidth",
-      "omega_subunit_sample_space_complement_pos"
+      "omega_subunit_sample_space_complement_pos",
+      "two_phase_hardware_expansion_capacity_ladder"
     ]
   },
   "files": {
-    "ColumnMoEAndClusterTopology.lean": "e5ebd62abd319e377571863efccbc00e710cc0bc694033c4844eaadd91f79f5d"
+    "ColumnMoEAndClusterTopology.lean": "0ff26ef04c26a35ca181b378a44e7124d68305121b9e719a2b2d4f23cea7db0d"
   }
 }

@@ -110,4 +110,24 @@ theorem omega_subunit_sample_space_complement_pos
     omega
   omega
 
+/-- Theorem 7: Exact GiB capacity ladder and strict monotonicity from Hardware Phase 1
+    (live 2-PC 2x3090 PoC: 170 GiB) through Hardware Phase 2 (3rd 3090 + 12x C6320p
+    with 30, 36, 48, and 72 identical 32 GiB DDR4 ECC RDIMMs). -/
+theorem two_phase_hardware_expansion_capacity_ladder :
+    let phase1 := 2 * 24 + (58 + 64)
+    let phase2a := 3 * 24 + 12 * 16 + (58 + 64) + (3 * 4 + 9 * 2) * 32
+    let phase2b := 3 * 24 + 12 * 16 + (58 + 64) + (6 * 4 + 6 * 2) * 32
+    let phase2c := 3 * 24 + 12 * 16 + (58 + 64) + (12 * 4) * 32
+    let phase2d := 3 * 24 + 12 * 16 + (58 + 64) + (12 * 6) * 32
+    phase1 = 170 ∧
+    phase2a = 1346 ∧
+    phase2b = 1538 ∧
+    phase2c = 1922 ∧
+    phase2d = 2690 ∧
+    phase1 < phase2a ∧
+    phase2a < phase2b ∧
+    phase2b < phase2c ∧
+    phase2c < phase2d := by
+  decide
+
 end Mote

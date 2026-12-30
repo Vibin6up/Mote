@@ -72,6 +72,7 @@ class WorkstationNodeSpec:
     gpu_vram_gib_each: int = 24
     gpu_bandwidth_gbs_each: float = 936.0
     l2_pin_bytes_per_gpu: int = 4_456_448  # 4.25 MiB
+    nvme_tb: int = 2
 
     @property
     def total_vram_gib(self) -> int:
@@ -113,8 +114,49 @@ class ClusterTopology:
     sensory_dream_node: WorkstationNodeSpec
     knl_sleds: Tuple[C6320pSledSpec, ...]
     lan_qos: DualChannelLanQoSSpec
+    hardware_phase: int = 2
     ssd_tb_per_chassis: Tuple[int, int] = (3, 6)
     num_chassis: int = 3
+
+    @classmethod
+    def for_phase1_two_pc(cls) -> "ClusterTopology":
+        """Build the live hooked-up Hardware Phase 1 2-PC proof-of-concept cluster.
+
+        - PC #1 (node1_executive): 9950X, 64 GB DDR5 (58 GiB OS-visible), 1x RTX 3090, 2 TB NVMe
+        - PC #2 (node2_companion): 1950X, 64 GB (64 GiB) DDR4, 1x RTX 3090, 2 TB NVMe
+        Total: 48 GiB GDDR6X + 122 GiB OS-usable RAM = 170 GiB live (~5.0B+ NF4 neurons).
+        """
+        exec_node = WorkstationNodeSpec(
+            name="node1_executive",
+            role="hl_executive_and_primary_pool",
+            cpu_model="AMD Ryzen 9 9950X",
+            cpu_cores=16,
+            cpu_threads=32,
+            ram_gib=58,
+            gpu_count=1,
+            gpu_vram_gib_each=24,
+            nvme_tb=2,
+        )
+        companion_node = WorkstationNodeSpec(
+            name="node2_companion",
+            role="hr_world_sensory_and_shadow_dream",
+            cpu_model="AMD Ryzen Threadripper 1950X",
+            cpu_cores=16,
+            cpu_threads=32,
+            ram_gib=64,
+            gpu_count=1,
+            gpu_vram_gib_each=24,
+            nvme_tb=2,
+        )
+        return cls(
+            executive_node=exec_node,
+            sensory_dream_node=companion_node,
+            knl_sleds=(),
+            lan_qos=DualChannelLanQoSSpec(),
+            hardware_phase=1,
+            ssd_tb_per_chassis=(0, 0),
+            num_chassis=0,
+        )
 
     @classmethod
     def for_c6320p_dimm_inventory(
@@ -181,7 +223,12 @@ class ClusterTopology:
             sensory_dream_node=sensory_node,
             knl_sleds=tuple(sleds),
             lan_qos=DualChannelLanQoSSpec(),
+            hardware_phase=2,
         )
+
+    @property
+    def total_nvme_tb(self) -> int:
+        return self.executive_node.nvme_tb + self.sensory_dream_node.nvme_tb
 
     @property
     def total_vram_gib(self) -> int:
@@ -232,6 +279,7 @@ class ClusterTopology:
 
     def summary(self) -> Dict[str, int]:
         return {
+            "hardware_phase": self.hardware_phase,
             "knl_sleds": len(self.knl_sleds),
             "total_dimms": self.total_dimms,
             "total_knl_cores": self.total_knl_cores,
@@ -242,5 +290,6 @@ class ClusterTopology:
             "knl_ddr4_gib": self.total_knl_ddr4_gib,
             "total_ddr_gib": self.total_ddr_gib,
             "total_live_memory_gib": self.total_live_memory_gib,
+            "total_nvme_tb": self.total_nvme_tb,
             "estimated_nf4_neurons_32b": self.estimate_nf4_neurons(32),
         }

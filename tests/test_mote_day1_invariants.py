@@ -51,7 +51,7 @@ class TestMoteDay1Invariants(unittest.TestCase):
             for thm in lock["theorems"][filename]:
                 self.assertIn(f"theorem {thm}", text)
                 total_theorems += 1
-        self.assertEqual(total_theorems, 6)
+        self.assertEqual(total_theorems, 7)
 
     def test_02_c6320p_dual_imc_rules(self) -> None:
         for invalid in (0, 3, 5, 7):
@@ -66,9 +66,22 @@ class TestMoteDay1Invariants(unittest.TestCase):
             ("A1", "B1", "C1", "D1", "E1", "F1"),
         )
 
-    def test_03_cluster_inventory_30_and_72_sticks(self) -> None:
+    def test_03_cluster_inventory_phase1_and_phase2_ladder(self) -> None:
+        p1 = ClusterTopology.for_phase1_two_pc()
+        s1 = p1.summary()
+        self.assertEqual(s1["hardware_phase"], 1)
+        self.assertEqual(s1["knl_sleds"], 0)
+        self.assertEqual(s1["vram_gib"], 48)
+        self.assertEqual(s1["mcdram_gib"], 0)
+        self.assertEqual(s1["total_ddr_gib"], 122)
+        self.assertEqual(s1["total_live_memory_gib"], 170)
+        self.assertGreaterEqual(s1["total_nvme_tb"], 4)
+        self.assertGreater(s1["estimated_nf4_neurons_32b"], 5_000_000_000)
+        self.assertTrue(p1.lan_qos.check_headroom())
+
         c30 = ClusterTopology.for_c6320p_dimm_inventory(30)
         s30 = c30.summary()
+        self.assertEqual(s30["hardware_phase"], 2)
         self.assertEqual(s30["knl_sleds"], 12)
         self.assertEqual(s30["total_dimms"], 30)
         self.assertEqual(s30["total_knl_cores"], 768)
