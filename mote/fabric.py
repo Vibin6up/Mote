@@ -242,7 +242,7 @@ class DualSocketWhiteMatterFabric:
     def listen_ephemeral(self) -> Tuple[int, int]:
         return self.listen(0, 0)
 
-    def accept_pair(self, *, io_timeout: Optional[float] = 5.0, ch1_accept_timeout: float = 5.0) -> None:
+    def accept_pair(self, *, io_timeout: Optional[float] = None, ch1_accept_timeout: float = 5.0) -> None:
         assert self._srv0 is not None and self._srv1 is not None
         c0, _ = self._srv0.accept()
         try:
@@ -254,8 +254,8 @@ class DualSocketWhiteMatterFabric:
                 c1, _ = self._srv1.accept()
             finally:
                 self._srv1.settimeout(prev_to)
-            c1.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            c1.settimeout(max(5.0, io_timeout) if io_timeout is not None else None)
+            _tune_wave_socket(c1)
+            c1.settimeout(io_timeout)
         except OSError:
             c0.close()
             raise
@@ -267,7 +267,7 @@ class DualSocketWhiteMatterFabric:
         port1: int,
         timeout: float = 2.0,
         *,
-        io_timeout: Optional[float] = 5.0,
+        io_timeout: Optional[float] = None,
     ) -> None:
         c0 = socket.create_connection((self.host, port0), timeout=timeout)
         try:
@@ -275,8 +275,8 @@ class DualSocketWhiteMatterFabric:
             # Clear aggressive connect timeout immediately after handshake
             c0.settimeout(io_timeout)
             c1 = socket.create_connection((self.ch1_host, port1), timeout=timeout)
-            c1.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            c1.settimeout(max(5.0, io_timeout) if io_timeout is not None else None)
+            _tune_wave_socket(c1)
+            c1.settimeout(io_timeout)
         except OSError:
             c0.close()
             raise

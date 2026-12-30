@@ -533,11 +533,12 @@ class SCFoveatedCameraEyes:
         self._proj_jac = torch.randn((24, 48), generator=gen, dtype=torch.float32) * 0.25
 
     def _extract_fovea(self, frame_rgb: Tensor, gaze_xy: Tuple[float, float]) -> Tensor:
-        """Sub-pixel foveal aperture via grid_sample (non-zero gaze Jacobian even at 256x256!)."""
+        """Sub-pixel foveal aperture via grid_sample mapping [-1, 1] smoothly onto valid pan margin."""
         chw = frame_rgb.permute(2, 0, 1).unsqueeze(0).float()
         fov_scale = 0.55  # 55% foveal zoom aperture leaves continuous pan margin on all frame sizes
-        cx = max(-(1.0 - fov_scale), min(1.0 - fov_scale, float(gaze_xy[0])))
-        cy = max(-(1.0 - fov_scale), min(1.0 - fov_scale, float(gaze_xy[1])))
+        pan = 1.0 - fov_scale
+        cx = pan * max(-1.0, min(1.0, float(gaze_xy[0])))
+        cy = pan * max(-1.0, min(1.0, float(gaze_xy[1])))
         out_sz = max(32, min(self.crop_px, 256))
         gy = torch.linspace(cy - fov_scale, cy + fov_scale, out_sz, dtype=torch.float32)
         gx = torch.linspace(cx - fov_scale, cx + fov_scale, out_sz, dtype=torch.float32)
@@ -598,12 +599,16 @@ class SCFoveatedCameraEyes:
 
         # Finite-difference gaze Jacobian (24 x 2) quantifying sensory controllability of saccades
         eps = 0.08
-        gx_p = self._grid48(self._extract_fovea(frame, (min(1.0, self.gaze_xy[0] + eps), self.gaze_xy[1])))
-        gx_m = self._grid48(self._extract_fovea(frame, (max(-1.0, self.gaze_xy[0] - eps), self.gaze_xy[1])))
-        gy_p = self._grid48(self._extract_fovea(frame, (self.gaze_xy[0], min(1.0, self.gaze_xy[1] + eps))))
-        gy_m = self._grid48(self._extract_fovea(frame, (self.gaze_xy[0], max(-1.0, self.gaze_xy[1] - eps))))
-        dx = self._proj_jac @ ((gx_p - gx_m) / (2.0 * eps))
-        dy = self._proj_jac @ ((gy_p - gy_m) / (2.0 * eps))
+        x_hi = min(1.0, self.gaze_xy[0] + eps)
+        x_lo = max(-1.0, self.gaze_xy[0] - eps)
+        y_hi = min(1.0, self.gaze_xy[1] + eps)
+        y_lo = max(-1.0, self.gaze_xy[1] - eps)
+        gx_p = self._grid48(self._extract_fovea(frame, (x_hi, self.gaze_xy[1])))
+        gx_m = self._grid48(self._extract_fovea(frame, (x_lo, self.gaze_xy[1])))
+        gy_p = self._grid48(self._extract_fovea(frame, (self.gaze_xy[0], y_hi)))
+        gy_m = self._grid48(self._extract_fovea(frame, (self.gaze_xy[0], y_lo)))
+        dx = self._proj_jac @ ((gx_p - gx_m) / max(1e-6, x_hi - x_lo))
+        dy = self._proj_jac @ ((gy_p - gy_m) / max(1e-6, y_hi - y_lo))
         gaze_jac = torch.stack([dx, dy], dim=-1)
 
         spin_v = _project_to_subunit_spinors(centered, self._proj_ventral)

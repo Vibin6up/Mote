@@ -220,24 +220,9 @@ def mote_laminar_sparse_step_pytorch(
                 psi = psi.clone()
                 psi[dead] = torch.tensor([0.2, 0.0, 0.0, 0.0], device=device, dtype=torch.float32)
                 phi_raw = torch.where(dead, torch.full_like(phi_raw, 0.04), phi_raw)
-            live = ~dead
-            tiny1 = live & (phi_raw < 0.01)
-            if bool(tiny1.any().item()):
-                psi = torch.where(tiny1.unsqueeze(-1), psi * 16.0, psi)
-                phi_raw = torch.where(tiny1, phi_raw * 256.0, phi_raw)
-                tiny2 = live & (phi_raw < 0.01)
-                if bool(tiny2.any().item()):
-                    psi = torch.where(tiny2.unsqueeze(-1), psi * 16.0, psi)
-                    phi_raw = torch.where(tiny2, phi_raw * 256.0, phi_raw)
-            huge1 = live & (phi_raw > 4.0)
-            if bool(huge1.any().item()):
-                psi = torch.where(huge1.unsqueeze(-1), psi * 0.25, psi)
-                phi_raw = torch.where(huge1, phi_raw * 0.0625, phi_raw)
-                huge2 = live & (phi_raw > 4.0)
-                if bool(huge2.any().item()):
-                    psi = torch.where(huge2.unsqueeze(-1), psi * 0.25, psi)
-                    phi_raw = torch.where(huge2, phi_raw * 0.0625, phi_raw)
 
+            # Compute target phi_new from UNSCALED phi_raw FIRST (eliminates 0.04 <-> 0.96 pole flips!).
+            far = (phi_raw < 0.04) | (phi_raw > phi_max)
             phi = phi_raw.clamp(min=0.04, max=phi_max)
             w_quad = phi * (1.0 - phi)
             d_eff = d_base * (1.0 + wk_kappa * w_quad)
@@ -245,18 +230,32 @@ def mote_laminar_sparse_step_pytorch(
             if ahp_on and gamma_ahp > 0.0:
                 d_phi = d_phi - dt * gamma_ahp * (phi - 0.5)
             phi_new = (phi + d_phi).clamp(min=0.04, max=phi_max)
+
+            if bool(far.any().item()):
+                lo_rr = 0.25 * phi_new
+                hi_rr = 4.0 * phi_new
+                for _ in range(12):
+                    tiny = far & (phi_raw < lo_rr)
+                    if not bool(tiny.any().item()):
+                        break
+                    psi = torch.where(tiny.unsqueeze(-1), psi * 4.0, psi)
+                    phi_raw = torch.where(tiny, phi_raw * 16.0, phi_raw)
+                for _ in range(12):
+                    huge = far & (phi_raw > hi_rr)
+                    if not bool(huge.any().item()):
+                        break
+                    psi = torch.where(huge.unsqueeze(-1), psi * 0.25, psi)
+                    phi_raw = torch.where(huge, phi_raw * 0.0625, phi_raw)
+
             sc1 = (phi_raw + 3.0 * phi_new) / (3.0 * phi_raw + phi_new)
             psi = psi * sc1.unsqueeze(-1)
-            far = (phi_raw < 0.039) | (phi_raw > phi_max)
             if bool(far.any().item()):
                 phi_mid = (phi_raw * sc1 * sc1).clamp_min(1e-12)
                 sc2 = (phi_mid + 3.0 * phi_new) / (3.0 * phi_mid + phi_new)
                 psi = torch.where(far.unsqueeze(-1), psi * sc2.unsqueeze(-1), psi)
                 phi_mid2 = (phi_mid * sc2 * sc2).clamp_min(1e-12)
-                far2 = far & ((phi_mid2 < 0.0399) | (phi_mid2 > phi_max + 0.0001))
-                if bool(far2.any().item()):
-                    sc3 = (phi_mid2 + 3.0 * phi_new) / (3.0 * phi_mid2 + phi_new)
-                    psi = torch.where(far2.unsqueeze(-1), psi * sc3.unsqueeze(-1), psi)
+                sc3 = (phi_mid2 + 3.0 * phi_new) / (3.0 * phi_mid2 + phi_new)
+                psi = torch.where(far.unsqueeze(-1), psi * sc3.unsqueeze(-1), psi)
 
         psi_pool[col_id] = psi
         out_phi_mean[b] = (psi * psi).sum(dim=-1).mean()
@@ -376,7 +375,7 @@ class SparseMoteColumnPool:
 
         self.bf16_overlay = torch.zeros((self.max_awake, 256, 6), dtype=torch.bfloat16, device=self.device)
 
-    def acquire_awake_slot(self, col_id: int) -> int:
+    def acquire_awake_slot(self, col_id: int, overlay: Optional[object] = None) -> int:
         """Allocate a unique BF16 awake overlay slot without modulo aliasing."""
         cid = int(col_id)
         existing = int(self.col_awake_slots[cid].item())
@@ -388,9 +387,11 @@ class SparseMoteColumnPool:
         self._awake_slot_owner[slot] = cid
         self.col_awake_slots[cid] = slot
         self.bf16_overlay[slot].zero_()
+        if overlay is not None and hasattr(overlay, "elig_bf16"):
+            overlay.elig_bf16[slot].zero_()  # type: ignore[attr-defined]
         return slot
 
-    def release_awake_slot(self, col_id: int) -> int:
+    def release_awake_slot(self, col_id: int, overlay: Optional[object] = None) -> int:
         """Release a column's BF16 awake slot back to the O(1) free stack."""
         cid = int(col_id)
         slot = int(self.col_awake_slots[cid].item())
@@ -398,9 +399,23 @@ class SparseMoteColumnPool:
         if 0 <= slot < self.max_awake and self._awake_slot_owner[slot] == cid:
             self._awake_slot_owner[slot] = -1
             self.bf16_overlay[slot].zero_()
+            if overlay is not None and hasattr(overlay, "elig_bf16"):
+                overlay.elig_bf16[slot].zero_()  # type: ignore[attr-defined]
             self._free_awake_slots.append(slot)
             return slot
         return -1
+
+    def rebuild_awake_slot_table(self) -> None:
+        """Reconstruct `_awake_slot_owner` and `_free_awake_slots` from `col_awake_slots`."""
+        self._awake_slot_owner = [-1] * self.max_awake
+        slots_cpu = self.col_awake_slots.detach().cpu().tolist()
+        for cid, raw_slot in enumerate(slots_cpu):
+            s = int(raw_slot)
+            if 0 <= s < self.max_awake and self._awake_slot_owner[s] == -1:
+                self._awake_slot_owner[s] = cid
+            elif s >= 0:
+                self.col_awake_slots[cid] = -1
+        self._free_awake_slots = [s for s in range(self.max_awake - 1, -1, -1) if self._awake_slot_owner[s] == -1]
 
     @property
     def total_neurons(self) -> int:

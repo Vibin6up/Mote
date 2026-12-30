@@ -331,5 +331,313 @@ class TestUniversalZPDCurriculum(unittest.TestCase):
             self.assertIn("--tier-b-mount", help_proc.stdout)
 
 
+class TestStage4RedTeamRegressions(unittest.TestCase):
+    """Comprehensive regression suite covering every Stage 4 Gemini Carbon (High) finding."""
+
+    def test_01_monotone_stage2_range_reduction_and_cuda_parity(self) -> None:
+        from mote.column_engine import SparseMoteColumnPool
+
+        test_phis = [1e-11, 1e-7, 0.0099, 0.0101, 0.5, 3.99, 4.01, 1e4]
+        expected_lo = {1e-11, 1e-7, 0.0099, 0.0101}
+        expected_hi = {3.99, 4.01, 1e4}
+
+        pool_cpu = SparseMoteColumnPool(n_motes=len(test_phis), device="cpu")
+        for i, ph in enumerate(test_phis):
+            pool_cpu.psi_pool[i].zero_()
+            pool_cpu.psi_pool[i, :, 0] = ph ** 0.5
+        active = torch.arange(len(test_phis), dtype=torch.int32)
+        res_cpu = pool_cpu.step_sparse(
+            active,
+            areal_ff=pool_cpu.control_plane.areal_cavities[0],
+            areal_fb=pool_cpu.control_plane.areal_cavities[1],
+            steps=1,
+            dt=0.025,
+            j_scale=0.0,
+            d_base=0.5,
+            use_cuda_kernel=False,
+            clone_outputs=True,
+        )
+        for i, ph in enumerate(test_phis):
+            out_phi = float(res_cpu.phi_mean[i].item())
+            if ph in expected_lo:
+                self.assertAlmostEqual(out_phi, 0.04, delta=1e-3, msg=f"pole flip/escape at phi_raw={ph}: got {out_phi}")
+            elif ph in expected_hi:
+                self.assertAlmostEqual(out_phi, 0.96, delta=1e-3, msg=f"drop/escape at phi_raw={ph}: got {out_phi}")
+            else:
+                self.assertAlmostEqual(out_phi, 0.5, delta=0.02)
+
+        if torch.cuda.is_available():
+            pool_gpu = SparseMoteColumnPool(n_motes=len(test_phis), device="cuda:0")
+            for i, ph in enumerate(test_phis):
+                pool_gpu.psi_pool[i].zero_()
+                pool_gpu.psi_pool[i, :, 0] = ph ** 0.5
+            res_gpu = pool_gpu.step_sparse(
+                active.to("cuda:0"),
+                areal_ff=pool_gpu.control_plane.areal_cavities[0],
+                areal_fb=pool_gpu.control_plane.areal_cavities[1],
+                steps=1,
+                dt=0.025,
+                j_scale=0.0,
+                d_base=0.5,
+                use_cuda_kernel=True,
+                clone_outputs=True,
+            )
+            max_diff = float((res_gpu.phi_mean.cpu() - res_cpu.phi_mean).abs().max().item())
+            self.assertLess(max_diff, 1e-6, msg=f"CUDA vs PyTorch parity drift {max_diff}")
+            pool_gpu.control_plane.close()
+        pool_cpu.control_plane.close()
+
+    def test_02_2d_stationarity_and_corner_gaze_jacobian(self) -> None:
+        from mote.cortical_plasticity import compute_signal_shift_stretch
+        from mote.io_cradle import SCFoveatedCameraEyes
+
+        s = torch.zeros((64, 4), dtype=torch.float32)
+        s[:16] = 0.4
+        s[16:32] = 0.2
+        s[32:] = 0.05
+        self.assertEqual(compute_signal_shift_stretch(s, s), (1.0, 0.0))
+        self.assertEqual(compute_signal_shift_stretch(s, None), (1.0, 0.0))
+
+        eyes = SCFoveatedCameraEyes(crop_px=64, embed_dim=128)
+        yy = torch.linspace(0.0, 1.0, 64).unsqueeze(1).expand(64, 64)
+        xx = torch.linspace(0.0, 1.0, 64).unsqueeze(0).expand(64, 64)
+        rgb = torch.stack([xx, yy, xx * yy], dim=-1)
+        for t in range(4):
+            vis = eyes.observe(rgb)
+            jac_norm = float(vis.gaze_jacobian_24x2.norm().item())
+            self.assertGreater(jac_norm, 1e-3, msg=f"gaze_jacobian collapsed at tick {t}: {jac_norm}")
+
+    def test_03_module21_math_hardening(self) -> None:
+        eye16 = torch.eye(16, dtype=torch.float64)
+        jc, _, ra, alphas = decompose_jspace_cone_triad(eye16[0], eye16, eye16[15])
+        self.assertAlmostEqual(float(alphas[0].item()), 1.0, places=12)
+        self.assertAlmostEqual(float(jc.norm().item()), 1.0, places=12)
+        self.assertLess(float(ra.norm().item()), 1e-12)
+
+        w = torch.randn(10, 6, dtype=torch.float64)
+        x = torch.randn(6, dtype=torch.float64)
+        c_vec = torch.full((6,), 4.2, dtype=torch.float64)
+        p0 = dehaene_j_prime_project(w, x)
+        p_w = dehaene_j_prime_project(w + torch.full((1, 6), 3.1, dtype=torch.float64), x)
+        p_x = dehaene_j_prime_project(w, x + c_vec)
+        self.assertTrue(torch.allclose(p0, p_w, atol=1e-12))
+        self.assertTrue(torch.allclose(p0, p_x, atol=1e-12))
+        xb = torch.randn(5, 6, dtype=torch.float64)
+        self.assertEqual(tuple(dehaene_j_prime_project(w, xb).shape), (5, 10))
+
+        sub3 = anisotropic_ising_kz_laminar_shunt(torch.randn(4, 4, 4), beta=0.15, k_z=1.0)
+        sup2 = anisotropic_ising_kz_laminar_shunt(torch.randn(4, 4, 4), beta=0.50, k_z=0.0)
+        self.assertEqual(sub3["regime"], "SUBCRITICAL_3D")
+        self.assertEqual(sup2["regime"], "SUPERCRITICAL_2D_LAMINAR")
+
+        # Differential zero-mean shear torque across filled core lanes 0..7 must still be zeroed!
+        shear = torch.zeros((32, 3), dtype=torch.float32)
+        shear[:4] = torch.tensor([2.0, 0.0, 0.0])
+        shear[4:8] = torch.tensor([-2.0, 0.0, 0.0])
+        shielded, info = unsold_warp32_core_torque_shield(torch.randn(32, 4), shear, filled_l_max=1)
+        self.assertEqual(float(shielded[:8].abs().max().item()), 0.0)
+        self.assertEqual(info["core_net_torque_norm"], 0.0)
+
+        buf = ComovingNowSkewPadeBuffer(n_modes=8, gamma_exit=0.35)
+        inj = torch.tensor([0.5, 0.0, 0.0, 0.0, 0.2, 0.5, 0.2, 0.3], dtype=torch.float64)
+        for _ in range(200):
+            buf.step(dt=0.025, inject=inj)
+        self.assertLess(float((buf.state * buf.state).sum().item()), 100.0)
+
+    def test_04_unified_slots_checkpoint_preverify_pager_dream_and_hr_causality(self) -> None:
+        from mote.brain_checkpoint import BrainCheckpointManager
+        from mote.dream_node import ShadowDreamVerifierNode
+        from mote.phase1_cluster import Phase1ClusterConfig, RightHemisphereCompanionService, _CHORD_REQ, _CMD_SHUTDOWN, _CMD_STEP_CHORD, _CMD_HDR, _unpack_chord_response
+        from mote.slab_pager import MultiTierSlabPager
+
+        # 1. Unified pool/growth BF16 awake-slot ownership + 256x12b omega preservation
+        tori = ToriMind(pool_capacity_motes=300, device="cpu")
+        try:
+            # Customize per-spinor omega on a non-neonatal column 260
+            tori.growth.records[260] = tori.growth.records[0].__class__(
+                col_id=260, generation=1, age_ticks=100, last_routed_tick=1, is_awake=True, is_neonatal_core=False
+            )
+            slot260 = tori.pool.acquire_awake_slot(260, overlay=tori.overlay)
+            custom_om = torch.linspace(0.6, 1.4, 256, dtype=torch.float32)
+            tori.pool.omega_pool[260].copy_(custom_om)
+            hib = tori.growth.hibernate_lru_warm_motes(
+                tori.pool.psi_pool,
+                tori.pool.nf4_taps_u32,
+                tori.pool.scales_fp16,
+                tori.pool.w_out_scale_fp16,
+                tori.pool.omega_pool,
+                tori.pool.col_area_ids,
+                tori.pool.col_archetypes,
+                count=1,
+                col_awake_slots=tori.pool.col_awake_slots,
+                overlay=tori.overlay,
+                router=tori.router,
+                pool=tori.pool,
+                col_ahp_mask=tori.pool.col_ahp_mask,
+            )
+            self.assertEqual(hib, 1)
+            self.assertEqual(tori.pool._awake_slot_owner[slot260], -1)
+            tori.pool.omega_pool[260].fill_(1.0)
+            woke = tori.growth.wake_mote(
+                260,
+                psi_pool=tori.pool.psi_pool,
+                nf4_taps_u32=tori.pool.nf4_taps_u32,
+                scales_fp16=tori.pool.scales_fp16,
+                w_out_scale_fp16=tori.pool.w_out_scale_fp16,
+                omega_pool=tori.pool.omega_pool,
+                col_area_ids=tori.pool.col_area_ids,
+                col_archetypes=tori.pool.col_archetypes,
+                router=tori.router,
+                pool=tori.pool,
+                overlay=tori.overlay,
+                col_ahp_mask=tori.pool.col_ahp_mask,
+            )
+            self.assertTrue(woke)
+            self.assertLess(float((tori.pool.omega_pool[260] - custom_om).abs().max().item()), 1e-2)
+
+            # 2. Dream NREM warp_dirty preserves zero-delta warps bit-identically
+            slot0 = int(tori.pool.col_awake_slots[0].item())
+            tori.overlay.delta_w_bf16.zero_()
+            tori.overlay.delta_w_bf16[slot0, 128:160, :] = 0.08  # Warp 4 only
+            w0_before = tori.pool.nf4_taps_u32[0, :32].clone()
+            s0_before = tori.pool.scales_fp16[0, 0].clone()
+            dream = ShadowDreamVerifierNode(downscale_factor=1.0)
+            dream.run_sleep_cycle(tori, replay_episodes=[], blind_probes=[])
+            self.assertTrue(torch.equal(tori.pool.nf4_taps_u32[0, :32], w0_before))
+            self.assertTrue(torch.equal(tori.pool.scales_fp16[0, 0], s0_before))
+
+            # 3. Checkpoint saves growth._next_col_id, rebuilds awake slot table & pre-verifies SHA-256
+            with tempfile.TemporaryDirectory() as td:
+                cm = BrainCheckpointManager(td)
+                tori.growth._next_col_id = 277
+                tori.growth.tick = 42
+                sb = cm.save_checkpoint(tori)
+                tori.growth._next_col_id = 10
+                tori.pool._awake_slot_owner = [-1] * tori.pool.max_awake
+                cm.load_latest_checkpoint(tori)
+                self.assertEqual(tori.growth._next_col_id, 277)
+                self.assertEqual(tori.growth.tick, 42)
+                self.assertEqual(tori.pool._awake_slot_owner[int(tori.pool.col_awake_slots[0].item())], 0)
+
+                # Tamper shard 0 -> live tori.tick MUST stay unmutated!
+                tori.tick = 999
+                s0_path = cm.shards_dir / sb["shard_files"]["0"]
+                raw0 = bytearray(s0_path.read_bytes())
+                raw0[-1] ^= 0xFF
+                s0_path.write_bytes(bytes(raw0))
+                with self.assertRaises(RuntimeError):
+                    cm.load_latest_checkpoint(tori)
+                self.assertEqual(tori.tick, 999)
+
+            # 4. attach_slab_pager reserves neonatal slots and translates virtual gid >= pool.n_motes
+            pager = MultiTierSlabPager(tori.pool, max_virtual_motes=400, warm_ram_capacity_motes=128)
+            tori.attach_slab_pager(pager)
+            self.assertEqual(int(pager.vram_owner[0].item()), 0)
+            self.assertNotIn(0, pager._free_vram_stack)
+            pager.allocate_virtual_motes(40, area_offset=300) if "area_offset" in pager.allocate_virtual_motes.__code__.co_varnames else pager.allocate_virtual_motes(40)
+            # Ensure a virtual gid >= pool.n_motes exists in warm RAM and routes cleanly
+            gid_hi = max(300, pager.allocated_virtual_motes - 1)
+            if gid_hi >= pager.allocated_virtual_motes:
+                pager.allocate_virtual_motes(gid_hi - pager.allocated_virtual_motes + 1)
+            tori.router.register_column(gid_hi, torch.randn(126), subsystem="open_association_dmn", vram_resident=False)
+            loaded_slots, _ = pager.prefetch_to_vram([gid_hi], current_tick=tori.tick + 1, overlay=tori.overlay, router=tori.router)
+            self.assertEqual(len(loaded_slots), 1)
+            self.assertIn(gid_hi, tori.router._vram_resident)
+            rep = tori.step_awake_tick(aec_mic_pcm=None, camera_rgb=None, dt=0.025)
+            self.assertGreater(rep.active_motes, 0)
+        finally:
+            tori.close()
+
+        # 5. RightHemisphereCompanionService responds causally to distinct incoming H_L chords on area 43
+        def _probe_hr(chord_vals: list[float]) -> torch.Tensor:
+            from mote.fabric import DualSocketWhiteMatterFabric
+
+            svc = RightHemisphereCompanionService(Phase1ClusterConfig.for_loopback_test(), pool_capacity_motes=64, device="cpu")
+            p0, p1 = svc.start_background()
+            try:
+                cli = DualSocketWhiteMatterFabric(host="127.0.0.1", ch1_host="127.0.0.1")
+                cli.connect_pair(p0, p1, timeout=2.0)
+                try:
+                    # Two ticks so H_R steps with chord injected on Claustrum (43) and feeds back out
+                    cli.send_wave_ch0(_CHORD_REQ.pack(_CMD_STEP_CHORD, 1, *chord_vals))
+                    cli.recv_wave_ch0()
+                    cli.send_wave_ch0(_CHORD_REQ.pack(_CMD_STEP_CHORD, 2, *chord_vals))
+                    hr_out, _ = _unpack_chord_response(cli.recv_wave_ch0())
+                    cli.send_wave_ch0(_CMD_HDR.pack(_CMD_SHUTDOWN))
+                    cli.recv_wave_ch0()
+                    return hr_out.clone()
+                finally:
+                    cli.close()
+            finally:
+                svc.stop()
+
+        c_a = [1.0, 0.0, 0.0, 0.0] * 4
+        c_b = [0.0, 1.0, 0.0, 0.0] * 4
+        hr_a = _probe_hr(c_a)
+        hr_b = _probe_hr(c_b)
+        self.assertGreater(float((hr_a - hr_b).norm().item()), 1e-4, msg="H_R did not respond causally to area 43!")
+
+    def test_05_zpd_security_hardening(self) -> None:
+        # Relative player/, non-data/schema os-taxonomy, punctuation variants
+        denied = [
+            ("withmarbleapp/os-taxonomy", "ODbL-1.0", "player/index.js", "B", False),
+            ("withmarbleapp/os-taxonomy", "ODbL-1.0", "player", "B", False),
+            ("withmarbleapp/os-taxonomy", "ODbL-1.0", "src/app.json", "B", False),
+            ("usaco.guide", "MIT", "", "A", False),
+            ("Khan Content", "CC-BY-4.0", "", "A", False),
+            ("openscied/k-5", "CC-BY-4.0", "", "A", False),
+            ("openscied-9-12", "CC-BY-4.0", "", "A", False),
+        ]
+        for src, lic, ph, tier, vend in denied:
+            with self.subTest(src=src, path=ph):
+                with self.assertRaises(LicensePolicyViolationError):
+                    validate_cartridge_license_and_source(
+                        source_id=src, spdx_license=lic, path_hint=ph, tier=tier, vendored=vend
+                    )
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            data_dir = tdir / "data"
+            player_dir = tdir / "player"
+            data_dir.mkdir()
+            player_dir.mkdir()
+
+            # Valid external os-taxonomy data/ mount succeeds
+            good_path = data_dir / "mount.json"
+            good_bytes = json.dumps({"nodes": [{"node_id": "t0", "domain": "math", "hard_prereqs": []}]}).encode("utf-8")
+            good_path.write_bytes(good_bytes)
+            good_sha = hashlib.sha256(good_bytes).hexdigest()
+            m_ok = load_tier_b_pinned_mount("withmarbleapp/os-taxonomy", good_path, good_sha)
+            self.assertEqual(len(m_ok.nodes), 1)
+
+            # Symlink pointing into player/ is rejected!
+            bad_target = player_dir / "index.json"
+            bad_target.write_bytes(good_bytes)
+            sym_path = data_dir / "evil_link.json"
+            sym_path.symlink_to(bad_target)
+            with self.assertRaises(LicensePolicyViolationError):
+                load_tier_b_pinned_mount("withmarbleapp/os-taxonomy", sym_path, good_sha)
+
+            # Laundered CC-BY-NC-4.0 / Junyi sub-node inside Tier-B mount is rejected!
+            launder_path = data_dir / "launder.json"
+            launder_bytes = json.dumps({
+                "nodes": [{"node_id": "x0", "domain": "math", "source_id": "Junyi", "spdx_license": "CC-BY-NC-4.0"}]
+            }).encode("utf-8")
+            launder_path.write_bytes(launder_bytes)
+            with self.assertRaises(LicensePolicyViolationError):
+                load_tier_b_pinned_mount(
+                    "withmarbleapp/os-taxonomy", launder_path, hashlib.sha256(launder_bytes).hexdigest()
+                )
+
+            # Repo-internal Tier-B file is rejected as vendored!
+            repo_probe = REPO_ROOT / ".tmp_tier_b_probe_delete_me.json"
+            try:
+                repo_probe.write_bytes(good_bytes)
+                with self.assertRaises(LicensePolicyViolationError):
+                    load_tier_b_pinned_mount("commonsense/conceptnet5", repo_probe, good_sha)
+            finally:
+                repo_probe.unlink(missing_ok=True)
+
+
 if __name__ == "__main__":
     unittest.main()

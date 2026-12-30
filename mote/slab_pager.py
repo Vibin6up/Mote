@@ -280,7 +280,7 @@ class MultiTierSlabPager:
                 return s
         return -1
 
-    def _find_evictable_vram_slot(self, current_tick: int) -> int:
+    def _find_evictable_vram_slot(self, current_tick: int, *, protected_gids: Optional[set[int]] = None) -> int:
         n = int(self.pool.n_motes)
         cur = int(current_tick)
         best_slot = -1
@@ -290,6 +290,8 @@ class MultiTierSlabPager:
         scan = min(n, 512)
         for step in range(scan):
             idx = (start + step) % n
+            if protected_gids and int(self.vram_owner[idx].item()) in protected_gids:
+                continue
             age = cur - int(self.vram_loaded_tick[idx].item())
             if age >= self.min_dwell_ticks and age > best_age:
                 best_age = age
@@ -360,12 +362,28 @@ class MultiTierSlabPager:
         self.allocated_virtual_motes = end
         return start, end
 
+    def bind_existing_resident_columns(self, resident_ids: Sequence[int], current_tick: int = 0) -> None:
+        """Reserve already-populated pool slots so prefetch never clobbers neonatal Motes."""
+        reserved: set[int] = set()
+        for raw_cid in resident_ids:
+            cid = int(raw_cid)
+            if 0 <= cid < self.pool.n_motes and cid < self.max_virtual_motes:
+                self.page_table_vram[cid] = cid
+                self.vram_owner[cid] = cid
+                self.vram_loaded_tick[cid] = int(current_tick)
+                self.last_touch_tick[cid] = int(current_tick)
+                reserved.add(cid)
+        if reserved:
+            self._free_vram_stack = [s for s in self._free_vram_stack if s not in reserved]
+            self.allocated_virtual_motes = max(self.allocated_virtual_motes, max(reserved) + 1)
+
     def evict_vram_slot_to_warm(
         self,
         vram_slot: int,
         current_tick: int,
         *,
         overlay: Optional[AwakePlasticityOverlay] = None,
+        router: Optional[object] = None,
         force: bool = False,
     ) -> bool:
         """Evict a hot VRAM slot to warm RAM slab, strictly enforcing `tau_dwell >= min_dwell_ticks`."""
@@ -385,7 +403,7 @@ class MultiTierSlabPager:
             awake_slot = int(self.pool.col_awake_slots[vs].item())
             if 0 <= awake_slot < overlay.max_awake:
                 overlay.consolidate_slot_to_nf4(vs, awake_slot, self.pool.nf4_taps_u32, self.pool.scales_fp16)
-        self.pool.release_awake_slot(vs)
+        self.pool.release_awake_slot(vs, overlay=overlay)
 
         row = pack_mote_batch_to_2560b(
             psi_bx256x4=self.pool.psi_pool[vs : vs + 1],
@@ -415,6 +433,8 @@ class MultiTierSlabPager:
         self.pool.col_ahp_mask[vs] = 0
         self._free_vram_stack.append(vs)
         self.last_touch_tick[gid] = int(current_tick)
+        if router is not None and hasattr(router, "set_residency"):
+            router.set_residency(gid, False)  # type: ignore[attr-defined]
         self.evictions_total += 1
         return True
 
@@ -437,12 +457,20 @@ class MultiTierSlabPager:
         current_tick: int,
         *,
         overlay: Optional[AwakePlasticityOverlay] = None,
+        router: Optional[object] = None,
+        protected_ids: Optional[Sequence[int] | Tensor] = None,
     ) -> Tuple[List[int], List[int]]:
         """Page requested global Motes into hot VRAM slots (O(1) stack + 256x12-bit omega restore)."""
         if isinstance(global_mote_ids, Tensor):
             gids = [int(x) for x in global_mote_ids.detach().cpu().reshape(-1).tolist()]
         else:
             gids = [int(x) for x in global_mote_ids]
+        prot_set: set[int] = set()
+        if protected_ids is not None:
+            if isinstance(protected_ids, Tensor):
+                prot_set = {int(x) for x in protected_ids.detach().cpu().reshape(-1).tolist()}
+            else:
+                prot_set = {int(x) for x in protected_ids}
 
         slots_out: List[int] = []
         deferred: List[int] = []
@@ -458,12 +486,12 @@ class MultiTierSlabPager:
 
             target_vs = self._pop_free_vram_slot()
             if target_vs < 0:
-                target_vs = self._find_evictable_vram_slot(current_tick)
+                target_vs = self._find_evictable_vram_slot(current_tick, protected_gids=prot_set)
                 if target_vs < 0:
                     self.dwell_blocks_total += 1
                     deferred.append(gid)
                     continue
-                if not self.evict_vram_slot_to_warm(target_vs, current_tick, overlay=overlay):
+                if not self.evict_vram_slot_to_warm(target_vs, current_tick, overlay=overlay, router=router):
                     deferred.append(gid)
                     continue
                 # evict_vram_slot_to_warm pushed target_vs onto _free_vram_stack; re-pop it cleanly
@@ -478,7 +506,8 @@ class MultiTierSlabPager:
 
             unpacked = unpack_mote_batch_from_2560b(row)
             dev = self.pool.device
-            self.pool.release_awake_slot(target_vs)
+            self.pool.release_awake_slot(target_vs, overlay=overlay)
+            self.pool.acquire_awake_slot(target_vs, overlay=overlay)
             if self.prefetch_stream is not None:
                 with torch.cuda.stream(self.prefetch_stream):
                     self.pool.psi_pool[target_vs].copy_(unpacked["psi"][0].to(dev, non_blocking=True))
@@ -504,6 +533,8 @@ class MultiTierSlabPager:
             self.vram_owner[target_vs] = gid
             self.vram_loaded_tick[target_vs] = int(current_tick)
             self.last_touch_tick[gid] = int(current_tick)
+            if router is not None and hasattr(router, "set_residency"):
+                router.set_residency(gid, True)  # type: ignore[attr-defined]
             self.prefetches_total += 1
             slots_out.append(target_vs)
 

@@ -73,13 +73,12 @@ def anisotropic_ising_kz_laminar_shunt(
     else:
         out = x.clone()
     beta_f = float(beta)
-    beta_eff_3d = beta_f * (1.0 + kz_c)
+    beta_c_kz = BETA_C_2D_SQUARE / (1.0 + kz_c * (BETA_C_2D_SQUARE / BETA_C_3D_CUBIC - 1.0))
     in_laminar_window = BETA_C_3D_CUBIC < beta_f < BETA_C_2D_SQUARE
-    regime = (
-        "SUBCRITICAL_2D_LAMINAR"
-        if (kz_c <= 1e-6 and beta_f < BETA_C_2D_SQUARE)
-        else ("SUPERCRITICAL_3D_COUPLED" if beta_eff_3d > BETA_C_3D_CUBIC else "SUBCRITICAL_3D")
-    )
+    if kz_c <= 1e-6:
+        regime = "SUBCRITICAL_2D_LAMINAR" if beta_f < BETA_C_2D_SQUARE else "SUPERCRITICAL_2D_LAMINAR"
+    else:
+        regime = "SUPERCRITICAL_3D_COUPLED" if beta_f > beta_c_kz else "SUBCRITICAL_3D"
     # 8-character Kummer parity involution check on sheet index sign characters
     kummer_chars = torch.tensor([1 if ((i & 1) == 0) else -1 for i in range(8)], dtype=torch.float32)
     kummer_involution_err = float(((kummer_chars * kummer_chars) - 1.0).abs().max().item())
@@ -225,21 +224,18 @@ def unsold_warp32_core_torque_shield(
     core_end = sum(UNSOLD_WARP32_SHELL_SIZES[: max(0, min(4, int(filled_l_max) + 1))])
 
     cursor = 0
-    core_net_norm = 0.0
-    valence_net_norm = 0.0
     for l_idx, sz in enumerate(UNSOLD_WARP32_SHELL_SIZES):
         sl = slice(cursor, cursor + sz)
         if l_idx <= int(filled_l_max):
-            # Remove common-mode drift torque across closed isotropic core shell (exact 0 net torque!)
-            shell_mean = trq[sl].mean(dim=0, keepdim=True)
-            out_trq[sl] = trq[sl] - shell_mean
-            core_net_norm += float(out_trq[sl].sum(dim=0).norm().item())
+            # Filled closed core shells are strictly shielded from external torque (including shear)
+            out_trq[sl] = 0.0
         else:
             # Open valence shells remain 100% steerable
             out_trq[sl] = trq[sl]
-            valence_net_norm += float(out_trq[sl].sum(dim=0).norm().item())
         cursor += sz
 
+    core_net_norm = float(out_trq[:core_end].sum(dim=0).norm().item()) if core_end > 0 else 0.0
+    valence_net_norm = float(out_trq[core_end:].sum(dim=0).norm().item()) if core_end < 32 else 0.0
     _ = sp  # Preserves API symmetry with warp spinor layout
     return out_trq, {
         "core_lanes_shielded": float(core_end),
@@ -274,11 +270,12 @@ def a2_hex_slice_from_cuboctahedral(basis_13x3: Tensor | None = None) -> Tensor:
 
 # --- Theorem 8: Dehaene J'-space centered unembedding, K=16 cone triad & Steiner Witness lever ---
 def dehaene_j_prime_project(w_unembed: Tensor, x: Tensor) -> Tensor:
-    """Mean-centered unembedding projection annihilating common-mode c*1 drift."""
+    """Double-centered unembedding projection annihilating W+1*u^T & x+c*1 drift (supports (..., d))."""
     w = w_unembed.detach().to(dtype=torch.float64)
     xv = x.detach().to(dtype=torch.float64)
     w_c = w - w.mean(dim=0, keepdim=True)
-    return w_c @ xv
+    w_c = w_c - w_c.mean(dim=-1, keepdim=True)
+    return w_c @ xv if xv.dim() == 1 else xv @ w_c.T
 
 
 def decompose_jspace_cone_triad(
@@ -300,7 +297,7 @@ def decompose_jspace_cone_triad(
     # Non-negative ridge-projected cone activation (exact zero-drift remainder R_automatic)
     proj = b_u @ xv
     alphas = torch.clamp_min(proj, 0.0)
-    gram_norm = float((b_u @ b_u.T).norm(p=2).item())
+    gram_norm = float(torch.linalg.matrix_norm(b_u @ b_u.T, ord=2).item())
     if gram_norm > 1.0:
         alphas = alphas / gram_norm
     j_content = alphas @ b_u
@@ -372,11 +369,11 @@ class ComovingNowSkewPadeBuffer:
         return float((v @ (self.a_mat @ v)).item())
 
     def step(self, dt: float = 0.025, inject: Tensor | None = None) -> Tensor:
-        """Advance via unconditionally passive Cayley midpoint (I - dt/2 A)^-1 (I + dt/2 A)."""
-        if inject is not None:
-            self.state = self.state + inject.detach().to(dtype=torch.float64).reshape(self.n_modes)
+        """Advance via unconditionally passive Cayley midpoint (I - dt/2 A)^-1 ((I + dt/2 A) c + dt u)."""
         h = 0.5 * float(dt)
         eye = torch.eye(self.n_modes, dtype=torch.float64)
         rhs = (eye + h * self.a_mat) @ self.state
+        if inject is not None:
+            rhs = rhs + float(dt) * inject.detach().to(dtype=torch.float64).reshape(self.n_modes)
         self.state = torch.linalg.solve(eye - h * self.a_mat, rhs)
         return self.state.clone()

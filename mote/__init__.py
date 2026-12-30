@@ -135,6 +135,20 @@ from mote.cortical_plasticity import (
     InterArealTractPlasticity,
     LocalPredictiveCodingDictionary,
     PostMitosisPKMSpecializer,
+    compute_signal_shift_stretch,
+)
+from mote.dream_node import DREAM_SUMMARY_PAGE_ID
+from mote.live_devices import PartitionedBlockFDAFAEC
+from mote.tori import (
+    A1_AREA_ID,
+    DMN_AREA_ID,
+    HPC_CA1_AREA_ID,
+    MOTOR_SEED_ID,
+    STRIATUM_D1_AREA_ID,
+    V1_AREA_ID,
+    V1_PERIPH_AREA_ID,
+    VM1_VOCAL_AREA_ID,
+    VOCAL_AREA_ID,
 )
 from mote.slab_pager import (
     COLD_EXTENT_HEADER_BYTES,
@@ -190,7 +204,7 @@ from mote.topology import (
     WorkstationNodeSpec,
 )
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 __all__ = [
     "__version__",
@@ -307,6 +321,18 @@ __all__ = [
     "transverse_born_steer",
     "transverse_steering_cmi_bits",
     "unpack_rank1_tract_projection",
+    "A1_AREA_ID",
+    "DMN_AREA_ID",
+    "DREAM_SUMMARY_PAGE_ID",
+    "HPC_CA1_AREA_ID",
+    "MOTOR_SEED_ID",
+    "PartitionedBlockFDAFAEC",
+    "STRIATUM_D1_AREA_ID",
+    "V1_AREA_ID",
+    "V1_PERIPH_AREA_ID",
+    "VM1_VOCAL_AREA_ID",
+    "VOCAL_AREA_ID",
+    "compute_signal_shift_stretch",
     "ALLOWED_TIER_A_LICENSES",
     "ALLOWED_TIER_B_LICENSES",
     "BETA_C_2D_SQUARE",

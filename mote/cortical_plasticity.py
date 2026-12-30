@@ -30,19 +30,18 @@ def compute_signal_shift_stretch(
     prev: Optional[Tensor],
     *,
     eps: float = 1e-4,
+    batch_temporal: bool = False,
 ) -> Tuple[float, float]:
     """Derive affine (stretch_p, shift_b) from real signal variance ratio & mean shift.
 
-    Returns `(1.0, 0.0)` on constant, stationary, or zero-history inputs so the
-    shift-stretch commutator blocks plasticity on static noise without dummy constants.
+    When `prev` matches `curr.shape`, compares temporal `curr` vs. `prev` directly so
+    spatially heterogeneous yet time-stationary states (e.g. frozen `(64, 4)` `l23_64`)
+    yield `(1.0, 0.0)`. Multi-sample intra-batch splitting runs only when `batch_temporal=True`.
     """
     c = curr.detach().float()
-    if c.dim() >= 2 and int(c.shape[0]) >= 2 and prev is None:
-        mid = int(c.shape[0]) // 2
-        p = c[:mid]
-        c = c[mid:]
-    elif c.dim() >= 2 and int(c.shape[0]) >= 2:
-        # Multi-sample batch: compare temporal halves directly (0 on constant/identical batches).
+    if prev is not None and tuple(prev.shape) == tuple(c.shape):
+        p = prev.detach().float()
+    elif batch_temporal and c.dim() >= 2 and int(c.shape[0]) >= 2:
         mid = int(c.shape[0]) // 2
         p = c[:mid]
         c = c[mid:]
@@ -161,6 +160,7 @@ class PostMitosisPKMSpecializer:
 
     def __init__(self) -> None:
         self.keys_126: Dict[int, Tensor] = {}
+        self.sister_pairs: List[Tuple[int, int]] = []
 
     @staticmethod
     def _unit(x: Tensor) -> Tensor:
@@ -196,6 +196,9 @@ class PostMitosisPKMSpecializer:
         r_perp = r_perp / rn if rn > 1e-8 else r_perp
         k_c = self._unit(k_p + float(init_ortho_eps) * r_perp)
         self.keys_126[cid] = k_c
+        pair = (pid, cid)
+        if pair not in self.sister_pairs:
+            self.sister_pairs.append(pair)
         router.register_column(cid, k_c, subsystem=subsystem, vram_resident=True)
         return k_p.clone(), k_c.clone()
 
@@ -303,7 +306,7 @@ class LocalPredictiveCodingDictionary:
         err_before = float(err.pow(2).sum(dim=-1).mean().item())
         x_f = x.detach().float().cpu().reshape(-1, self.d_in)
         if stretch_p is None or shift_b is None:
-            p_auto, b_auto = compute_signal_shift_stretch(x_f, self._prev_x)
+            p_auto, b_auto = compute_signal_shift_stretch(x_f, self._prev_x, batch_temporal=True)
             p_eff = p_auto if stretch_p is None else float(stretch_p)
             b_eff = b_auto if shift_b is None else float(shift_b)
         else:

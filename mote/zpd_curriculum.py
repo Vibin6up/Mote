@@ -65,32 +65,27 @@ DENYLIST_LICENSE_PATTERNS: Tuple[str, ...] = (
 DENYLIST_SOURCE_SUBSTRINGS: Tuple[str, ...] = (
     "junyi",
     "assistments",
-    "khan-content",
-    "khan_content",
-    "khan_academy",
+    "khan content",
+    "khan academy",
+    "khanacademy",
     "mooccubex",
-    "al-cpl",
-    "al_cpl",
+    "al cpl",
     "lecturebank",
     "usaco guide",
-    "usaco-guide",
-    "usaco_guide",
-    "developer-roadmap",
-    "developer_roadmap",
-    "k12-kgraph",
-    "k12_kgraph",
-    "cn-k12-math-knowledge-graph",
+    "usacoguide",
+    "developer roadmap",
+    "k12 kgraph",
+    "cn k12 math knowledge graph",
     "morpholex",
     "norare",
-    "openscied k-5",
-    "openscied-k-5",
-    "openscied_k_5",
-    "openscied 9-12",
-    "openscied-9-12",
-    "openscied_9_12",
+    "openscied k 5",
+    "openscied k5",
+    "openscied 9 12",
+    "openscied 912",
     "wordbankr",
-    "os-taxonomy/player",
 )
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @dataclass(frozen=True)
@@ -187,15 +182,31 @@ def validate_cartridge_license_and_source(
         if re.search(pat, lic_upper):
             raise LicensePolicyViolationError(f"Denied SPDX license {spdx_license!r} for source {source_id!r}.")
 
-    probe_text = f"{source_id} {path_hint}".replace("\\", "/").lower()
+    # Normalize punctuation separators so variants like `usaco.guide`, `Khan Content`, `openscied/k-5` match!
+    raw_probe = f"{source_id} {path_hint}".replace("\\", "/").lower()
+    norm_spaced = re.sub(r"[^a-z0-9]+", " ", raw_probe).strip()
+    norm_compact = re.sub(r"[^a-z0-9]+", "", raw_probe)
     for bad in DENYLIST_SOURCE_SUBSTRINGS:
-        if bad in probe_text:
+        if bad in norm_spaced or bad.replace(" ", "") in norm_compact:
             raise LicensePolicyViolationError(f"Denied restricted source/path matching {bad!r}: {source_id!r} ({path_hint!r}).")
 
-    # Enforce os-taxonomy data/+schema/ ONLY (hard-reject player/ regardless of prefix)
-    if "os-taxonomy" in probe_text:
-        if "/player/" in probe_text or probe_text.endswith("/player") or probe_text.startswith("player/"):
+    # Enforce per-spec forbidden_subdirs & allowed_subdirs on path segments (closes `player/index.js` & `os-taxonomy`)
+    path_norm = path_hint.replace("\\", "/").lower()
+    path_segs = [s for s in path_norm.split("/") if s and s != "."]
+    spec = TIER_A_CARTRIDGE_SCHEMAS.get(source_id) or TIER_B_MOUNT_SPECS.get(source_id)
+    if "os-taxonomy" in raw_probe or (spec is not None and spec.schema_id == "withmarbleapp/os-taxonomy"):
+        if "player" in path_segs:
             raise LicensePolicyViolationError("Denied os-taxonomy/player/ directory; mount data/ and schema/ only.")
+        if path_segs and not any(d in path_segs for d in ("data", "schema")):
+            raise LicensePolicyViolationError("Denied os-taxonomy path outside data/ or schema/.")
+    if spec is not None and path_segs:
+        for forb in spec.forbidden_subdirs:
+            if forb.lower() in path_segs:
+                raise LicensePolicyViolationError(f"Denied forbidden subdir {forb!r} for {source_id!r} ({path_hint!r}).")
+        if spec.allowed_subdirs and not any(a.lower() in path_segs for a in spec.allowed_subdirs):
+            raise LicensePolicyViolationError(
+                f"Path {path_hint!r} for {source_id!r} must reside under one of {spec.allowed_subdirs}."
+            )
 
     if tier == "A":
         if lic not in ALLOWED_TIER_A_LICENSES:
@@ -328,10 +339,11 @@ class ZPDCartridgeManifest:
     ranks_u16: Dict[str, int] = field(default_factory=dict)
     sha256: str = ""
 
-    def compile_and_validate(self, *, vendored: bool = False) -> None:
+    def compile_and_validate(self, *, vendored: bool = False, path_hint: str = "") -> None:
         validate_cartridge_license_and_source(
             source_id=self.manifest_id,
             spdx_license=self.spdx_license,
+            path_hint=path_hint,
             tier=self.tier,
             vendored=vendored,
         )
@@ -339,6 +351,7 @@ class ZPDCartridgeManifest:
             validate_cartridge_license_and_source(
                 source_id=n.source_id,
                 spdx_license=n.spdx_license,
+                path_hint=path_hint,
                 tier=self.tier,
                 vendored=vendored,
             )
@@ -365,11 +378,14 @@ class ZPDCartridgeManifest:
 
 
 def load_zpd_manifest_file(path: str | Path, *, vendored: bool = True) -> ZPDCartridgeManifest:
-    """Load, license-check, and Tarjan-validate a Tier-A JSON ZPD manifest."""
+    """Load, license-check (incl. resolved symlink target), and Tarjan-validate a Tier-A JSON ZPD manifest."""
     p = Path(path)
-    raw = p.read_bytes()
+    p_res = p.resolve()
+    hint = f"{p} {p_res}"
+    raw = p_res.read_bytes()
     doc = json.loads(raw.decode("utf-8"))
     tier = str(doc.get("tier", "A"))
+    in_repo = p_res.is_relative_to(_REPO_ROOT)
     nodes: Dict[str, ZPDNode] = {}
     for entry in doc.get("nodes", []):
         node = ZPDNode(
@@ -390,7 +406,7 @@ def load_zpd_manifest_file(path: str | Path, *, vendored: bool = True) -> ZPDCar
         nodes=nodes,
         sha256=hashlib.sha256(raw).hexdigest(),
     )
-    manifest.compile_and_validate(vendored=vendored if tier == "B" else False)
+    manifest.compile_and_validate(vendored=(vendored or in_repo) if tier == "B" else False, path_hint=hint)
     return manifest
 
 
@@ -406,21 +422,44 @@ def load_tier_b_pinned_mount(
         raise LicensePolicyViolationError(f"Unknown or unapproved Tier-B mount spec: {spec_id!r}.")
     spec = TIER_B_MOUNT_SPECS[spec_id]
     p = Path(file_path)
+    p_res = p.resolve()
+    hint = f"{p} {p_res}"
+    in_repo = p_res.is_relative_to(_REPO_ROOT)
     validate_cartridge_license_and_source(
         source_id=spec_id,
         spdx_license=spec.spdx_license,
-        path_hint=str(p),
+        path_hint=hint,
         tier="B",
-        vendored=False,
+        vendored=in_repo,
     )
-    raw = p.read_bytes()
+    raw = p_res.read_bytes()
     actual = hashlib.sha256(raw).hexdigest()
     if actual.lower() != expected_sha256.strip().lower():
         raise ValueError(f"SHA-256 mismatch on Tier-B mount {spec_id}: expected {expected_sha256}, got {actual}.")
     doc = json.loads(raw.decode("utf-8"))
+    if "spdx_license" in doc:
+        validate_cartridge_license_and_source(
+            source_id=spec_id,
+            spdx_license=str(doc["spdx_license"]),
+            path_hint=hint,
+            tier="B",
+            vendored=in_repo,
+        )
     raw_nodes = [
         e for e in doc.get("nodes", []) if float(e.get("confidence", 1.0)) >= float(min_confidence)
     ]
+    for e in raw_nodes:
+        # Prevent laundering denied sources/licenses inside a mounted Tier-B JSON payload!
+        node_src = str(e.get("source_id", spec_id))
+        node_lic = str(e.get("spdx_license", spec.spdx_license))
+        node_tier = "A" if (node_lic in ALLOWED_TIER_A_LICENSES and node_src != spec_id) else "B"
+        validate_cartridge_license_and_source(
+            source_id=node_src,
+            spdx_license=node_lic,
+            path_hint=hint,
+            tier=node_tier,
+            vendored=in_repo if node_tier == "B" else False,
+        )
     node_ids = [str(e["node_id"]) for e in raw_nodes]
     node_id_set = set(node_ids)
     # Apply deterministic back-edge SCC pruning for noisy graphs like ConceptNet5

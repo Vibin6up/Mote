@@ -2,7 +2,7 @@
 
 *Home of **`Tori`** — **Toroidal Omega Resonant Intelligence***
 
-`Mote` (`v0.7.0`, Apache-2.0) is a clean-room, sparse, growing bilateral neural architecture designed within [LocalRSI](https://github.com/Vibin6up/LocalRSI) (*RSI in every home*). It breaks past the `4.25 MiB` whole-brain cache ceiling of `Holofield v4.6.0` by factorizing cortical tissue into uniform **`256`-spinor 8-warp laminar toroidal microcolumns ("motes")** routed via an **`818 KiB` pinned Tier-0 L2 control plane** (`GA102` `4.125 MiB` max persisting ceiling) — rolling out in **two clear hardware phases**. Sprints `M0`–`M5` (`Gates M-01..M-06`) and **all Phase-1 Brain Construction Sprints `B1`–`B5` (`Gates B-01..B-05`)** are complete (`0 B` `SM_86` spills, `2` Lean modules / `21` theorems, `64`-area `34,816 B` `SLN` connectome, flat slab pager, atomic `0600` checkpoints, 3-scope plasticity, `16+4`-tube Kelly–Lochbaum vocal waveguide, live 2-PC `H_L ↔ H_R` runner, PipeWire/V4L2 adapters, and 64-area Brain Observatory — ready for live neonatal wake-up).
+`Mote` (`v0.8.0`, Apache-2.0) is a clean-room, sparse, growing bilateral neural architecture designed within [LocalRSI](https://github.com/Vibin6up/LocalRSI) (*RSI in every home*). It breaks past the `4.25 MiB` whole-brain cache ceiling of `Holofield v4.6.0` by factorizing cortical tissue into uniform **`256`-spinor 8-warp laminar toroidal microcolumns ("motes")** routed via an **`818 KiB` pinned Tier-0 L2 control plane** (`GA102` `4.125 MiB` max persisting ceiling) — rolling out in **two clear hardware phases**. Sprints `M0`–`M5` (`Gates M-01..M-06`), **all Phase-1 Brain Construction Sprints `B1`–`B5` (`Gates B-01..B-05`)**, **`QCPF v1.3.0` Module 21 (`Gate T-01`)**, **full 5-category (`A–E`) + 3-agent red-team hardening**, and the **Universal Multi-Tier ZPD DAG Cartridge Compiler** are complete (`63 regs`, `0 B` `SM_86` spills, `3` Lean modules / `30` zero-`Mathlib` theorems, `64`-area `34,816 B` `SLN` connectome, flat slab pager w/ base-`819` `549.7B`-neuron addressing, `<= 64 MiB` streaming `0600` checkpoints, `int64` `40`-bit `BTSP` ring, `O(128^3)` Woodbury Holon, causal 1-delay Householder vocal waveguide, `150 ms` block-FDAF AEC, fixed-port `29500/29501` `2 MiB` `Ch1` framing, `python3 -m mote` boot CLI, and 64-area Brain Observatory — ready for live neonatal wake-up).
 
 > **Why `Tori` — Toroidal Omega Resonant Intelligence?**
 > - **$\Omega(\cdot)$ (Big-Omega):** Minimal asymptotic arithmetic tensor complexity per step (zero-SFU quaternion/Cayley FMA floor).
@@ -28,17 +28,22 @@
 - [docs/PHASE1_LIVE_HARDWARE_AUDIT.md](docs/PHASE1_LIVE_HARDWARE_AUDIT.md) — Exact read-only hardware audit of PC #1 (`9950X`, dual `RTL8126` `5GbE`) & PC #2 (`HermesPC` `1950X`), direct `10.10.10.0/30` link, and incoming `5GbE` card upgrade notes.
 - [docs/TORI_BRAIN_BLUEPRINT.md](docs/TORI_BRAIN_BLUEPRINT.md) — Complete Phase-1 full-brain blueprint (`64` areas, `34,816 B` white-matter delay bus, 3-scope plasticity, Kelly–Lochbaum vocal tract, flat slab pager, and Sprints `B1–B5`).
 - [ARCHITECTURE_MASTER_PLAN.md](ARCHITECTURE_MASTER_PLAN.md) — `256`-spinor `Mote` tile anatomy, 5-tier hierarchy, gyrencephalic budding/ATP homeostasis, and two-phase roadmap (`M0`–`M6`).
-- `lean/MoteInvariants/` — Zero-Mathlib Lean `v4.14.0` formal proofs (`ColumnMoEAndClusterTopology.lean` + `OctonionicAgencyAndCommunicatingCells.lean`, `2` modules / `21` theorems, `0` `sorry`/`admit`/`axiom`, SHA-256 locked in `SPEC_LOCK.json`).
-- `mote/` — Day-1 Python seed package (`topology.py`, `column_spec.py`) validating Phase 1/Phase 2 hardware rules, L2 budgets, and zero-shock symmetric column budding.
+- `lean/MoteInvariants/` — Zero-Mathlib Lean `v4.14.0` formal proofs (`ColumnMoEAndClusterTopology.lean`, `OctonionicAgencyAndCommunicatingCells.lean`, and `IsingLayerJSpaceAndWitnessShells.lean`, `3` modules / `30` theorems, `0` `sorry`/`admit`/`axiom`, SHA-256 locked in `SPEC_LOCK.json`).
+- `mote/` — Full Phase-1 engine & runtime package (CUDA `SM_86` kernel, `witness_jspace.py`, `zpd_curriculum.py`, `phase1_cluster.py`, `vocal_waveguide.py`, `live_devices.py`, `observatory.py`, and `python3 -m mote` CLI).
 - `tests/` — Unit & formal-lock verification suite (`unittest`).
 
-## Quick Start (Day-1 Verification)
+## Quick Start (`v0.8.0` Verification & Boot CLI)
 
 ```bash
 export CUDA_HOME=/usr/local/cuda
 export PATH="$HOME/.elan/bin:/usr/local/cuda/bin:$PATH"
 (cd lean/MoteInvariants && lake build)
 PYTHONPATH=. python3 -m unittest discover -s tests -v
+python3 -m mote zpd-validate
+# PC #2 (H_R companion daemon, fixed ports 29500/29501):
+python3 -m mote hr-daemon --device auto --motes auto
+# PC #1 (Tori awake 40 Hz executive loop):
+python3 -m mote awake --hr-ch0 10.10.10.2 --hr-ch1 192.168.4.49 --audio pipewire --camera v4l2
 ```
 
 ## License & Grounded Framing

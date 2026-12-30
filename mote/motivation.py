@@ -272,8 +272,9 @@ class ToriMotivationalHomeostat:
         alpha_s = 1.0 - math.exp(-safe_dt / self.tau_lp_slow_s)
         e_norm = max(0.0, min(1.0, float(pred_error)))
         st.total_elapsed_s += safe_dt
-        # Warm-start area EMAs on first visit (prevents tick-1 2.8-hour curiosity lockout!).
-        if ((st.area_seen_mask >> a) & 1) == 0:
+        # Warm-start area EMAs on first active sensory visit (prevents silent-tick 1.8 h lockout!).
+        active_sense = (float(stim_energy) > 1e-3) and (e_norm > 1e-3)
+        if active_sense and ((st.area_seen_mask >> a) & 1) == 0:
             st.area_seen_mask |= 1 << a
             st.err_ema_fast_area[a] = e_norm
             st.err_ema_slow_area[a] = e_norm
@@ -292,8 +293,11 @@ class ToriMotivationalHomeostat:
         lp_clean = raw_gain - reg_pen
         w_zpd = goldilocks_zpd_weight(e_s)
         lp_reward = self.alpha_lp * w_zpd * lp_clean
-        # Slowly relax frontier upward only at forgetting rate (blocks oscillation farming!)
-        st.competence_frontier_area[a] = min(frontier, e_s) + 1e-4 * safe_dt * (1.0 - frontier)
+        # Slowly relax frontier upward only at forgetting rate; ratchet down only on active input!
+        if active_sense:
+            st.competence_frontier_area[a] = min(frontier, e_s) + 1e-4 * safe_dt * (1.0 - frontier)
+        else:
+            st.competence_frontier_area[a] = frontier + 1e-4 * safe_dt * (1.0 - frontier)
 
         if lp_clean > 1e-3:
             st.curiosity_appetite = max(0.0, st.curiosity_appetite - 0.12 * lp_clean)
@@ -346,10 +350,8 @@ class ToriMotivationalHomeostat:
             st.unanswered_solicitations = 0
             st.social_cooldown_s = max(0.0, st.social_cooldown_s - safe_dt)
             if social_interaction > 0.0 or human_speaking:
-                passive = 0.04 * safe_dt if human_speaking else 0.0  # ~25 s natural social satiety
-                st.social_affiliation_drive = max(
-                    0.0, st.social_affiliation_drive - 0.4 * social_interaction - passive
-                )
+                drain = (0.16 * max(0.0, float(social_interaction)) + (0.04 if human_speaking else 0.0)) * safe_dt
+                st.social_affiliation_drive = max(0.0, st.social_affiliation_drive - drain)
         else:
             st.time_since_human_turn_s += safe_dt
             st.quiet_room_elapsed_s += safe_dt

@@ -157,10 +157,14 @@ class GyrencephalicGrowthController:
         col_awake_slots: Optional[Tensor] = None,
         overlay: Optional[AwakePlasticityOverlay] = None,
         router: Optional[ProductKeyThalamicRouter] = None,
+        pool: Optional[object] = None,
+        col_ahp_mask: Optional[Tensor] = None,
     ) -> int:
-        """Losslessly consolidate BF16 delta, pack full 128 B header, and deflate to 2,560 B."""
+        """Losslessly consolidate BF16 delta, pack full 256x12b omega + ahp_mask into 2,560 B."""
         if count <= 0:
             return 0
+        from mote.slab_pager import pack_mote_batch_to_2560b
+
         candidates = [
             r for r in self.records.values() if r.is_awake and not r.is_neonatal_core
         ]
@@ -169,33 +173,39 @@ class GyrencephalicGrowthController:
         candidates.sort(key=lambda r: (r.last_routed_tick, r.age_ticks))
 
         hibernated = 0
-        nf4_pad = torch.zeros((1408,), dtype=torch.uint8)
         for rec in candidates[:count]:
             cid = rec.col_id
             if cid < psi_pool.shape[0]:
-                # 1. Consolidate pending BF16 fast weights before hibernation & free awake slot
+                # 1. Consolidate pending BF16 fast weights before hibernation & release slot via pool
                 if col_awake_slots is not None and overlay is not None:
                     slot = int(col_awake_slots[cid].item())
                     if slot >= 0:
                         overlay.consolidate_slot_to_nf4(cid, slot, nf4_taps_u32, scales_fp16)
-                        col_awake_slots[cid] = -1
-                        self._free_awake_slots.append(slot)
+                        if pool is not None and hasattr(pool, "release_awake_slot"):
+                            pool.release_awake_slot(cid, overlay=overlay)  # type: ignore[attr-defined]
+                        else:
+                            col_awake_slots[cid] = -1
+                            self._free_awake_slots.append(slot)
 
-                # 2. Pack full 128 B header preserving ALL fp16 scales + structural metadata
-                hdr_bytes = pack_mote_header_128b(
-                    scales_fp16=scales_fp16[cid],
-                    w_out_scale_fp16=float(w_out_scale_fp16[cid].float().item()),
-                    omega_mean=float(omega_pool[cid].float().mean().item()),
-                    area_id=int(col_area_ids[cid].item()),
-                    archetype=int(col_archetypes[cid].item()),
-                    generation=rec.generation,
+                # 2. Pack full 2,560 B row preserving fp16 scales, 256x12-bit omega & ahp_mask
+                ahp_t = (
+                    col_ahp_mask[cid : cid + 1]
+                    if col_ahp_mask is not None
+                    else torch.zeros((1,), dtype=torch.uint8, device=psi_pool.device)
                 )
-                raw_taps = nf4_taps_u32[cid].detach().cpu().view(torch.uint8).reshape(1024)
-                nf4_buf = nf4_pad.clone()
-                nf4_buf[:1024] = raw_taps
-                self.quiescent_blobs[cid] = deflate_mote_to_quiescent_2560b(
-                    psi_pool[cid], hdr_bytes, nf4_buf
+                packed = pack_mote_batch_to_2560b(
+                    psi_bx256x4=psi_pool[cid : cid + 1],
+                    scales_bx8_fp16=scales_fp16[cid : cid + 1],
+                    w_out_scale_b_fp16=w_out_scale_fp16[cid : cid + 1],
+                    omega_mean_b=omega_pool[cid : cid + 1].float().mean(dim=-1),
+                    omega_bx256=omega_pool[cid : cid + 1],
+                    area_id_b=col_area_ids[cid : cid + 1],
+                    archetype_b=col_archetypes[cid : cid + 1],
+                    generation_b=torch.tensor([rec.generation], dtype=torch.int32),
+                    ahp_mask_b=ahp_t,
+                    nf4_taps_bx256_i32=nf4_taps_u32[cid : cid + 1],
                 )
+                self.quiescent_blobs[cid] = packed[0].numpy().tobytes()
             rec.is_awake = False
             if router is not None:
                 router.set_residency(cid, False)
@@ -215,24 +225,33 @@ class GyrencephalicGrowthController:
         col_area_ids: Tensor,
         col_archetypes: Tensor,
         router: Optional[ProductKeyThalamicRouter] = None,
+        pool: Optional[object] = None,
+        overlay: Optional[AwakePlasticityOverlay] = None,
+        col_ahp_mask: Optional[Tensor] = None,
     ) -> bool:
-        """Inflate a 2,560 B quiescent Mote back into VRAM preserving scales, area & archetype."""
+        """Inflate a 2,560 B quiescent Mote back into VRAM preserving 256x12b omega & ahp_mask."""
         cid = int(col_id)
         blob = self.quiescent_blobs.pop(cid, None)
         if blob is None:
             return False
-        psi_rt, hdr_u8, nf4_u8 = inflate_quiescent_2560b_psi(blob, device=psi_pool.device)
-        meta = unpack_mote_header_128b(hdr_u8.cpu().numpy().tobytes())
-        psi_pool[cid].copy_(psi_rt)
-        nf4_taps_u32[cid].copy_(nf4_u8[:1024].view(torch.int32).to(nf4_taps_u32.device))
-        scales_fp16[cid].copy_(torch.tensor(meta.scales_fp16, dtype=torch.float16, device=scales_fp16.device))
-        w_out_scale_fp16[cid] = torch.tensor(meta.w_out_scale_fp16, dtype=torch.float16, device=w_out_scale_fp16.device)
-        omega_pool[cid].fill_(meta.omega_mean_fp16)
-        col_area_ids[cid] = meta.area_id
-        col_archetypes[cid] = meta.archetype
+        from mote.slab_pager import unpack_mote_batch_from_2560b
+
+        raw_row = torch.frombuffer(bytearray(blob), dtype=torch.uint8).view(1, 2560)
+        unpacked = unpack_mote_batch_from_2560b(raw_row)
+        psi_pool[cid].copy_(unpacked["psi"][0].to(psi_pool.device))
+        nf4_taps_u32[cid].copy_(unpacked["nf4_taps_u32"][0].to(nf4_taps_u32.device))
+        scales_fp16[cid].copy_(unpacked["scales_fp16"][0].to(scales_fp16.device))
+        w_out_scale_fp16[cid] = unpacked["w_out_scale_fp16"][0].to(w_out_scale_fp16.device)
+        omega_pool[cid].copy_(unpacked["omega_256"][0].to(omega_pool.device))
+        col_area_ids[cid] = unpacked["area_id"][0].to(col_area_ids.device)
+        col_archetypes[cid] = unpacked["archetype"][0].to(col_archetypes.device)
+        if col_ahp_mask is not None:
+            col_ahp_mask[cid] = unpacked["ahp_mask"][0].to(col_ahp_mask.device)
+        if pool is not None and hasattr(pool, "acquire_awake_slot"):
+            pool.acquire_awake_slot(cid, overlay=overlay)  # type: ignore[attr-defined]
         rec = self.records.get(cid)
         if rec is not None:
-            rec.generation = meta.generation
+            rec.generation = int(unpacked["generation"][0].item())
             rec.is_awake = True
             rec.last_routed_tick = self.tick
         if router is not None:
@@ -257,6 +276,8 @@ class GyrencephalicGrowthController:
         overlay: Optional[AwakePlasticityOverlay] = None,
         router: Optional[ProductKeyThalamicRouter] = None,
         pkm_specializer: Optional[object] = None,
+        pool: Optional[object] = None,
+        col_ahp_mask: Optional[Tensor] = None,
         sentinel_ids: Optional[List[int]] = None,
         max_splits_per_tick: int = 8,
     ) -> GrowthTickReport:
@@ -328,6 +349,8 @@ class GyrencephalicGrowthController:
                     col_awake_slots=col_awake_slots,
                     overlay=overlay,
                     router=router,
+                    pool=pool,
+                    col_ahp_mask=col_ahp_mask,
                 )
 
             child_id = self._next_col_id
@@ -366,7 +389,9 @@ class GyrencephalicGrowthController:
                 else:
                     gen_k = torch.Generator().manual_seed(10_000 + child_id)
                     router.register_column(child_id, torch.randn(126, generator=gen_k), subsystem=parent_sub, vram_resident=True)
-            if col_awake_slots is not None and overlay is not None:
+            if pool is not None and hasattr(pool, "acquire_awake_slot"):
+                pool.acquire_awake_slot(child_id, overlay=overlay)  # type: ignore[attr-defined]
+            elif col_awake_slots is not None and overlay is not None:
                 c_slot = -1
                 if self._free_awake_slots:
                     c_slot = self._free_awake_slots.pop()

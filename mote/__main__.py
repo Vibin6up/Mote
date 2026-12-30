@@ -213,8 +213,19 @@ def _cmd_awake(args: argparse.Namespace) -> int:
             if last_summary.report.bilateral.neuromod.recommended_mode == "REST_CONSOLIDATE":
                 dream.run_sleep_cycle(tori, replay_episodes=[], blind_probes=[])
 
+            if zpd_sched is not None:
+                front = zpd_sched.frontier()
+                if front:
+                    lp_cur = max(0.0, float(last_summary.report.bilateral.neuromod.lp_reward))
+                    zpd_sched.update_lp(front[0].node_id, lp_cur)
+
             if args.report_every > 0 and (t_idx % int(args.report_every)) == 0:
-                snap = obs.capture_snapshot(tori, last_report=last_summary.report, cluster_runner=runner)
+                snap = obs.capture_snapshot(
+                    tori,
+                    last_report=last_summary.report,
+                    cluster_runner=runner,
+                    zpd_remaining_nodes=(zpd_sched.remaining_count if zpd_sched is not None else 0),
+                )
                 print(obs.render_ascii_dashboard(snap))
 
             elapsed = time.monotonic() - t0

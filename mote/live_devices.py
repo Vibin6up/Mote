@@ -322,6 +322,9 @@ class V4L2CameraAdapter:
         self.closed: bool = False
         self._ffmpeg_proc: Optional[subprocess.Popen[bytes]] = None
         self._v4l2_error: Optional[str] = None
+        self._latest_v4l2_frame: Optional[Tensor] = None
+        self._cam_lock = threading.Lock()
+        self._cam_thread: Optional[threading.Thread] = None
 
     def push_synthetic_frame(self, rgb_hwc: Tensor) -> None:
         self._pushed_frame = rgb_hwc.detach().float().cpu().clamp(0.0, 1.0).clone()
@@ -344,13 +347,14 @@ class V4L2CameraAdapter:
         b = (0.18 + 0.50 * body - 0.35 * (eye_l + eye_r)).clamp(0.0, 1.0)
         return torch.stack([r, g, b], dim=-1)
 
-    def _read_real_v4l2_frame(self) -> Optional[Tensor]:
-        """Read one real RGB24 frame from V4L2 device via ffmpeg pipe (zero fake fallback!)."""
+    def _start_v4l2_reader_if_needed(self) -> bool:
+        """Start non-blocking background ffmpeg V4L2 capture thread (never blocks 40 Hz audio)."""
+        if self._cam_thread is not None and self._cam_thread.is_alive():
+            return True
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg is None:
             self._v4l2_error = "ffmpeg_not_found"
-            return None
-        frame_bytes = self.width * self.height * 3
+            return False
         if self._ffmpeg_proc is None or self._ffmpeg_proc.poll() is not None:
             try:
                 self._ffmpeg_proc = subprocess.Popen(
@@ -375,17 +379,37 @@ class V4L2CameraAdapter:
                 )
             except OSError:
                 self._v4l2_error = "v4l2_open_failed"
-                return None
-        assert self._ffmpeg_proc.stdout is not None
-        buf = bytearray()
-        while len(buf) < frame_bytes:
-            chunk = self._ffmpeg_proc.stdout.read(frame_bytes - len(buf))
-            if not chunk:
-                self._v4l2_error = "v4l2_read_eof"
-                return None
-            buf.extend(chunk)
-        arr = torch.frombuffer(buf, dtype=torch.uint8).reshape(self.height, self.width, 3)
-        return arr.float() * (1.0 / 255.0)
+                return False
+
+        frame_bytes = self.width * self.height * 3
+
+        def _reader() -> None:
+            proc = self._ffmpeg_proc
+            while not self.closed and proc is not None and proc.stdout is not None:
+                buf = bytearray()
+                while len(buf) < frame_bytes and not self.closed:
+                    chunk = proc.stdout.read(frame_bytes - len(buf))
+                    if not chunk:
+                        self._v4l2_error = "v4l2_read_eof"
+                        return
+                    buf.extend(chunk)
+                if len(buf) == frame_bytes:
+                    arr = torch.frombuffer(buf, dtype=torch.uint8).reshape(self.height, self.width, 3)
+                    frame = arr.float() * (1.0 / 255.0)
+                    with self._cam_lock:
+                        self._latest_v4l2_frame = frame
+                        self._v4l2_error = None
+
+        self._cam_thread = threading.Thread(target=_reader, daemon=True)
+        self._cam_thread.start()
+        return True
+
+    def _read_real_v4l2_frame(self) -> Optional[Tensor]:
+        """Return latest captured RGB24 frame non-blockingly in O(1) (zero fake fallback!)."""
+        if not self._start_v4l2_reader_if_needed():
+            return None
+        with self._cam_lock:
+            return self._latest_v4l2_frame.clone() if self._latest_v4l2_frame is not None else None
 
     def read_frame(self, *, tick: int = 0) -> Tuple[Tensor, Optional[EpistemicQuestion]]:
         """Return `(H, W, 3)` float32 RGB in `[0, 1]` and honest epistemic question on failure."""
@@ -432,6 +456,9 @@ class V4L2CameraAdapter:
                 except OSError:
                     pass
             self._ffmpeg_proc = None
+        if self._cam_thread is not None and self._cam_thread.is_alive():
+            self._cam_thread.join(timeout=1.0)
+        self._cam_thread = None
 
 
 def run_live_device_selftest(ticks: int = 12) -> Dict[str, object]:

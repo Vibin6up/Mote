@@ -105,6 +105,22 @@ def _write_streaming_tensor_shard(
     return h.hexdigest(), total_written
 
 
+def _verify_file_sha256_streaming(path: Path, expected_sha256: str, *, chunk_bytes: int = _STREAM_CHUNK_BYTES) -> None:
+    """Pre-verify a shard's SHA-256 in <= chunk_bytes RAM before mutating any live state."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            buf = fh.read(int(chunk_bytes))
+            if not buf:
+                break
+            h.update(buf)
+    if h.hexdigest() != expected_sha256:
+        raise ValueError(f"Shard {path.name} SHA-256 integrity mismatch.")
+
+
+_MAX_MANIFEST_BYTES: int = 16 * 1024 * 1024
+
+
 def _read_streaming_tensor_shard(
     path: Path,
     expected_sha256: str,
@@ -122,6 +138,8 @@ def _read_streaming_tensor_shard(
         magic, mlen = _HDR_LEN_STRUCT.unpack(prefix)
         if magic != _STREAM_MAGIC:
             raise ValueError(f"Bad streaming shard magic in {path.name}")
+        if mlen > _MAX_MANIFEST_BYTES:
+            raise ValueError(f"Manifest length {mlen} exceeds safety cap {_MAX_MANIFEST_BYTES} in {path.name}")
         h.update(prefix)
         manifest_raw = fh.read(mlen)
         if len(manifest_raw) != mlen:
@@ -332,6 +350,10 @@ class BrainCheckpointManager:
                 "growth_quiescent_blobs": {int(k): bytes(v) for k, v in tori.growth.quiescent_blobs.items()},
                 "growth_exc_gain": float(tori.growth.exc_gain),
                 "growth_splits_total": int(tori.growth.splits_total),
+                "growth_next_col_id": int(tori.growth._next_col_id),
+                "growth_tick": int(tori.growth.tick),
+                "pkm_keys_126": {int(k): v.detach().cpu() for k, v in tori.pkm_specializer.keys_126.items()},
+                "pkm_sister_pairs": [list(p) for p in getattr(tori.pkm_specializer, "sister_pairs", [])],
                 "holon_keys": {k: v.detach().cpu() for k, v in tori.holon._keys.items()},
                 "holon_values": {k: v.detach().cpu() for k, v in tori.holon._values.items()},
                 "holon_entities": dict(tori.holon._entities),
@@ -430,16 +452,20 @@ class BrainCheckpointManager:
                 if merkle_radix_root(hashes) != sb["merkle_root"]:
                     raise ValueError(f"Superblock slot {slot} Merkle root mismatch.")
 
-                # Verify Shard 1 metadata first before mutating live tensors
+                # Pre-verify ALL shard SHA-256 digests in streaming <= 64 MiB reads BEFORE mutating live state!
+                s0_fname = sb["shard_files"]["0"]
+                s0_path = self.shards_dir / s0_fname
                 s1_fname = sb["shard_files"]["1"]
-                s1_raw = (self.shards_dir / s1_fname).read_bytes()
+                s1_path = self.shards_dir / s1_fname
+                _verify_file_sha256_streaming(s0_path, hashes[0], chunk_bytes=chunk_bytes)
+                s1_raw = s1_path.read_bytes()
                 if _sha256_bytes(s1_raw) != hashes[1]:
                     raise ValueError(f"Shard 1 ({s1_fname}) SHA-256 integrity mismatch.")
+                if pager is not None and "2" in sb["shard_files"]:
+                    _verify_file_sha256_streaming(self.shards_dir / sb["shard_files"]["2"], hashes[2], chunk_bytes=chunk_bytes)
                 s1 = _deserialize_torch_payload(s1_raw)
 
                 # Restore Shard 0 (streaming MTCK0800 or legacy torch_meta)
-                s0_fname = sb["shard_files"]["0"]
-                s0_path = self.shards_dir / s0_fname
                 s0_dsts = {
                     "control_plane_buffer": tori.control_plane.buffer,
                     "psi_pool": tori.pool.psi_pool,
@@ -463,6 +489,8 @@ class BrainCheckpointManager:
                     s0 = _deserialize_torch_payload(s0_raw)
                     for k, dst in s0_dsts.items():
                         dst.copy_(s0[k].to(tori.device))
+                if hasattr(tori.pool, "rebuild_awake_slot_table"):
+                    tori.pool.rebuild_awake_slot_table()
 
                 # Restore Shard 1: Router, Growth, Holon, Entities, Lexicon, Clock, Homeostat, DIVA, Crus, Dicts
                 tori.tick = int(s1["tick"])
@@ -483,6 +511,21 @@ class BrainCheckpointManager:
                 tori.growth.quiescent_blobs = {int(k): bytes(v) for k, v in s1["growth_quiescent_blobs"].items()}
                 tori.growth.exc_gain = float(s1["growth_exc_gain"])
                 tori.growth.splits_total = int(s1["growth_splits_total"])
+                tori.growth._next_col_id = int(
+                    s1.get("growth_next_col_id", max(tori.growth.records.keys(), default=-1) + 1)
+                )
+                tori.growth.tick = int(
+                    s1.get(
+                        "growth_tick",
+                        max((r.last_routed_tick for r in tori.growth.records.values()), default=0),
+                    )
+                )
+                if "pkm_keys_126" in s1:
+                    tori.pkm_specializer.keys_126 = {
+                        int(k): v.detach().cpu().clone() for k, v in s1["pkm_keys_126"].items()
+                    }
+                if "pkm_sister_pairs" in s1 and hasattr(tori.pkm_specializer, "sister_pairs"):
+                    tori.pkm_specializer.sister_pairs = [(int(p[0]), int(p[1])) for p in s1["pkm_sister_pairs"]]
 
                 tori.holon._keys = {k: v.clone() for k, v in s1["holon_keys"].items()}
                 tori.holon._values = {k: v.clone() for k, v in s1["holon_values"].items()}

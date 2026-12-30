@@ -46,7 +46,11 @@ from mote.io_cradle import (
 )
 from mote.nf4 import AwakePlasticityOverlay
 from mote.pkm_router import ProductKeyThalamicRouter
-from mote.witness_jspace import ComovingNowSkewPadeBuffer, chartres_next_shell
+from mote.witness_jspace import (
+    ComovingNowSkewPadeBuffer,
+    chartres_next_shell,
+    project_reward_orthogonal_witness,
+)
 
 # Canonical `connectome_64.py` area indices (eliminating all legacy M4 Brodmann collisions!).
 V1_AREA_ID = AREA_INDEX_BY_NAME["V1_foveal"]       # 0
@@ -584,8 +588,11 @@ class ToriMind:
         self._init_neonatal_subsystems()
 
     def attach_slab_pager(self, pager: object) -> None:
-        """Attach an optional MultiTierSlabPager for live miss prefetch inside step_awake_tick."""
+        """Attach a MultiTierSlabPager and reserve existing neonatal VRAM slots cleanly."""
         self.pager = pager
+        if hasattr(pager, "bind_existing_resident_columns"):
+            resident = sorted(int(x) for x in self.router._vram_resident)
+            pager.bind_existing_resident_columns(resident, current_tick=self.tick)  # type: ignore[attr-defined]
 
     def _init_neonatal_subsystems(self) -> None:
         n_seed = self.cfg.initial_motes
@@ -715,9 +722,22 @@ class ToriMind:
             q126 = q126 + 0.5 * vis.face_object_vec_128[:126]
         k_req = min(self._next_k_budget, 256, max(1, self.growth.awake_count))
         routing, routing_debt = self.router.route_query_with_debt(q126, k_active=max(1, k_req))
+        virtual_active_ids = routing.vram_hit_ids
         if self.pager is not None and int(routing.prefetch_miss_ids.numel()) > 0:
-            self.pager.prefetch_to_vram(routing.prefetch_miss_ids, self.tick, overlay=self.overlay)  # type: ignore[attr-defined]
-        active_ids = routing.vram_hit_ids
+            self.pager.prefetch_to_vram(  # type: ignore[attr-defined]
+                routing.prefetch_miss_ids,
+                self.tick,
+                overlay=self.overlay,
+                router=self.router,
+                protected_ids=virtual_active_ids,
+            )
+        if self.pager is not None and hasattr(self.pager, "page_table_vram") and int(virtual_active_ids.numel()) > 0:
+            phys = self.pager.page_table_vram[virtual_active_ids.detach().cpu().long()]  # type: ignore[attr-defined]
+            valid_m = phys >= 0
+            active_ids = phys[valid_m].to(device=self.device, dtype=torch.int32)
+            virtual_active_ids = virtual_active_ids[valid_m.to(virtual_active_ids.device)]
+        else:
+            active_ids = virtual_active_ids
 
         d_left_base, _ = self.bilateral.hemispheric_d_base(0.5)
         step_sum = self.pool.step_sparse(
@@ -731,7 +751,7 @@ class ToriMind:
             use_cuda_kernel=self.use_cuda,
             clone_outputs=True,
         )
-        self.btsp_ring.record_tick(self.tick, active_ids, mags=step_sum.phi_mean)
+        self.btsp_ring.record_tick(self.tick, virtual_active_ids, mags=step_sum.phi_mean)
 
         # Live AHP mask pulsing (engages refractory recirculation >= 0.88, releases <= 0.55)
         act_long = active_ids.long()
@@ -872,7 +892,24 @@ class ToriMind:
                 overlay=self.overlay,
                 router=self.router,
                 pkm_specializer=self.pkm_specializer,
+                pool=self.pool,
+                col_ahp_mask=self.pool.col_ahp_mask,
             )
+            if self.pkm_specializer.sister_pairs:
+                act_set = set(ids_list)
+                for pid, cid in self.pkm_specializer.sister_pairs[-16:]:
+                    if (pid in act_set or cid in act_set) and pid in self.pkm_specializer.keys_126 and cid in self.pkm_specializer.keys_126:
+                        p_area = int(self.pool.col_area_ids[pid].item()) & 63
+                        p_sub = self.router._col_subsystem.get(pid, CANONICAL_64_AREAS[p_area].subsystem)
+                        self.pkm_specializer.specialize_sister_pair(
+                            pid,
+                            cid,
+                            q126,
+                            da=bilat.neuromod.dopamine_da,
+                            lp=max(0.05, bilat.neuromod.epistemic_coherence_drive + 0.1),
+                            router=self.router,
+                            subsystem=p_sub,
+                        )
 
         # Update proper-time autobiographical clock (dtau_ext vs dtau_int) & co-moving NOW horizon
         external_active = (aud.source_tag in (SourceTag.OTHER_AGENT, SourceTag.SELF_VOCAL)) or (vis is not None)
@@ -882,10 +919,13 @@ class ToriMind:
         now_inj[:4] = l5_mean_4
         now_inj[4] = float(gnw_norm)
         now_inj[5] = float(bilat.lee_yang_parity_gap)
-        now_inj[6] = float(cur_pred_err)
-        now_inj[7] = float(routing_debt)
         now_state = self.comoving_now.step(dt=dt, inject=now_inj)
-        witness_norm_sq = float((now_state * now_state).sum().item())
+        # C2 Witness norm lock: project evaluative perturbations strictly orthogonal to now_state!
+        eval_xi = torch.zeros((self.comoving_now.n_modes,), dtype=torch.float64)
+        eval_xi[6] = float(cur_pred_err)
+        eval_xi[7] = float(routing_debt)
+        xi_orth = project_reward_orthogonal_witness(now_state, eval_xi)
+        witness_norm_sq = float((now_state * (now_state + xi_orth)).sum().item())
 
         # Quiet-room Default-Mode silent inner reflection -> staged strictly as HYPOTHESIS
         dmn_hid: Optional[str] = None

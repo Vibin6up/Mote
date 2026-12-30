@@ -200,8 +200,14 @@ class ShadowDreamVerifierNode:
                 base = unpack_mote_taps_nf4_u32(shadow_taps[dirty_cids], shadow_scales[dirty_cids])
                 delta = tori.overlay.delta_w_bf16[dirty_slots].float()
                 p_new, s_new = pack_mote_taps_nf4_u32(base + delta, stochastic_round=True, generator=gen)
-                shadow_taps[dirty_cids] = p_new
-                shadow_scales[dirty_cids] = s_new
+                # Preserve untouched warps bit-identically (zero stochastic drift on zero-delta warps!).
+                warp_dirty = delta.view(-1, 8, 32, 6).abs().amax(dim=(2, 3)) > 1e-12
+                shadow_taps[dirty_cids] = torch.where(
+                    warp_dirty.unsqueeze(-1),
+                    p_new.view(-1, 8, 32),
+                    shadow_taps[dirty_cids].view(-1, 8, 32),
+                ).view(-1, 256)
+                shadow_scales[dirty_cids] = torch.where(warp_dirty, s_new, shadow_scales[dirty_cids])
                 consolidated_slots = int(dirty_cids.numel())
             # Gentle Turrigiano NREM downscaling strictly on active/awake columns (preserves quiescent columns!).
             shadow_scales[valid_cids] = torch.clamp(

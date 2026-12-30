@@ -140,12 +140,17 @@ class RightHemisphereCompanionService:
         self.use_cuda_kernel = (self.device.type == "cuda") and torch.cuda.is_available()
         self.persistent_daemon = bool(persistent_daemon)
         self.pool = SparseMoteColumnPool(n_motes=pool_capacity_motes, device=self.device)
-        # Assign right-hemisphere-biased canonical areas across H_R pool
+        # Vectorized right-hemisphere-biased canonical area init (< 0.2 ms even at 2.62M motes!)
         r_areas = [a for a in CANONICAL_64_AREAS if a.lateralization in ("R", "B")]
-        for cid in range(self.pool.n_motes):
-            sp = r_areas[cid % len(r_areas)]
-            self.pool.col_area_ids[cid] = sp.area_idx
-            self.pool.col_archetypes[cid] = sp.archetype
+        idx = torch.arange(self.pool.n_motes, device=self.device) % len(r_areas)
+        area_lut = torch.tensor([a.area_idx for a in r_areas], dtype=torch.int32, device=self.device)
+        arch_lut = torch.tensor([a.archetype for a in r_areas], dtype=torch.uint8, device=self.device)
+        self.pool.col_area_ids.copy_(area_lut[idx])
+        self.pool.col_archetypes.copy_(arch_lut[idx])
+        self._hr_active_count = min(len(r_areas), self.pool.n_motes)
+        from mote.connectome_64 import WhiteMatterConnectome64
+
+        self.connectome = WhiteMatterConnectome64(self.pool.control_plane.white_matter_raw)
         self.fano_sync = FanoCallosalFrameSync()
         self.seqlock = CallosumSeqLock(pin_memory=False)
         self.dream_node = ShadowDreamVerifierNode()
@@ -252,17 +257,30 @@ class RightHemisphereCompanionService:
                         )
                         self.ticks_served += 1
                         self.fabric.send_wave_ch0(_pack_chord_response(hr_16, snap))
-                        # Feed incoming H_L callosal chord into H_R's Claustrum/association cavity (43)
+                        # Feed incoming H_L callosal chord into Claustrum (43) FF (L4) & FB (L5 apical BAC)
                         hl_4x4 = hl_16.view(4, 4).to(self.device)
-                        self.pool.control_plane.areal_cavities[0, 43, :4].copy_(hl_4x4)
-                        active = torch.arange(min(16, self.pool.n_motes), dtype=torch.int32, device=self.device)
+                        self.pool.control_plane.areal_cavities[0, 43, :64].copy_(hl_4x4.repeat(16, 1))
+                        self.pool.control_plane.areal_cavities[1, 43, :32].copy_(hl_4x4.repeat(8, 1))
+                        active = torch.arange(self._hr_active_count, dtype=torch.int32, device=self.device)
                         hr_step = self.pool.step_sparse(
                             active,
                             areal_ff=self.pool.control_plane.areal_cavities[0],
                             areal_fb=self.pool.control_plane.areal_cavities[1],
-                            steps=3,
+                            steps=4,
                             d_base=0.5 + self.d_right,
                             use_cuda_kernel=self.use_cuda_kernel,
+                        )
+                        # Propagate Claustrum (43) activity across H_R's 64-area connectome delay ring
+                        l23_64 = torch.zeros((64, 4), dtype=torch.float32, device=self.device)
+                        l5_64 = torch.zeros((64, 4), dtype=torch.float32, device=self.device)
+                        act_areas = self.pool.col_area_ids[active.long()].long().clamp(0, 63)
+                        l23_64.index_add_(0, act_areas, hr_step.l23_err.to(self.device))
+                        l5_64.index_add_(0, act_areas, hr_step.l5_out.to(self.device))
+                        self.connectome.step_delay_ring(
+                            l23_64,
+                            l5_64,
+                            areal_cavities=self.pool.control_plane.areal_cavities,
+                            cavity_mix=0.25,
                         )
                         hr_l5_cpu = hr_step.l5_out.detach().cpu()
                         self._latest_hr_16 = chebyshev_harmonic_chord_16d(hr_l5_cpu).mean(dim=0)

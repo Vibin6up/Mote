@@ -289,25 +289,9 @@ void mote_laminar_sparse_step_kernel(
         if (phi_raw < 1e-12f) {
             psi = make_float4(0.2f, 0.0f, 0.0f, 0.0f);
             phi_raw = 0.04f;
-        } else {
-            // Zero-SFU dyadic power-of-two scaling brings [1e-6, 100+] cleanly into [0.01, 4.0].
-            if (phi_raw < 0.01f) {
-                psi = make_float4(psi.x * 16.0f, psi.y * 16.0f, psi.z * 16.0f, psi.w * 16.0f);
-                phi_raw *= 256.0f;
-                if (phi_raw < 0.01f) {
-                    psi = make_float4(psi.x * 16.0f, psi.y * 16.0f, psi.z * 16.0f, psi.w * 16.0f);
-                    phi_raw *= 256.0f;
-                }
-            }
-            if (phi_raw > 4.0f) {
-                psi = make_float4(psi.x * 0.25f, psi.y * 0.25f, psi.z * 0.25f, psi.w * 0.25f);
-                phi_raw *= 0.0625f;
-                if (phi_raw > 4.0f) {
-                    psi = make_float4(psi.x * 0.25f, psi.y * 0.25f, psi.z * 0.25f, psi.w * 0.25f);
-                    phi_raw *= 0.0625f;
-                }
-            }
         }
+        // Compute target phi_new from UNSCALED phi_raw FIRST (eliminates 0.04 <-> 0.96 pole flips!).
+        const bool far_band = (phi_raw < 0.04f || phi_raw > phi_max);
         const float phi = fminf(phi_max, fmaxf(0.04f, phi_raw));
         const float w_quad = phi * (1.0f - phi);
         const float d_eff = d_base * fmaf(wk_kappa, w_quad, 1.0f);
@@ -316,18 +300,30 @@ void mote_laminar_sparse_step_kernel(
             d_phi -= dt * gamma_ahp * (phi - 0.5f);
         }
         const float phi_new = fminf(phi_max, fmaxf(0.04f, phi + d_phi));
+
+        // Zero-SFU dyadic range reduction relative to phi_new brings [1e-12, 1e7+] cleanly to [0.25, 4.0]*phi_new.
+        const float lo_rr = 0.25f * phi_new;
+        const float hi_rr = 4.0f * phi_new;
+        if (far_band) {
+            for (int rr = 0; rr < 12 && phi_raw < lo_rr; ++rr) {
+                psi = make_float4(psi.x * 4.0f, psi.y * 4.0f, psi.z * 4.0f, psi.w * 4.0f);
+                phi_raw *= 16.0f;
+            }
+            for (int rr = 0; rr < 12 && phi_raw > hi_rr; ++rr) {
+                psi = make_float4(psi.x * 0.25f, psi.y * 0.25f, psi.z * 0.25f, psi.w * 0.25f);
+                phi_raw *= 0.0625f;
+            }
+        }
         const float sc1 = (phi_raw + 3.0f * phi_new) * __frcp_rn(3.0f * phi_raw + phi_new);
         psi = make_float4(psi.x * sc1, psi.y * sc1, psi.z * sc1, psi.w * sc1);
-        // 2nd Pade refinement for out-of-band radial states (8-digit accuracy inside [0.04, phi_max], 0 SFUs)
-        if (phi_raw < 0.039f || phi_raw > phi_max) {
+        // Unconditional 2nd & 3rd Pade refinements on out-of-band radial states (8-digit accuracy, 0 SFUs).
+        if (far_band) {
             const float phi_mid = fmaxf(1e-12f, phi_raw * sc1 * sc1);
             const float sc2 = (phi_mid + 3.0f * phi_new) * __frcp_rn(3.0f * phi_mid + phi_new);
             psi = make_float4(psi.x * sc2, psi.y * sc2, psi.z * sc2, psi.w * sc2);
             const float phi_mid2 = fmaxf(1e-12f, phi_mid * sc2 * sc2);
-            if (phi_mid2 < 0.0399f || phi_mid2 > phi_max + 0.0001f) {
-                const float sc3 = (phi_mid2 + 3.0f * phi_new) * __frcp_rn(3.0f * phi_mid2 + phi_new);
-                psi = make_float4(psi.x * sc3, psi.y * sc3, psi.z * sc3, psi.w * sc3);
-            }
+            const float sc3 = (phi_mid2 + 3.0f * phi_new) * __frcp_rn(3.0f * phi_mid2 + phi_new);
+            psi = make_float4(psi.x * sc3, psi.y * sc3, psi.z * sc3, psi.w * sc3);
         }
     }
 

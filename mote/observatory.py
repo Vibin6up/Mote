@@ -64,6 +64,10 @@ class ObservatorySnapshot:
     fallback_single_pc: bool
     median_ch0_rtt_ms: float
     areas: List[AreaTelemetryEntry]
+    lee_yang_parity_gap: float = 0.0
+    chartres_shell_idx: int = 0
+    witness_norm_sq: float = 0.0
+    zpd_remaining_nodes: int = 0
 
 
 class ToriBrainObservatory:
@@ -76,6 +80,7 @@ class ToriBrainObservatory:
         last_report: Optional[ToriAwakeTickReport] = None,
         pager: Optional[object] = None,
         cluster_runner: Optional[Phase1BilateralClusterRunner] = None,
+        zpd_remaining_nodes: int = 0,
     ) -> ObservatorySnapshot:
         # Lock-free read of 64 B CallosumSeqLock (zero cuda.synchronize host stalls!)
         snap_cl = tori.bilateral.seqlock.read_watch()
@@ -101,7 +106,18 @@ class ToriBrainObservatory:
         d1 = tori.bilateral.opal.d1_go.detach().float().cpu().tolist()
         d2 = tori.bilateral.opal.d2_nogo.detach().float().cpu().tolist()
         stn = tori.bilateral.opal.stn_brake.detach().float().cpu().tolist()
-        area_ids = tori.pool.col_area_ids[: tori.growth.awake_count].detach().cpu().long()
+        if pager is not None and hasattr(pager, "vram_owner"):
+            occ = (pager.vram_owner >= 0).nonzero(as_tuple=False).reshape(-1)  # type: ignore[attr-defined]
+            area_ids = tori.pool.col_area_ids[occ.to(tori.pool.col_area_ids.device)].detach().cpu().long()
+        else:
+            awake_cids = [
+                cid for cid, r in tori.growth.records.items() if r.is_awake and 0 <= cid < tori.pool.n_motes
+            ]
+            if awake_cids:
+                idx_t = torch.tensor(awake_cids, dtype=torch.long, device=tori.pool.col_area_ids.device)
+                area_ids = tori.pool.col_area_ids[idx_t].detach().cpu().long()
+            else:
+                area_ids = torch.zeros((0,), dtype=torch.long)
         counts_64 = torch.bincount(area_ids.clamp(0, 63), minlength=64).tolist()
 
         entries: List[AreaTelemetryEntry] = []
@@ -163,6 +179,10 @@ class ToriBrainObservatory:
             fallback_single_pc=fb_single,
             median_ch0_rtt_ms=med_rtt,
             areas=entries,
+            lee_yang_parity_gap=float(last_report.lee_yang_parity_gap) if last_report is not None else 0.0,
+            chartres_shell_idx=int(last_report.chartres_shell_idx) if last_report is not None else int(getattr(tori, "_chartres_node", 0)),
+            witness_norm_sq=float(last_report.witness_norm_sq) if last_report is not None else 0.0,
+            zpd_remaining_nodes=int(zpd_remaining_nodes),
         )
 
     @staticmethod

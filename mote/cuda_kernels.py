@@ -76,7 +76,7 @@ _CACHED_REPORT: Optional[KernelResourceReport] = None
 
 
 def _find_prebuilt_so(arch: str, expected_so: Path) -> Optional[Path]:
-    """Locate a prebuilt CUDA .so matching the current source hash (or fallback when nvcc absent)."""
+    """Locate a prebuilt CUDA .so matching the current source hash (never random stale hashes)."""
     env_lib = os.environ.get("MOTE_CUDA_LIB")
     if env_lib:
         p = Path(env_lib)
@@ -91,14 +91,11 @@ def _find_prebuilt_so(arch: str, expected_so: Path) -> Optional[Path]:
         sm_named = _CU_PATH.parent / f"mote_column_moe_{arch}.so"
         if sm_named.is_file():
             return sm_named
-        matches = sorted(_BUILD_DIR.glob(f"libmote_{arch}_*.so"))
-        if matches:
-            return matches[-1]
     return None
 
 
 def build_and_load_sm86_lib(force_rebuild: bool = False) -> tuple[ctypes.CDLL, KernelResourceReport]:
-    """Load prebuilt SM_86 .so when present (no nvcc needed), or compile mote_column_moe.cu."""
+    """Load prebuilt SM_86 .so when present (no nvcc or .ptxas.log needed), or compile mote_column_moe.cu."""
     global _CACHED_LIB, _CACHED_REPORT
     if _CACHED_LIB is not None and _CACHED_REPORT is not None and not force_rebuild:
         return _CACHED_LIB, _CACHED_REPORT
@@ -109,7 +106,7 @@ def build_and_load_sm86_lib(force_rebuild: bool = False) -> tuple[ctypes.CDLL, K
     log_path = _BUILD_DIR / f"libmote_{arch}_{src_hash}.ptxas.log"
 
     prebuilt = None if force_rebuild else _find_prebuilt_so(arch, so_path)
-    if prebuilt is not None and (prebuilt != so_path or log_path.is_file() or shutil.which("nvcc") is None):
+    if prebuilt is not None:
         chosen_so = prebuilt
         cand_log = chosen_so.with_suffix(".ptxas.log")
         ptxas_log = cand_log.read_text(encoding="utf-8") if cand_log.is_file() else ""
