@@ -29,7 +29,9 @@ from mote import (
     PHASE1_TARGET_BRAIN_NEURONS,
     C6320pSledSpec,
     ClusterTopology,
+    DualChannelLanQoSSpec,
     MoteColumnSpec,
+    Phase1LiveHardwareScan,
     Tier0L2ControlPlaneSpec,
     ToriSeedConfig,
     VocalTractPlantSpec,
@@ -106,6 +108,23 @@ class TestMoteFoundationInvariants(unittest.TestCase):
         self.assertTrue(p1.lan_qos.check_headroom())
         self.assertEqual(p1.lan_qos.min_thalamic_dwell_ticks, 10)
         self.assertGreaterEqual(p1.lan_qos.max_burst_bytes_per_dwell(), 80 * (1024 ** 2))
+
+        q_dual = DualChannelLanQoSSpec.for_phase1_dual_1gbps(direct_link_active=True)
+        q_single = DualChannelLanQoSSpec.for_phase1_dual_1gbps(direct_link_active=False)
+        self.assertTrue(q_dual.check_headroom())
+        self.assertTrue(q_single.check_headroom())
+        self.assertEqual(q_dual.link_gbps, 2.0)
+        self.assertEqual(q_single.link_gbps, 1.0)
+        self.assertEqual(q_dual.max_burst_bytes_per_dwell(), 22_500_000)
+
+        scan = Phase1LiveHardwareScan()
+        self.assertAlmostEqual(scan.total_os_ram_gib, 119.38, places=2)
+        self.assertAlmostEqual(scan.total_physical_vram_gib, 47.58, places=2)
+        self.assertAlmostEqual(scan.total_free_ext4_gib, 2420.0, places=1)
+        self.assertTrue(scan.node1_has_avx512)
+        self.assertFalse(scan.node2_has_avx512)
+        self.assertEqual(scan.usable_hot_vram_bytes(2_800 * 1024 * 1024), 1_776 * 1024 * 1024)
+        self.assertEqual(scan.usable_hot_vram_bytes(512 * 1024 * 1024), 0)
 
         c30 = ClusterTopology.for_c6320p_dimm_inventory(30)
         self.assertEqual(c30.total_live_memory_gib, 1346)

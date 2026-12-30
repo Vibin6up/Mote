@@ -18,8 +18,10 @@ This document records the exact physical compute, memory, storage, and network t
 | **Phase 1 Total (`2` PCs)** | **`32C / 64T`** | **`122 GiB` OS-usable RAM** (`2 × 64 GB` kits) | **`48 GiB` GDDR6X (`1.87 TB/s`, `164` SMs)** | **`4 TB` NVMe + SSD pool** | **`170 GiB` live (`~5.0B` `NF4` neurons @ `32 B/n`)** |
 
 ### Phase-1 Operating Modes
+*Live measured audit (December 30, 2026):* See [PHASE1_LIVE_HARDWARE_AUDIT.md](PHASE1_LIVE_HARDWARE_AUDIT.md) for exact OS-visible RAM, free VRAM / co-tenancy, PCIe link speeds, `ext4` free space, CPU ISA flags, audio/camera devices, and the live **`2 × 1 Gbps`** dual-cable interconnect (`1` direct `/30` + `1` switched `/22`, `0.215 ms` avg RTT; the `5 Gbps` spec below applies to Phase-2 rack expansion).
+
 1. **Single-PC Dev Mode (PC #1 standalone):** Both `H_L` and `H_R` run as dual CUDA streams on the single `RTX 3090` + `58 GiB` DDR5 (`82 GiB` live, **`~2.4B` `NF4` neurons**), enabling zero-network kernel parity, growth, and unit verification.
-2. **2-PC Distributed PoC Mode (PC #1 <-> PC #2 over `5 Gbps` LAN):** Exercises the exact Dual-Socket Split-QoS white-matter protocol (`Channel 0` wave bus + `Channel 1` token-bucket column DMA + `tau_dwell >= 8`) across two physical machines *before* lighting up a single rack server.
+2. **2-PC Distributed PoC Mode (PC #1 <-> PC #2 over live `2 × 1 Gbps` LAN):** Exercises the exact Dual-Socket Split-QoS white-matter protocol (`Channel 0` wave bus on direct wire + `Channel 1` token-bucket column DMA on switched wire + `tau_dwell >= 10`) across two physical machines *before* lighting up a single rack server.
 
 ---
 

@@ -110,6 +110,63 @@ class DualChannelLanQoSSpec:
             < self.usable_mb_s_per_link
         )
 
+    @classmethod
+    def for_phase1_dual_1gbps(cls, direct_link_active: bool = True) -> "DualChannelLanQoSSpec":
+        """Live measured Phase-1 interconnect preset (2x 1 Gbps: direct /30 + switched /22)."""
+        if direct_link_active:
+            return cls(
+                link_gbps=2.0,
+                usable_mb_s_per_link=224.0,
+                channel0_wave_cap_mb_s=25.0,
+                channel1_dma_cap_mb_s=90.0,
+                wave_tick_hz=40.0,
+                min_thalamic_dwell_ticks=10,
+            )
+        return cls(
+            link_gbps=1.0,
+            usable_mb_s_per_link=112.0,
+            channel0_wave_cap_mb_s=15.0,
+            channel1_dma_cap_mb_s=75.0,
+            wave_tick_hz=40.0,
+            min_thalamic_dwell_ticks=10,
+        )
+
+
+@dataclass(frozen=True)
+class Phase1LiveHardwareScan:
+    """Exact verified Phase-1 live hardware envelope measured December 30, 2026."""
+
+    node1_os_ram_gib: float = 58.71
+    node2_os_ram_gib: float = 60.67
+    node1_usable_vram_gib: float = 23.58
+    node2_usable_vram_gib: float = 24.00
+    node1_free_nvme_gib: float = 551.0
+    node2_free_ext4_gib: float = 1869.0  # 469 GiB root SSD + 1.4 TiB NVMe
+    switch_rtt_avg_ms: float = 0.215
+    node1_disk_quota_gib: float = 160.0
+    node1_has_avx512: bool = True
+    node2_has_avx512: bool = False
+
+    @property
+    def total_os_ram_gib(self) -> float:
+        return self.node1_os_ram_gib + self.node2_os_ram_gib
+
+    @property
+    def total_physical_vram_gib(self) -> float:
+        return self.node1_usable_vram_gib + self.node2_usable_vram_gib
+
+    @property
+    def total_free_ext4_gib(self) -> float:
+        return self.node1_free_nvme_gib + self.node2_free_ext4_gib
+
+    @staticmethod
+    def usable_hot_vram_bytes(
+        free_vram_bytes: int,
+        reserve_bytes: int = 1_073_741_824,
+    ) -> int:
+        """Compute safe co-tenant hot VRAM pool ceiling leaving reserve headroom."""
+        return max(0, int(free_vram_bytes) - int(reserve_bytes))
+
 
 @dataclass(frozen=True)
 class ClusterTopology:

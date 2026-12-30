@@ -61,6 +61,7 @@ from mote.topology import (
     C6320pSledSpec,
     ClusterTopology,
     DualChannelLanQoSSpec,
+    Phase1LiveHardwareScan,
     WorkstationNodeSpec,
 )
 
@@ -99,6 +100,7 @@ __all__ = [
     "OmegaLexicalGrounder",
     "PHASE1_MOTOR_EMBODIMENT_SEED_NEURONS",
     "PHASE1_TARGET_BRAIN_NEURONS",
+    "Phase1LiveHardwareScan",
     "PagingSafeBTSPRing",
     "RRNSAutobiographicalClock",
     "SCFoveatedCameraEyes",
