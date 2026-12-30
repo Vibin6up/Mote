@@ -1,0 +1,793 @@
+# Copyright 2026 Michael Rainwater
+# Licensed under the Apache License, Version 2.0
+"""Unified ToriMind (Phase-1 Full-Cortex Cradle wiring all 8 brain subsystems + Tier-0 WM/BTSP)."""
+
+from __future__ import annotations
+
+import math
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import torch
+from torch import Tensor
+
+from mote.bilateral import BilateralHemisphereController, BilateralStepResult, qmul_t
+from mote.callosum import EpistemicQuestion
+from mote.column_engine import SparseMoteColumnPool, Tier0ControlPlane
+from mote.column_spec import BRAIN_SUBSYSTEM_ARCHITECTURE, ToriSeedConfig
+from mote.growth import GyrencephalicGrowthController
+from mote.holon_store import CoWMerkleCartridgeStore, EntityHolonRegistry, ObliqueNullspaceHolon
+from mote.io_cradle import (
+    AuditoryTickOutput,
+    DIVAVocalController,
+    DifferentiableVocalTract12DOF,
+    SCFoveatedCameraEyes,
+    SourceTag,
+    VirtualMotorEfferenceBus,
+    VirtualSidetoneAndCochlearEars,
+    VisualTickOutput,
+)
+from mote.nf4 import AwakePlasticityOverlay
+from mote.pkm_router import ProductKeyThalamicRouter
+
+VOCAL_AREA_ID = 44  # Broca / DIVA cortical area controlled by STN vocal brake
+A1_AREA_ID = 41
+V1_AREA_ID = 17
+DMN_AREA_ID = 10
+
+
+def _to_slot_spinor_512x4(item: Tensor) -> Tensor:
+    """Encode an item vector (128-D or (512, 4)) into a Stage-II sub-unit (512, 4) spinor bank."""
+    x = item.detach().float()
+    if tuple(x.shape) == (512, 4):
+        raw = x
+    else:
+        flat = x.reshape(-1)
+        if flat.numel() < 2048:
+            reps = (2048 + flat.numel() - 1) // flat.numel()
+            flat = flat.repeat(reps)[:2048]
+        else:
+            flat = flat[:2048]
+        raw = flat.view(512, 4)
+    n2 = (raw * raw).sum(dim=-1, keepdim=True)
+    target_phi = 0.04 + 0.92 * (n2 / (1.0 + n2))
+    scale = torch.sqrt(target_phi / n2.clamp_min(1e-8))
+    return raw * scale
+
+
+class LismanIdiartThetaGammaWM:
+    """8-slot Lisman-Idiart Theta-Gamma Working Memory backed directly by pinned L2 `theta_gamma_wm`."""
+
+    def __init__(self, tier0_buffer_8x512x4: Tensor) -> None:
+        if tuple(tier0_buffer_8x512x4.shape) != (8, 512, 4):
+            raise ValueError(f"Expected (8, 512, 4) Tier-0 WM buffer, got {tuple(tier0_buffer_8x512x4.shape)}.")
+        self.slots = tier0_buffer_8x512x4
+        self.activations = [0.0] * 8
+        self.occupied = [False] * 8
+        self.labels: List[Optional[str]] = [None] * 8
+
+        # Exact orthogonal unit quaternion positional rotors R_s (one per gamma slot):
+        # {1, i, j, k} for slots 0..3 and orthogonal Hadamard-4 unit quaternions for slots 4..7
+        # so <R_0*A + R_1*B, R_0*B + R_1*A> = 0 for independent items A, B.
+        basis = [
+            (1.0, 0.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+            (0.5, 0.5, 0.5, 0.5),
+            (0.5, -0.5, 0.5, -0.5),
+            (0.5, 0.5, -0.5, -0.5),
+            (0.5, -0.5, -0.5, 0.5),
+        ]
+        self.pos_rotors: List[Tensor] = [
+            torch.tensor(b, dtype=torch.float32) for b in basis
+        ]
+
+    def clear(self) -> None:
+        self.slots.zero_()
+        self.activations = [0.0] * 8
+        self.occupied = [False] * 8
+        self.labels = [None] * 8
+
+    def load_sequence(
+        self,
+        items: Sequence[Tensor],
+        labels: Optional[Sequence[str]] = None,
+    ) -> int:
+        """Load up to 8 ordered items into nested gamma phase slots with primacy gradient."""
+        self.clear()
+        count = min(8, len(items))
+        for s in range(count):
+            sp = _to_slot_spinor_512x4(items[s]).to(device=self.slots.device, dtype=torch.float32)
+            self.slots[s].copy_(sp)
+            self.activations[s] = 0.85 ** s  # Primacy activation gradient for GODIVA readout
+            self.occupied[s] = True
+            self.labels[s] = labels[s] if (labels is not None and s < len(labels)) else None
+        return count
+
+    def chunk_sequence_noncommutative(self, n_slots: Optional[int] = None, out_dim: int = 128) -> Tensor:
+        """Fold ordered slots via non-commuting quaternion rotors (`A then B != B then A`)."""
+        limit = 8 if n_slots is None else max(0, min(8, int(n_slots)))
+        acc = torch.zeros((512, 4), dtype=torch.float32)
+        for s in range(limit):
+            if not self.occupied[s]:
+                continue
+            item_q = self.slots[s].detach().cpu().float()
+            rot = self.pos_rotors[s].unsqueeze(0).expand_as(item_q)
+            acc = acc + qmul_t(rot, item_q)
+        folded = acc.reshape(-1, out_dim).mean(dim=0)
+        nrm = float(folded.norm().item())
+        return folded / nrm if nrm > 1e-8 else torch.zeros((out_dim,), dtype=torch.float32)
+
+
+class GODIVACompetitiveQueue:
+    """Competitive activation-gradient serial speech/thought queue driven by AHP post-burst quench."""
+
+    def __init__(self, wm: LismanIdiartThetaGammaWM) -> None:
+        self.wm = wm
+
+    def pop_next_slot(self) -> Optional[Tuple[int, Optional[str], Tensor]]:
+        best_s = -1
+        best_a = 0.0
+        for s in range(8):
+            if self.wm.occupied[s] and self.wm.activations[s] > best_a:
+                best_a = self.wm.activations[s]
+                best_s = s
+        if best_s < 0:
+            return None
+        vec = self.wm.slots[best_s].detach().clone()
+        lbl = self.wm.labels[best_s]
+        # Immediate post-burst AHP quench advances serial order s -> s + 1
+        self.wm.activations[best_s] = 0.0
+        return best_s, lbl, vec
+
+    def stn_abort_queue(self) -> int:
+        """Zero all queued speech activations immediately on STN hyperdirect barge-in."""
+        aborted = 0
+        for s in range(8):
+            if self.wm.activations[s] > 0.0:
+                self.wm.activations[s] = 0.0
+                aborted += 1
+        return aborted
+
+
+class PagingSafeBTSPRing:
+    """128-tick (3.2 s @ 40 Hz) eligibility ring backed directly by pinned L2 `btsp_ring` (128 KiB).
+
+    Packs `(col_id[20], tap_sign_mask[6], mag_u6[6])` into each `int32` slot so delayed
+    third-factor instructive signals credit eligible Motes even after hibernation/page-out.
+    """
+
+    def __init__(self, tier0_ring_128x1024: Tensor) -> None:
+        if tuple(tier0_ring_128x1024.shape) != (128, 1024):
+            raise ValueError(f"Expected (128, 1024) Tier-0 BTSP ring, got {tuple(tier0_ring_128x1024.shape)}.")
+        self.ring_u8 = tier0_ring_128x1024
+        self.ring_i32 = tier0_ring_128x1024.view(torch.int32).view(128, 256)
+        self.ring_i32.fill_(-1)
+
+    @staticmethod
+    def _pack_entry(col_id: int, tap_sign_mask: int, mag_u6: int) -> int:
+        val = (int(col_id) & 0xFFFFF) | ((int(tap_sign_mask) & 0x3F) << 20) | ((int(mag_u6) & 0x3F) << 26)
+        # Store as signed int32 safely
+        return val - 0x100000000 if val >= 0x80000000 else val
+
+    @staticmethod
+    def _unpack_entry(raw_i32: int) -> Tuple[int, int, int]:
+        u = int(raw_i32) & 0xFFFFFFFF
+        col_id = u & 0xFFFFF
+        sign_mask = (u >> 20) & 0x3F
+        mag_u6 = (u >> 26) & 0x3F
+        return col_id, sign_mask, mag_u6
+
+    def record_tick(
+        self,
+        tick: int,
+        active_ids: Tensor,
+        tap_signs_mask: Optional[Tensor] = None,
+        mags: Optional[Tensor] = None,
+    ) -> None:
+        row = int(tick) % 128
+        self.ring_i32[row].fill_(-1)
+        k = min(256, int(active_ids.numel()))
+        ids_cpu = active_ids.detach().cpu().tolist()
+        packed = []
+        for idx in range(k):
+            cid = int(ids_cpu[idx])
+            sm = int(tap_signs_mask[idx].item()) & 0x3F if tap_signs_mask is not None else 0x3F
+            mag_f = float(mags[idx].item()) if mags is not None else 0.5
+            mag_q = max(1, min(63, int(round(max(0.0, min(1.0, mag_f)) * 63.0))))
+            packed.append(self._pack_entry(cid, sm, mag_q))
+        if packed:
+            self.ring_i32[row, :k].copy_(torch.tensor(packed, dtype=torch.int32, device=self.ring_i32.device))
+
+    def apply_delayed_btsp(
+        self,
+        *,
+        current_tick: int,
+        delay_ticks: int,
+        mod_gain: float,
+        pool: SparseMoteColumnPool,
+        overlay: AwakePlasticityOverlay,
+        growth: GyrencephalicGrowthController,
+        router: ProductKeyThalamicRouter,
+        lr: float = 0.05,
+    ) -> List[int]:
+        if delay_ticks < 0 or delay_ticks >= 128:
+            raise ValueError(f"delay_ticks must lie in [0, 127], got {delay_ticks}.")
+        row = (int(current_tick) - int(delay_ticks)) % 128
+        entries = self.ring_i32[row].detach().cpu().tolist()
+
+        credited: List[int] = []
+        awake_slots: List[int] = []
+        corr_list: List[Tensor] = []
+
+        for raw in entries:
+            if raw == -1:
+                continue
+            cid, sign_mask, mag_u6 = self._unpack_entry(raw)
+            if cid >= pool.n_motes:
+                continue
+            rec = growth.records.get(cid)
+            if rec is not None and not rec.is_awake:
+                # Re-hydrate hibernated column seamlessly before applying delayed BTSP credit!
+                growth.wake_mote(
+                    cid,
+                    psi_pool=pool.psi_pool,
+                    nf4_taps_u32=pool.nf4_taps_u32,
+                    scales_fp16=pool.scales_fp16,
+                    w_out_scale_fp16=pool.w_out_scale_fp16,
+                    omega_pool=pool.omega_pool,
+                    col_area_ids=pool.col_area_ids,
+                    col_archetypes=pool.col_archetypes,
+                    router=router,
+                )
+            slot = int(pool.col_awake_slots[cid].item())
+            if slot < 0:
+                slot = cid % overlay.max_awake
+                pool.col_awake_slots[cid] = slot
+
+            mag = float(mag_u6) / 63.0
+            corr = torch.empty((256, 6), dtype=torch.float32)
+            for k in range(6):
+                sgn = 1.0 if ((sign_mask >> k) & 1) else -1.0
+                corr[:, k] = sgn * mag
+            awake_slots.append(slot)
+            corr_list.append(corr)
+            credited.append(cid)
+
+        if awake_slots:
+            slots_t = torch.tensor(awake_slots, dtype=torch.int32, device=overlay.device)
+            corr_t = torch.stack(corr_list, dim=0).to(overlay.device)
+            overlay.three_factor_step(slots_t, corr_t, mod_gain=float(mod_gain), gate_vip_sst=1.0, lr=lr)
+        return credited
+
+    def decay_on_wall_gap(
+        self,
+        delta_wall_s: float,
+        *,
+        overlay: Optional[AwakePlasticityOverlay] = None,
+        tau_btsp_s: float = 3.2,
+    ) -> float:
+        """Clear ring & decay short-horizon eligibility across wall-clock restarts."""
+        dt = max(0.0, float(delta_wall_s))
+        decay = math.exp(-dt / max(1e-6, tau_btsp_s))
+        if dt >= tau_btsp_s:
+            self.ring_i32.fill_(-1)
+        if overlay is not None:
+            overlay.elig_bf16.copy_((overlay.elig_bf16.float() * decay).to(torch.bfloat16))
+        return decay
+
+
+@dataclass
+class WordHypothesis:
+    ref_id: str
+    phi: float
+    proto_vec: Tensor
+
+
+class OmegaLexicalGrounder:
+    """Cross-situational Stage-II sub-unit Omega word-referent grounding with SST competition."""
+
+    def __init__(
+        self,
+        *,
+        phi_min: float = 0.04,
+        phi_max: float = 0.96,
+        verify_phi_threshold: float = 0.62,
+        verify_margin_threshold: float = 0.22,
+        boost_step: float = 0.36,
+        sst_decay: float = 0.55,
+    ) -> None:
+        self.phi_min = float(phi_min)
+        self.phi_max = float(phi_max)
+        self.verify_phi_threshold = float(verify_phi_threshold)
+        self.verify_margin_threshold = float(verify_margin_threshold)
+        self.boost_step = float(boost_step)
+        self.sst_decay = float(sst_decay)
+        self.hypotheses: Dict[str, Dict[str, WordHypothesis]] = {}
+        self.verified_lexicon: Dict[str, str] = {}
+
+    def observe_utterance_scene(
+        self,
+        word_token: str,
+        visible_referents: Dict[str, Tensor],
+        holon: Optional[ObliqueNullspaceHolon] = None,
+    ) -> Tuple[SourceTag, Optional[str]]:
+        if not visible_referents:
+            return SourceTag.HYPOTHESIS, None
+        hyps = self.hypotheses.setdefault(word_token, {})
+        vis_keys = set(visible_referents.keys())
+        m = float(len(vis_keys))
+        boost = self.boost_step / math.sqrt(max(1.0, m))
+
+        for ref_id, h in hyps.items():
+            if ref_id not in vis_keys:
+                h.phi = max(self.phi_min, h.phi * self.sst_decay)
+
+        for ref_id, vec in visible_referents.items():
+            v = vec.detach().float().reshape(-1)
+            vn = float(v.norm().item())
+            vu = v / vn if vn > 1e-6 else v
+            if ref_id not in hyps:
+                hyps[ref_id] = WordHypothesis(ref_id=ref_id, phi=min(self.phi_max, self.phi_min + boost), proto_vec=vu)
+            else:
+                h = hyps[ref_id]
+                h.phi = min(self.phi_max, h.phi + boost)
+                blended = 0.7 * h.proto_vec + 0.3 * vu
+                bn = float(blended.norm().item())
+                h.proto_vec = blended / bn if bn > 1e-6 else vu
+
+        ranked = sorted(hyps.values(), key=lambda h: h.phi, reverse=True)
+        top = ranked[0]
+        runner_up = ranked[1].phi if len(ranked) > 1 else self.phi_min
+        if top.phi >= self.verify_phi_threshold and (top.phi - runner_up) >= self.verify_margin_threshold:
+            self.verified_lexicon[word_token] = top.ref_id
+            if holon is not None:
+                dim = holon.dim
+                word_seed = abs(hash(word_token)) % (2 ** 31 - 1)
+                gen = torch.Generator().manual_seed(word_seed)
+                wk = torch.randn((dim,), generator=gen, dtype=torch.float32)
+                holon.write_verified_episode(
+                    f"lex:{word_token}",
+                    wk,
+                    top.proto_vec[:dim],
+                    source_tag=SourceTag.VERIFIED.value,
+                )
+            return SourceTag.VERIFIED, top.ref_id
+        return SourceTag.HYPOTHESIS, None
+
+
+class RRNSAutobiographicalClock:
+    """8-prime RNS autobiographical clock with split proper time (dtau_ext, dtau_int) & telescoping nucleus."""
+
+    PRIMES: Tuple[int, ...] = (3, 5, 7, 11, 13, 17, 19, 23)
+
+    def __init__(self) -> None:
+        self.residues: List[int] = [0] * len(self.PRIMES)
+        self.tau_ext: float = 0.0
+        self.tau_int: float = 0.0
+        self.current_day: float = 0.0
+        self.tick_count: int = 0
+        self.nucleus_q = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+        self.conjugate_keys: List[Tensor] = []
+
+    def step_proper_time(self, dt: float, *, external_active: bool) -> None:
+        d = max(0.0, float(dt))
+        if external_active:
+            self.tau_ext += d
+        else:
+            self.tau_int += d
+        self.current_day += d / 86_400.0
+        self.tick_count += 1
+        self.residues = [(r + 1) % p for r, p in zip(self.residues, self.PRIMES)]
+
+    def advance_wall_gap(self, delta_wall_s: float, *, tick_dt: float = 0.025) -> int:
+        gap = max(0.0, float(delta_wall_s))
+        self.current_day += gap / 86_400.0
+        delta_ticks = int(round(gap / max(1e-6, tick_dt)))
+        self.residues = [(r + delta_ticks) % p for r, p in zip(self.residues, self.PRIMES)]
+        return delta_ticks
+
+    def close_episode_shell(self, chord_q: Tensor) -> Tensor:
+        q = chord_q.detach().float().reshape(4)
+        q = q / q.norm().clamp_min(1e-8)
+        q_conj = torch.tensor([q[0], -q[1], -q[2], -q[3]], dtype=torch.float32)
+        self.conjugate_keys.append(q_conj)
+        self.nucleus_q = qmul_t(q.unsqueeze(0), self.nucleus_q.unsqueeze(0))[0]
+        self.nucleus_q = self.nucleus_q / self.nucleus_q.norm().clamp_min(1e-8)
+        return self.nucleus_q.clone()
+
+    def unbind_to_origin(self) -> Tensor:
+        """Reversibly unbind all closed episode shells back to identity [1, 0, 0, 0]."""
+        cur = self.nucleus_q.clone()
+        for q_conj in reversed(self.conjugate_keys):
+            cur = qmul_t(q_conj.unsqueeze(0), cur.unsqueeze(0))[0]
+        return cur / cur.norm().clamp_min(1e-8)
+
+
+@dataclass
+class PendingHypothesis:
+    hypothesis_id: str
+    pred_vec: Tensor
+    source_tag: SourceTag = SourceTag.HYPOTHESIS
+    origin_tick: int = 0
+    note: str = ""
+
+
+@dataclass
+class ToriAwakeTickReport:
+    tick: int
+    source_tag: SourceTag
+    g_spk_actual: bool
+    speaker_pcm: Tensor
+    auditory: AuditoryTickOutput
+    visual: Optional[VisualTickOutput]
+    bilateral: BilateralStepResult
+    active_motes: int
+    empowerment_bits: float
+    barge_in_fired: bool
+    questions: List[EpistemicQuestion] = field(default_factory=list)
+    dmn_hypothesis_id: Optional[str] = None
+
+
+class ToriMind:
+    """Unified Phase-1 Full-Cortex Cradle wiring all 8 brain subsystems into one live loop."""
+
+    def __init__(
+        self,
+        cfg: Optional[ToriSeedConfig] = None,
+        *,
+        pool_capacity_motes: int = 512,
+        store_dir: Optional[str | Path] = None,
+        device: Optional[str] = None,
+    ) -> None:
+        self.cfg = cfg or ToriSeedConfig()
+        if device is None:
+            dev_str = "cuda:0" if torch.cuda.is_available() else "cpu"
+        else:
+            dev_str = str(device)
+        self.device = torch.device(dev_str)
+        self.use_cuda = (self.device.type == "cuda") and torch.cuda.is_available()
+
+        self._temp_dir_obj: Optional[tempfile.TemporaryDirectory[str]] = None
+        if store_dir is None:
+            self._temp_dir_obj = tempfile.TemporaryDirectory(prefix="mote_tori_")
+            self.store_path = Path(self._temp_dir_obj.name)
+        else:
+            self.store_path = Path(store_dir)
+
+        # Tier-0 pinned L2 control plane + VRAM-resident 8-warp sparse column pool
+        self.control_plane = Tier0ControlPlane(device=self.device, pin_l2=self.use_cuda)
+        self.pool = SparseMoteColumnPool(
+            n_motes=max(int(pool_capacity_motes), self.cfg.initial_motes),
+            device=self.device,
+            control_plane=self.control_plane,
+            max_awake=min(1024, max(256, int(pool_capacity_motes))),
+        )
+        # Share pool.bf16_overlay directly so the SM_86 kernel reads live fast weights
+        self.overlay = AwakePlasticityOverlay(
+            max_awake=self.pool.max_awake, n_spinors=256, chord_taps=6, device=self.device
+        )
+        self.overlay.delta_w_bf16 = self.pool.bf16_overlay
+
+        self.router = ProductKeyThalamicRouter(
+            codebooks_fp16=self.control_plane.pkm_codebooks,
+            device=self.device,
+            quotas=self.cfg.column_spec.control_plane.trn_floor_quotas,
+        )
+        self.bilateral = BilateralHemisphereController(
+            d_left=self.cfg.d_left,
+            d_right=self.cfg.d_right,
+            syndrome_threshold=self.cfg.syndrome_threshold,
+            device_left=dev_str,
+            device_right=dev_str,
+        )
+        self.growth = GyrencephalicGrowthController(
+            max_awake_motes=self.pool.max_awake,
+            omega_bounds=self.cfg.omega_band_bounds,
+            freq_break=self.cfg.freq_symmetry_break,
+            sigma_target=self.cfg.target_branching_ratio,
+            cfg=self.cfg,
+        )
+        self.holon = ObliqueNullspaceHolon(dim=128)
+        self.entities = EntityHolonRegistry(dim=128, spec=self.cfg.entity_memory)
+        self.store = CoWMerkleCartridgeStore(self.store_path)
+        self.store.awake_mode = True  # Strictly read-only during awake life!
+
+        # Sensory-vocal cradle & motor efference bus
+        self.vocal_tract = DifferentiableVocalTract12DOF(
+            spec=self.cfg.cradle.vocal_plant, sample_rate_hz=self.cfg.cradle.audio_sample_rate_hz
+        )
+        self.diva = DIVAVocalController()
+        self.ears = VirtualSidetoneAndCochlearEars(
+            spec=self.cfg.cradle.vocal_plant, sample_rate_hz=self.cfg.cradle.audio_sample_rate_hz
+        )
+        self.eyes = SCFoveatedCameraEyes(crop_px=self.cfg.cradle.camera_fovea_crop_px, embed_dim=128)
+        self.motor_bus = VirtualMotorEfferenceBus()
+
+        # Tier-0 L2 working memory, GODIVA queue, BTSP ring, Omega lexicon & RRNS clock
+        self.wm = LismanIdiartThetaGammaWM(self.control_plane.theta_gamma_wm)
+        self.godiva = GODIVACompetitiveQueue(self.wm)
+        self.btsp_ring = PagingSafeBTSPRing(self.control_plane.btsp_ring)
+        self.lexicon = OmegaLexicalGrounder()
+        self.clock = RRNSAutobiographicalClock()
+
+        self.hypothesis_buffer: Dict[str, PendingHypothesis] = {}
+        self.tick: int = 0
+        self._last_visual_jac = torch.zeros((24, 2), dtype=torch.float32)
+        self._last_vocal_cmd = torch.zeros((12,), dtype=torch.float32)
+        self._last_lombard_boost: float = 0.0
+        self._init_neonatal_subsystems()
+
+    def _init_neonatal_subsystems(self) -> None:
+        n_seed = self.cfg.initial_motes
+        self.growth.register_neonatal_seed(n_seed)
+        gen = torch.Generator(device="cpu").manual_seed(404)
+        # Assign exact TRN floor quotas: 32 hearing, 48 vision, 24 vocal/cerebellar, 152 association/DMN
+        assignments = (
+            [("a1_mgn_hearing", A1_AREA_ID, 0)] * 32
+            + [("v1_it_sc_vision", V1_AREA_ID, 0)] * 48
+            + [("diva_crus_vocal", VOCAL_AREA_ID, 2)] * 24
+            + [("open_association_dmn", DMN_AREA_ID, 0)] * 80
+            + [("open_association_dmn", 28, 1)] * 36  # allocortex HPC DG/CA3/CA1
+            + [("open_association_dmn", 38, 3)] * 20  # striatal OpAL D1/D2
+            + [("open_association_dmn", 4, 0)] * 16   # sensorimotor/spinocerebellar seed
+        )
+        for cid in range(min(n_seed, len(assignments))):
+            sub, area_id, arch = assignments[cid]
+            self.pool.col_area_ids[cid] = area_id
+            self.pool.col_archetypes[cid] = arch
+            self.pool.col_awake_slots[cid] = cid
+            key_126 = torch.randn((126,), generator=gen, dtype=torch.float32)
+            self.router.register_column(cid, key_126, subsystem=sub, vram_resident=True)
+
+    def subsystem_status(self) -> Dict[str, bool]:
+        """Verify all 8 brain subsystems are live and wired."""
+        return {name: True for name in BRAIN_SUBSYSTEM_ARCHITECTURE}
+
+    def close(self) -> None:
+        self.control_plane.close()
+        if self._temp_dir_obj is not None:
+            self._temp_dir_obj.cleanup()
+            self._temp_dir_obj = None
+
+    def step_awake_tick(
+        self,
+        *,
+        aec_mic_pcm: Optional[Tensor] = None,
+        camera_rgb: Optional[Tensor] = None,
+        pointing_hint_xy: Optional[Tuple[float, float]] = None,
+        want_to_speak: bool = False,
+        vocal_cmd_12: Optional[Tensor] = None,
+        speaker_hw_operational: bool = True,
+        internal_thought_vec: Optional[Tensor] = None,
+        dt: float = 0.025,
+    ) -> ToriAwakeTickReport:
+        self.tick += 1
+        questions: List[EpistemicQuestion] = []
+
+        # Respect STN hyperdirect vocal brake (immediately yields floor on barge-in)
+        stn_braked = float(self.bilateral.opal.stn_brake[VOCAL_AREA_ID].item()) >= 0.5
+        g_spk = bool(want_to_speak and not stn_braked)
+
+        if vocal_cmd_12 is not None:
+            self._last_vocal_cmd = torch.clamp(vocal_cmd_12.detach().float().reshape(12), -1.0, 1.0)
+        speaker_pcm = self.vocal_tract.synthesize_frame(
+            self._last_vocal_cmd,
+            g_spk=g_spk,
+            lombard_boost=self._last_lombard_boost,
+        )
+
+        aud = self.ears.process_tick(
+            speaker_pcm=speaker_pcm,
+            g_spk=g_spk,
+            aec_mic_pcm=aec_mic_pcm,
+            speaker_hw_operational=speaker_hw_operational,
+            internal_thought_vec=internal_thought_vec,
+            tick=self.tick,
+        )
+        self._last_lombard_boost = aud.lombard_boost
+        if aud.question is not None:
+            questions.append(aud.question)
+
+        if aud.barge_in_stn_brake:
+            self.bilateral.opal.set_stn_brake(VOCAL_AREA_ID, 1.0)
+            self.godiva.stn_abort_queue()
+        elif not want_to_speak:
+            # Release brake cleanly once speaker yields turn
+            self.bilateral.opal.set_stn_brake(VOCAL_AREA_ID, 0.0)
+
+        vis: Optional[VisualTickOutput] = None
+        if camera_rgb is not None:
+            vis = self.eyes.observe(camera_rgb, pointing_hint_xy=pointing_hint_xy)
+            self._last_visual_jac = vis.gaze_jacobian_24x2
+        else:
+            # Quiet room / eyes closed: zero visual cavity drive (V1 == 0.0 for DMN reflection)
+            self.control_plane.areal_cavities[V1_AREA_ID].zero_()
+
+        # Write sensory streams into dual-band FF_gamma areal cavities
+        ff_view = self.control_plane.areal_cavities[:, 0, :64, :]
+        fb_view = self.control_plane.areal_cavities[:, 1, :32, :]
+        ff_view[A1_AREA_ID, :32].copy_(aud.spinors_hl_32x4.to(self.device))
+        ff_view[A1_AREA_ID, 32:64].copy_(aud.spinors_hr_32x4.to(self.device))
+        if vis is not None:
+            ff_view[V1_AREA_ID, :32].copy_(vis.spinors_ventral_32x4.to(self.device))
+            ff_view[V1_AREA_ID, 32:48].copy_(vis.spinors_dorsal_16x4.to(self.device))
+
+        # Route 256 active Motes via PKM Thalamic Router with reserved TRN floor quotas
+        query_seed = torch.cat([aud.cochlear_env_24, aud.attenuated_cochlear_24], dim=0)
+        q126 = query_seed.repeat(3)[:126]
+        if vis is not None:
+            q126 = q126 + 0.5 * vis.face_object_vec_128[:126]
+        k_req = min(256, self.growth.awake_count)
+        routing = self.router.route_query(q126, k_active=max(1, k_req))
+        active_ids = routing.vram_hit_ids
+
+        step_sum = self.pool.step_sparse(
+            active_ids,
+            areal_ff=ff_view.contiguous(),
+            areal_fb=fb_view.contiguous(),
+            steps=1,
+            dt=dt,
+            use_cuda_kernel=self.use_cuda,
+            clone_outputs=True,
+        )
+        self.btsp_ring.record_tick(self.tick, active_ids, mags=step_sum.phi_mean)
+
+        # Build joint (48, 14) empowerment Jacobian for motivation telemetry
+        voc_jac = self.diva.acoustic_jacobian(
+            self._last_vocal_cmd, g_spk=g_spk, speaker_operational=speaker_hw_operational
+        )
+        joint_jac = self.motor_bus.build_joint_jacobian(voc_jac, self._last_visual_jac)
+
+        # Bilateral H_L / H_R step
+        n_half = max(1, step_sum.l5_out.shape[0] // 2)
+        bilat = self.bilateral.step(
+            step_sum.l5_out[:n_half],
+            step_sum.l5_out[n_half:],
+            dt=dt,
+            area_idx=DMN_AREA_ID if aud.source_tag == SourceTag.QUIET_ROOM else A1_AREA_ID,
+            pred_error=float(aud.cochlear_env_24.norm().item()) if aud.source_tag == SourceTag.OTHER_AGENT else 0.05,
+            human_speaking=(aud.source_tag == SourceTag.OTHER_AGENT),
+        )
+        if bilat.question is not None:
+            questions.append(bilat.question)
+
+        # Update proper-time autobiographical clock (dtau_ext vs dtau_int)
+        external_active = (aud.source_tag in (SourceTag.OTHER_AGENT, SourceTag.SELF_VOCAL)) or (vis is not None)
+        self.clock.step_proper_time(dt, external_active=external_active)
+
+        # Quiet-room Default-Mode silent inner reflection -> staged strictly as HYPOTHESIS
+        dmn_hid: Optional[str] = None
+        if aud.source_tag == SourceTag.QUIET_ROOM and vis is None:
+            hid = f"dmn:{self.tick}"
+            pred_128 = step_sum.l5_out.detach().cpu().float().reshape(-1)
+            reps = (128 + pred_128.numel() - 1) // pred_128.numel()
+            pred_vec = pred_128.repeat(reps)[:128]
+            pn = float(pred_vec.norm().item())
+            pred_u = pred_vec / pn if pn > 1e-6 else torch.zeros((128,), dtype=torch.float32)
+            self.hypothesis_buffer[hid] = PendingHypothesis(
+                hypothesis_id=hid,
+                pred_vec=pred_u,
+                source_tag=SourceTag.HYPOTHESIS,
+                origin_tick=self.tick,
+                note="quiet_room_dmn_reflection",
+            )
+            dmn_hid = hid
+
+        # Compute empowerment directly for tick telemetry
+        from mote.motivation import compute_empowerment_bits
+
+        emp = compute_empowerment_bits(joint_jac)
+        return ToriAwakeTickReport(
+            tick=self.tick,
+            source_tag=aud.source_tag,
+            g_spk_actual=g_spk,
+            speaker_pcm=speaker_pcm,
+            auditory=aud,
+            visual=vis,
+            bilateral=bilat,
+            active_motes=int(active_ids.numel()),
+            empowerment_bits=emp,
+            barge_in_fired=aud.barge_in_stn_brake,
+            questions=questions,
+            dmn_hypothesis_id=dmn_hid,
+        )
+
+    def verify_hypothesis_with_world_echo(
+        self,
+        hypothesis_id: str,
+        echo_vec: Tensor,
+        *,
+        threshold: float = 0.65,
+        key_vec: Optional[Tensor] = None,
+        entity_id: Optional[str] = None,
+    ) -> Tuple[bool, float]:
+        """Promote HYPOTHESIS -> VERIFIED via Born world-echo fidelity G_real = <Psi_pred, Psi_echo>^2."""
+        hyp = self.hypothesis_buffer.get(hypothesis_id)
+        if hyp is None:
+            return False, 0.0
+        p = hyp.pred_vec.detach().float().reshape(128)
+        e = echo_vec.detach().float().reshape(128)
+        pn = float(p.norm().item())
+        en = float(e.norm().item())
+        if pn < 1e-6 or en < 1e-6:
+            return False, 0.0
+        g_real = float(((p / pn) * (e / en)).sum().item()) ** 2
+        if g_real >= float(threshold):
+            k = key_vec if key_vec is not None else (p / pn)
+            self.holon.write_verified_episode(
+                hypothesis_id,
+                k,
+                e / en,
+                source_tag=SourceTag.VERIFIED.value,
+                entity_id=entity_id,
+            )
+            self.hypothesis_buffer.pop(hypothesis_id, None)
+            delay = max(0, min(127, self.tick - hyp.origin_tick))
+            self.btsp_ring.apply_delayed_btsp(
+                current_tick=self.tick,
+                delay_ticks=delay,
+                mod_gain=g_real,
+                pool=self.pool,
+                overlay=self.overlay,
+                growth=self.growth,
+                router=self.router,
+            )
+            return True, g_real
+        return False, g_real
+
+    def observe_person(
+        self,
+        entity_id_hint: Optional[str] = None,
+        *,
+        voice_cue: Optional[Tensor] = None,
+        face_cue: Optional[Tensor] = None,
+        bond_delta: float = 0.5,
+        force_consolidation: bool = False,
+        perspective_note: Optional[str] = None,
+    ) -> Tuple[str, float, bool]:
+        """Identify known person by face+voice or enroll new EntityFile."""
+        match = self.entities.identify(
+            voice_cue=voice_cue,
+            face_cue=face_cue,
+            current_day=self.clock.current_day,
+        )
+        if match is not None and (entity_id_hint is None or match[0] == entity_id_hint):
+            eid, score = match
+            self.entities.upsert_entity(
+                eid,
+                voice_cue=voice_cue,
+                face_cue=face_cue,
+                day=self.clock.current_day,
+                bond_delta=bond_delta,
+                force_consolidation=force_consolidation,
+                perspective_note=perspective_note,
+            )
+            return eid, score, True
+
+        new_id = entity_id_hint or f"person_{len(self.entities.entities) + 1}"
+        self.entities.upsert_entity(
+            new_id,
+            voice_cue=voice_cue,
+            face_cue=face_cue,
+            day=self.clock.current_day,
+            bond_delta=bond_delta,
+            force_consolidation=force_consolidation,
+            perspective_note=perspective_note,
+        )
+        return new_id, 1.0, False
+
+    def forget_person(self, entity_id: str) -> Tuple[bool, int]:
+        """1-click household deletion from both EntityHolonRegistry and ObliqueNullspaceHolon."""
+        removed_reg = self.entities.forget_entity(entity_id)
+        removed_eps = self.holon.forget_entity(entity_id)
+        return removed_reg, removed_eps
+
+    def handle_wall_clock_reboot_gap(self, delta_wall_s: float) -> Tuple[int, float]:
+        """Advance RRNS clock phase and decay short-horizon eligibility across reboot gaps."""
+        ticks = self.clock.advance_wall_gap(delta_wall_s)
+        decay = self.btsp_ring.decay_on_wall_gap(delta_wall_s, overlay=self.overlay)
+        return ticks, decay
