@@ -1,0 +1,303 @@
+# Copyright 2026 Michael Rainwater
+# Licensed under the Apache License, Version 2.0
+"""Three-scope backprop-free cortical plasticity suite (Sprint B3 / Gate B-03).
+
+Implements:
+  - Scope 2 (`InterArealTractPlasticity`): shift-stretch- & PNN-gated inter-areal tract
+    learning (`w_tract_fp16`) + OMP-1 activity-dependent myelination (`myelin_gain_fp16`)
+    and axonal conduction delay trimming (`delay_ticks_u8` down to 1 tick).
+  - `PostMitosisPKMSpecializer`: orthogonal sister-Mote PKM routing-key divergence on
+    mitotic budding using DA/LP attraction + SST Gram-Schmidt lateral repulsion.
+  - Scope 3 (`LocalPredictiveCodingDictionary` & `CorticalPredictiveDictionarySuite`):
+    backprop-free Rao-Ballard / Oja sparse predictive coding for V1, TE, A1, and DIVA
+    22 ms sidetone dictionaries (zero BatchNorm/LayerNorm/buried MLPs).
+"""
+
+from __future__ import annotations
+
+from typing import Dict, Tuple
+
+import torch
+from torch import Tensor
+
+from mote.connectome_64 import WhiteMatterConnectome64
+from mote.nf4 import affine_shift_stretch_commutator
+from mote.pkm_router import ProductKeyThalamicRouter
+
+
+class InterArealTractPlasticity:
+    """Scope-2 inter-areal tract plasticity & OMP-1 myelination directly on 34,816 B connectome."""
+
+    def __init__(self, connectome: WhiteMatterConnectome64) -> None:
+        self.connectome = connectome
+
+    def step_tract_plasticity(
+        self,
+        psi_curr_64x4: Tensor,
+        *,
+        ach: float,
+        da: float,
+        stretch_p: float = 1.5,
+        shift_b: float = 0.5,
+        lr_tract: float = 0.04,
+        myelin_rate: float = 0.08,
+        myelin_min: float = 0.5,
+        myelin_max: float = 2.0,
+        myelin_trim_threshold: float = 1.55,
+        max_fan_in: float = 0.85,
+        comm_threshold: float = 1e-4,
+    ) -> Dict[str, float | int | bool]:
+        """Update `w_tract_fp16`, `myelin_gain_fp16` & `delay_ticks_u8` using local correlations.
+
+        Gated identically by:
+          1. M5.4 affine `ax + b` shift-stretch commutator (0 mutation on flat/commuting noise).
+          2. Per-area Hensch `(1 - pnn_b)` maturity (0 mutation when `pnn_b == 1.0`).
+        """
+        dev = self.connectome.device
+        comm = affine_shift_stretch_commutator(
+            torch.zeros((1,), dtype=torch.float32, device=dev),
+            float(stretch_p),
+            float(shift_b),
+        )
+        comm_mag = float(comm.abs().item())
+        if comm_mag <= max(1e-8, float(comm_threshold)):
+            return {
+                "applied": False,
+                "comm_mag": comm_mag,
+                "max_delta_w": 0.0,
+                "delays_trimmed": 0,
+            }
+
+        psi_b = psi_curr_64x4.detach().to(device=dev, dtype=torch.float32).reshape(64, 4)
+        delays = self.connectome.delay_ticks_u8.long().clamp(1, 8)
+        read_slots = (self.connectome.tick - delays) % 8
+        src_idx = torch.arange(64, device=dev).unsqueeze(0).expand(64, 64)
+        psi_a_delayed = self.connectome.delay_ring_ff[read_slots, src_idx]  # (64, 64, 4)
+
+        corr = (psi_b.unsqueeze(1) * psi_a_delayed).sum(dim=-1)  # (64, 64)
+        mask = self.connectome.structural_mask_bool.float()
+        pnn_gate = (1.0 - self.connectome.pnn_maturity_fp16.float()).clamp(0.0, 1.0).unsqueeze(1)
+        mod = max(0.0, float(ach)) * max(0.0, float(da))
+
+        delta_w = float(lr_tract) * mod * pnn_gate * corr * mask
+        w_old = self.connectome.w_tract_fp16.float()
+        w_new = (w_old + delta_w).clamp(min=0.0) * mask
+
+        # Homeostatic fan-in normalization (row sum <= max_fan_in)
+        rsum = w_new.sum(dim=1, keepdim=True)
+        norm_s = torch.where(rsum > float(max_fan_in), float(max_fan_in) / rsum.clamp_min(1e-6), torch.ones_like(rsum))
+        w_new = w_new * norm_s
+        max_dw = float((w_new - w_old).abs().max().item())
+        self.connectome.w_tract_fp16.copy_(w_new.to(torch.float16))
+
+        # OMP-1 activity-dependent myelination + axonal delay trimming
+        myelin_old = self.connectome.myelin_gain_fp16.float()
+        pos_corr = corr.clamp_min(0.0) * mask
+        myelin_new = (myelin_old + float(myelin_rate) * mod * pnn_gate * pos_corr).clamp(
+            min=float(myelin_min), max=float(myelin_max)
+        )
+        myelin_new = torch.where(mask > 0.5, myelin_new, torch.zeros_like(myelin_new))
+        self.connectome.myelin_gain_fp16.copy_(myelin_new.to(torch.float16))
+
+        delays_u8 = self.connectome.delay_ticks_u8.clone()
+        trim_mask = (mask > 0.5) & (myelin_new >= float(myelin_trim_threshold)) & (delays_u8 > 1)
+        delays_trimmed = int(trim_mask.sum().item())
+        if delays_trimmed > 0:
+            delays_u8[trim_mask] = delays_u8[trim_mask] - 1
+            self.connectome.delay_ticks_u8.copy_(delays_u8)
+
+        return {
+            "applied": True,
+            "comm_mag": comm_mag,
+            "max_delta_w": max_dw,
+            "delays_trimmed": delays_trimmed,
+        }
+
+
+class PostMitosisPKMSpecializer:
+    """Orthogonal sister-Mote PKM routing-key specialization via DA/LP pull & SST repulsion."""
+
+    def __init__(self) -> None:
+        self.keys_126: Dict[int, Tensor] = {}
+
+    @staticmethod
+    def _unit(x: Tensor) -> Tensor:
+        v = x.detach().float().cpu().reshape(126)
+        n = float(v.norm().item())
+        return v / n if n > 1e-8 else v
+
+    def register_seed_key(self, col_id: int, key_126: Tensor) -> Tensor:
+        u = self._unit(key_126)
+        self.keys_126[int(col_id)] = u
+        return u
+
+    def on_mitotic_bud(
+        self,
+        parent_id: int,
+        child_id: int,
+        router: ProductKeyThalamicRouter,
+        *,
+        init_ortho_eps: float = 0.06,
+        subsystem: str = "open_association_dmn",
+        seed: int = 2026,
+    ) -> Tuple[Tensor, Tensor]:
+        """Initialize daughter key near parent with small orthogonal symmetry-breaking drift."""
+        pid, cid = int(parent_id), int(child_id)
+        k_p = self.keys_126.get(pid)
+        if k_p is None:
+            raise KeyError(f"Parent col_id {pid} has no registered PKM key.")
+        gen = torch.Generator(device="cpu").manual_seed(seed + pid * 31 + cid)
+        r = torch.randn((126,), generator=gen, dtype=torch.float32)
+        # Gram-Schmidt orthogonal component relative to parent
+        r_perp = r - float((r * k_p).sum().item()) * k_p
+        rn = float(r_perp.norm().item())
+        r_perp = r_perp / rn if rn > 1e-8 else r_perp
+        k_c = self._unit(k_p + float(init_ortho_eps) * r_perp)
+        self.keys_126[cid] = k_c
+        router.register_column(cid, k_c, subsystem=subsystem, vram_resident=True)
+        return k_p.clone(), k_c.clone()
+
+    def specialize_sister_pair(
+        self,
+        parent_id: int,
+        child_id: int,
+        query_126: Tensor,
+        *,
+        da: float,
+        lp: float,
+        router: ProductKeyThalamicRouter,
+        lr: float = 0.22,
+        subsystem: str = "open_association_dmn",
+    ) -> Tuple[float, float]:
+        """Pull winner toward query on S^125 and apply SST Gram-Schmidt repulsion to runner-up.
+
+        Returns `(cosine_before, cosine_after)`.
+        """
+        pid, cid = int(parent_id), int(child_id)
+        kp = self.keys_126[pid]
+        kc = self.keys_126[cid]
+        q = self._unit(query_126)
+        cos_before = float((kp * kc).sum().item())
+
+        step = float(lr) * max(0.0, float(da)) * max(0.0, float(lp))
+        if step <= 0.0:
+            return cos_before, cos_before
+
+        sp = float((kp * q).sum().item())
+        sc = float((kc * q).sum().item())
+        if sp >= sc:
+            kp_new = self._unit(kp + step * q)
+            # Repel runner-up strictly orthogonal to winner
+            kc_perp = kc - float((kc * kp_new).sum().item()) * kp_new
+            kc_new = self._unit(kc + step * kc_perp)
+        else:
+            kc_new = self._unit(kc + step * q)
+            kp_perp = kp - float((kp * kc_new).sum().item()) * kc_new
+            kp_new = self._unit(kp + step * kp_perp)
+
+        self.keys_126[pid] = kp_new
+        self.keys_126[cid] = kc_new
+        router.register_column(pid, kp_new, subsystem=subsystem, vram_resident=True)
+        router.register_column(cid, kc_new, subsystem=subsystem, vram_resident=True)
+        cos_after = float((kp_new * kc_new).sum().item())
+        return cos_before, cos_after
+
+
+class LocalPredictiveCodingDictionary:
+    """Backprop-free Rao-Ballard / Oja sparse predictive-coding dictionary (no BN/LN/MLPs)."""
+
+    def __init__(
+        self,
+        d_in: int,
+        n_atoms: int,
+        *,
+        sparsity_lambda: float = 0.04,
+        ista_steps: int = 8,
+        ista_lr: float = 0.25,
+        seed: int = 2026,
+    ) -> None:
+        self.d_in = int(d_in)
+        self.n_atoms = int(n_atoms)
+        self.sparsity_lambda = float(sparsity_lambda)
+        self.ista_steps = int(ista_steps)
+        self.ista_lr = float(ista_lr)
+
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        atoms = torch.randn((self.d_in, self.n_atoms), generator=gen, dtype=torch.float32)
+        self.atoms = atoms / atoms.norm(dim=0, keepdim=True).clamp_min(1e-6)
+
+    def infer_sparse_code(self, x: Tensor) -> Tuple[Tensor, Tensor]:
+        """Infer sparse latent code `z` via Lipschitz-stable local ISTA iterations; return `(z, recon_error)`."""
+        vec = x.detach().float().cpu().reshape(-1, self.d_in)  # (B, D)
+        b = vec.shape[0]
+        z = torch.zeros((b, self.n_atoms), dtype=torch.float32)
+        # Bound step size strictly by 1 / L where L = ||D||_2^2 (guaranteed ISTA convergence)
+        lipschitz = float((self.atoms.T @ self.atoms).norm(p=2).item())
+        step = min(self.ista_lr, 0.9 / max(1.0, lipschitz))
+        lam = self.sparsity_lambda * step
+        for _ in range(self.ista_steps):
+            recon = z @ self.atoms.T
+            err = vec - recon
+            grad = err @ self.atoms
+            z_raw = z + step * grad
+            z = torch.sign(z_raw) * (z_raw.abs() - lam).clamp_min(0.0)
+        final_err = vec - (z @ self.atoms.T)
+        return z, final_err
+
+    def learn_local(
+        self,
+        x: Tensor,
+        *,
+        lr: float = 0.08,
+        ach: float = 1.0,
+        pnn_maturity: float = 0.0,
+        stretch_p: float = 1.5,
+        shift_b: float = 0.5,
+        comm_threshold: float = 1e-4,
+    ) -> Dict[str, float | bool]:
+        """Apply local Hebbian/Oja dictionary update on prediction error (zero backprop)."""
+        z, err = self.infer_sparse_code(x)
+        err_before = float(err.pow(2).sum(dim=-1).mean().item())
+        comm_mag = float(
+            affine_shift_stretch_commutator(torch.zeros((1,)), float(stretch_p), float(shift_b)).abs().item()
+        )
+        gate = max(0.0, float(ach)) * max(0.0, 1.0 - float(pnn_maturity))
+        if gate <= 0.0 or comm_mag <= max(1e-8, float(comm_threshold)):
+            return {"applied": False, "err_before": err_before, "err_after": err_before, "sparsity": float((z == 0).float().mean().item())}
+
+        b = max(1, int(z.shape[0]))
+        delta = (err.T @ z) / float(b)
+        self.atoms = self.atoms + (float(lr) * gate) * delta
+        # Oja unit-column normalization prevents unbounded weight growth
+        self.atoms = self.atoms / self.atoms.norm(dim=0, keepdim=True).clamp_min(1e-6)
+
+        _, err_after_t = self.infer_sparse_code(x)
+        err_after = float(err_after_t.pow(2).sum(dim=-1).mean().item())
+        return {
+            "applied": True,
+            "err_before": err_before,
+            "err_after": err_after,
+            "sparsity": float((z == 0).float().mean().item()),
+        }
+
+
+class CorticalPredictiveDictionarySuite:
+    """Scope-3 V1 -> TE, A1 & DIVA 22 ms sidetone local predictive-coding dictionaries."""
+
+    def __init__(self, *, seed: int = 2026) -> None:
+        self.v1_contour_dict = LocalPredictiveCodingDictionary(48, 64, seed=seed + 1)
+        self.te_object_dict = LocalPredictiveCodingDictionary(64, 32, seed=seed + 2)
+        self.a1_cochlear_dict = LocalPredictiveCodingDictionary(48, 64, seed=seed + 3)
+        self.diva_sidetone_dict = LocalPredictiveCodingDictionary(36, 48, seed=seed + 4)
+
+    def step_visual(self, vis_48: Tensor, **kwargs: float) -> Dict[str, Dict[str, float | bool]]:
+        r_v1 = self.v1_contour_dict.learn_local(vis_48, **kwargs)
+        z_v1, _ = self.v1_contour_dict.infer_sparse_code(vis_48)
+        r_te = self.te_object_dict.learn_local(z_v1, **kwargs)
+        return {"v1": r_v1, "te": r_te}
+
+    def step_auditory(self, aud_48: Tensor, **kwargs: float) -> Dict[str, float | bool]:
+        return self.a1_cochlear_dict.learn_local(aud_48, **kwargs)
+
+    def step_vocal_sidetone(self, cmd12_and_env24: Tensor, **kwargs: float) -> Dict[str, float | bool]:
+        return self.diva_sidetone_dict.learn_local(cmd12_and_env24, **kwargs)

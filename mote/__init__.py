@@ -35,6 +35,7 @@ from mote.growth import (
 )
 from mote.nf4 import affine_shift_stretch_commutator
 from mote.pkm_router import compute_astra_future_obligation_debt
+from mote.brain_checkpoint import BrainCheckpointManager
 from mote.column_spec import (
     BRAIN_SUBSYSTEM_ARCHITECTURE,
     CANONICAL_VOCAL_TRACT_12DOF,
@@ -80,6 +81,29 @@ from mote.io_cradle import (
     VirtualSidetoneAndCochlearEars,
     VisualTickOutput,
 )
+from mote.connectome_64 import (
+    AREA_INDEX_BY_NAME,
+    CANONICAL_64_AREAS,
+    MOTOR_SEED_AREA_IDS,
+    WHITE_MATTER_TOTAL_BYTES,
+    CorticalAreaSpec,
+    WhiteMatterConnectome64,
+    zero_sfu_rational_shunt,
+)
+from mote.cortical_plasticity import (
+    CorticalPredictiveDictionarySuite,
+    InterArealTractPlasticity,
+    LocalPredictiveCodingDictionary,
+    PostMitosisPKMSpecializer,
+)
+from mote.slab_pager import (
+    COLD_EXTENT_HEADER_BYTES,
+    MOTES_PER_COLD_EXTENT,
+    MultiTierSlabPager,
+    detect_host_simd_isa,
+    pack_mote_batch_to_2560b,
+    unpack_mote_batch_from_2560b,
+)
 from mote.tori import (
     GODIVACompetitiveQueue,
     LismanIdiartThetaGammaWM,
@@ -98,12 +122,30 @@ from mote.topology import (
     WorkstationNodeSpec,
 )
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "__version__",
+    "AREA_INDEX_BY_NAME",
     "AuditoryTickOutput",
     "BRAIN_SUBSYSTEM_ARCHITECTURE",
+    "BrainCheckpointManager",
+    "CANONICAL_64_AREAS",
+    "COLD_EXTENT_HEADER_BYTES",
+    "CorticalAreaSpec",
+    "CorticalPredictiveDictionarySuite",
+    "InterArealTractPlasticity",
+    "LocalPredictiveCodingDictionary",
+    "MOTES_PER_COLD_EXTENT",
+    "MOTOR_SEED_AREA_IDS",
+    "MultiTierSlabPager",
+    "PostMitosisPKMSpecializer",
+    "WHITE_MATTER_TOTAL_BYTES",
+    "WhiteMatterConnectome64",
+    "detect_host_simd_isa",
+    "pack_mote_batch_to_2560b",
+    "unpack_mote_batch_from_2560b",
+    "zero_sfu_rational_shunt",
     "BlindEvalProbe",
     "BlindEvalResult",
     "BlindExternalEvaluator",

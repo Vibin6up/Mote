@@ -25,6 +25,7 @@ from mote.bilateral import (
 from mote.callosum import EpistemicQuestion
 from mote.column_engine import AreaPhasePortraitSwitch, SparseMoteColumnPool, Tier0ControlPlane
 from mote.column_spec import BRAIN_SUBSYSTEM_ARCHITECTURE, ToriSeedConfig
+from mote.connectome_64 import CANONICAL_64_AREAS, WhiteMatterConnectome64
 from mote.growth import GyrencephalicGrowthController
 from mote.holon_store import CoWMerkleCartridgeStore, EntityHolonRegistry, ObliqueNullspaceHolon
 from mote.io_cradle import (
@@ -531,6 +532,7 @@ class ToriMind:
         )
         self.lexicon = OmegaLexicalGrounder()
         self.clock = RRNSAutobiographicalClock()
+        self.connectome = WhiteMatterConnectome64(self.control_plane.white_matter_raw)
 
         self.hypothesis_buffer: Dict[str, PendingHypothesis] = {}
         self.tick: int = 0
@@ -560,6 +562,15 @@ class ToriMind:
             self.pool.col_awake_slots[cid] = cid
             key_126 = torch.randn((126,), generator=gen, dtype=torch.float32)
             self.router.register_column(cid, key_126, subsystem=sub, vram_resident=True)
+
+    def assign_canonical_64_areas(self) -> int:
+        """Assign initial Mote columns across all 64 canonical anatomical areas (`0..63`)."""
+        n_seed = min(self.cfg.initial_motes, self.pool.n_motes)
+        for cid in range(n_seed):
+            spec = CANONICAL_64_AREAS[cid % 64]
+            self.pool.col_area_ids[cid] = spec.area_idx
+            self.pool.col_archetypes[cid] = spec.archetype
+        return n_seed
 
     def subsystem_status(self) -> Dict[str, bool]:
         """Verify all 8 brain subsystems are live and wired."""
@@ -653,6 +664,31 @@ class ToriMind:
             clone_outputs=True,
         )
         self.btsp_ring.record_tick(self.tick, active_ids, mags=step_sum.phi_mean)
+
+        # Advance 64-area SLN-routed 8-tick FF_gamma / FB_beta delay ring
+        # Keep visual cavities (0, 1, 17) strictly zeroed when camera_rgb is None (QUIET_ROOM).
+        l23_64 = torch.zeros((64, 4), dtype=torch.float32, device=self.device)
+        l5_64 = torch.zeros((64, 4), dtype=torch.float32, device=self.device)
+        active_areas = self.pool.col_area_ids[active_ids.long()].long().clamp(0, 63)
+        l23_64.index_add_(0, active_areas, step_sum.l23_err.to(self.device))
+        l5_64.index_add_(0, active_areas, step_sum.l5_out.to(self.device))
+        counts = torch.zeros((64, 1), dtype=torch.float32, device=self.device)
+        counts.index_add_(0, active_areas, torch.ones((active_areas.shape[0], 1), dtype=torch.float32, device=self.device))
+        inv_c = torch.where(counts > 0, 1.0 / counts.clamp_min(1.0), torch.zeros_like(counts))
+        l23_64 = l23_64 * inv_c
+        l5_64 = l5_64 * inv_c
+        mask_visual = (0, 1, V1_AREA_ID) if vis is None else ()
+        self.connectome.step_delay_ring(
+            l23_64,
+            l5_64,
+            areal_cavities=self.control_plane.areal_cavities,
+            cavity_mix=0.25,
+            zero_mask_areas=mask_visual,
+        )
+        if vis is None:
+            self.control_plane.areal_cavities[V1_AREA_ID].zero_()
+            self.control_plane.areal_cavities[0].zero_()
+            self.control_plane.areal_cavities[1].zero_()
 
         # Build joint (48, 14) empowerment Jacobian for motivation telemetry
         voc_jac = self.diva.acoustic_jacobian(
