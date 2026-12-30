@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import torch
 from torch import Tensor
@@ -77,6 +77,41 @@ class RoutingDecision:
     prefetch_miss_ids: Tensor
     selected_bucket_ids: Tensor
     quota_counts: Dict[str, int]
+
+
+def compute_astra_future_obligation_debt(
+    probs: Tensor | Sequence[float],
+    *,
+    tie2: Optional[bool] = None,
+    tie_tol: float = 1e-3,
+) -> float:
+    """Zero-SFU Astra future-obligation epistemic debt potential V(q_eff, m).
+
+    V(q_eff, m) = 1.5 * (1 - sum_i p_i^2) + 0.21 * 1_{m=2}
+    Equals 0.0 on pure resolved states [1, 0, 0], rises strictly with Gini/Tsallis-2
+    impurity across unresolved compatible futures, and equals 0.96 on a binary tie.
+    """
+    if isinstance(probs, Tensor):
+        vals = [max(0.0, float(v)) for v in probs.detach().reshape(-1).to(dtype=torch.float64).tolist()]
+    else:
+        vals = [max(0.0, float(v)) for v in probs]
+    if not vals:
+        return 0.0
+    total = sum(vals)
+    normed = [v / total for v in vals] if total > 0.0 else [0.0 for _ in vals]
+    sum_sq = sum(v * v for v in normed)
+    if tie2 is None:
+        s_vals = sorted(normed, reverse=True)
+        tol = float(tie_tol)
+        is_tie2 = (
+            len(s_vals) >= 2
+            and s_vals[1] > tol
+            and abs(s_vals[0] - s_vals[1]) <= tol
+            and (len(s_vals) < 3 or (s_vals[1] - s_vals[2]) > tol)
+        )
+    else:
+        is_tie2 = bool(tie2)
+    return float(1.5 * (1.0 - sum_sq) + (0.21 if is_tie2 else 0.0))
 
 
 class ProductKeyThalamicRouter:
@@ -272,6 +307,28 @@ class ProductKeyThalamicRouter:
             selected_bucket_ids=torch.tensor(b_list, dtype=torch.int64, device=self.device),
             quota_counts=quota_counts,
         )
+
+    def route_query_with_debt(
+        self,
+        query_126: Tensor,
+        *,
+        k_active: int = 256,
+        beam: int = 8,
+        temp: float = 0.5,
+    ) -> Tuple[RoutingDecision, float]:
+        """Route a query and return (RoutingDecision, Astra future-obligation debt V)."""
+        q = query_126.detach().to(device=self.device, dtype=torch.float16).reshape(3, 42)
+        s0 = torch.matmul(self.codebooks[0].float(), q[0].float())
+        s1 = torch.matmul(self.codebooks[1].float(), q[1].float())
+        s2 = torch.matmul(self.codebooks[2].float(), q[2].float())
+        v0, _ = torch.topk(s0, min(beam, s0.numel()))
+        v1, _ = torch.topk(s1, min(beam, s1.numel()))
+        v2, _ = torch.topk(s2, min(beam, s2.numel()))
+        tot = (v0[:, None, None] + v1[None, :, None] + v2[None, None, :]).reshape(-1)
+        top_scores, _ = torch.topk(tot, min(8, tot.numel()))
+        probs = torch.softmax(top_scores / max(1e-4, float(temp)), dim=0)
+        debt_v = compute_astra_future_obligation_debt(probs)
+        return self.route_query(query_126, k_active=k_active, beam=beam), debt_v
 
 
 def deflate_mote_to_quiescent_2560b(

@@ -4,14 +4,21 @@
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from dataclasses import dataclass
-from typing import Deque, Optional, Tuple
+from typing import Deque, Dict, Optional, Tuple
 
 import torch
 from torch import Tensor
 
-from mote.callosum import CallosumSeqLock, CallosumSnapshot, EpistemicQuestion
+from mote.callosum import (
+    CallosumSeqLock,
+    CallosumSnapshot,
+    EpistemicQuestion,
+    FanoCallosalFrameSync,
+    octonion_associator,
+)
 from mote.motivation import NeuromodulatorOutput, ToriMotivationalHomeostat
 
 
@@ -58,6 +65,113 @@ def bilateral_16d_syndrome(x_left_16: Tensor, x_right_16: Tensor) -> Tuple[float
     x_minus = torch.cat([xl, -xr], dim=-1)
     sigma = float((xl - xr).norm().item())
     return sigma, x_plus, x_minus
+
+
+def transverse_born_steer(p_born: Tensor | float, steer_bias: Tensor | float) -> Dict[str, Tensor]:
+    """Born-marginal-preserving transverse Y-steering peaking at Phi = 0.5 equator slack.
+
+    Enforces |delta| <= min(p, 1 - p), giving 0 override at reflex poles {0, 1} and
+    unique global peak slack 0.5 at p = 0.5 while preserving marginal 0.5*(p_y1 + p_y0) == p.
+    """
+    p = p_born.clamp(0.0, 1.0) if isinstance(p_born, Tensor) else torch.tensor(float(p_born), dtype=torch.float64).clamp(0.0, 1.0)
+    slack = torch.minimum(p, 1.0 - p)
+    bias = torch.clamp(torch.as_tensor(steer_bias, dtype=p.dtype, device=p.device), -1.0, 1.0)
+    delta = bias * slack
+    p_y1 = p + delta
+    p_y0 = p - delta
+    return {
+        "p_born": p,
+        "slack": slack,
+        "delta": delta,
+        "p_y1": p_y1,
+        "p_y0": p_y0,
+        "marginal": 0.5 * (p_y1 + p_y0),
+    }
+
+
+def transverse_steering_cmi_bits(p_y1: float, p_y0: float) -> float:
+    """Binary conditional mutual information I(X : Y | S) in bits under uniform transverse Y."""
+    a = max(0.0, min(1.0, float(p_y1)))
+    b = max(0.0, min(1.0, float(p_y0)))
+    if a == b:
+        return 0.0
+    px1 = 0.5 * (a + b)
+    px0 = 1.0 - px1
+    terms = [
+        (0.5 * a, a / px1 if px1 > 0.0 else 0.0),
+        (0.5 * (1.0 - a), (1.0 - a) / px0 if px0 > 0.0 else 0.0),
+        (0.5 * b, b / px1 if px1 > 0.0 else 0.0),
+        (0.5 * (1.0 - b), (1.0 - b) / px0 if px0 > 0.0 else 0.0),
+    ]
+    return float(sum(p * math.log2(r) for p, r in terms if p > 0.0 and r > 0.0))
+
+
+def associator_gnw_ignition(
+    hl_oct8: Tensor,
+    hr_oct8: Tensor,
+    thalamus_oct8: Tensor,
+    threshold: float = 0.25,
+) -> Dict[str, object]:
+    """3-party octonionic associator GNW ignition cut [H_L, H_R, Thalamus].
+
+    Vanishes identically on any 2-body / associative quaternionic slice; equals
+    2 |sin theta_ab| ||c_perp|| on transverse 3-party collisions.
+    """
+    assoc = octonion_associator(hl_oct8, hr_oct8, thalamus_oct8)
+    assoc_norm = assoc.norm(dim=-1)
+    return {
+        "associator": assoc,
+        "associator_norm": assoc_norm,
+        "gnw_ignited": assoc_norm >= float(threshold),
+        "threshold": float(threshold),
+    }
+
+
+@dataclass
+class J3OctQutritState:
+    """Hermitian 3x3 octonionic qutrit state J_3(O) over (Accept=0, Reject=1, Abstain=2)."""
+
+    diag: Tensor
+    x12: Tensor
+    x23: Tensor
+    x13: Tensor
+
+    def __post_init__(self) -> None:
+        self.diag = self.diag.reshape(3)
+        self.x12 = self.x12.reshape(8)
+        self.x23 = self.x23.reshape(8)
+        self.x13 = self.x13.reshape(8)
+
+    def negate_rank2(self, ruled_out_idx: int) -> "J3OctQutritState":
+        """Idempotent rank-2 coherent negation I_3 - Pi_k preserving opposite 8D face."""
+        k = int(ruled_out_idx)
+        if k not in (0, 1, 2):
+            raise ValueError(f"ruled_out_idx must be in {{0, 1, 2}}, got {k}")
+        d = self.diag.clone()
+        d[k] = 0.0
+        z8 = torch.zeros_like(self.x12)
+        if k == 0:
+            return J3OctQutritState(diag=d, x12=z8, x23=self.x23.clone(), x13=torch.zeros_like(self.x13))
+        if k == 1:
+            return J3OctQutritState(diag=d, x12=z8, x23=torch.zeros_like(self.x23), x13=self.x13.clone())
+        return J3OctQutritState(diag=d, x12=self.x12.clone(), x23=torch.zeros_like(self.x23), x13=torch.zeros_like(self.x13))
+
+    def project_rank1(self, keep_idx: int) -> "J3OctQutritState":
+        """Sharp rank-1 projection erasing all three off-diagonal 8D coherences."""
+        k = int(keep_idx)
+        if k not in (0, 1, 2):
+            raise ValueError(f"keep_idx must be in {{0, 1, 2}}, got {k}")
+        d = torch.zeros_like(self.diag)
+        d[k] = self.diag[k]
+        return J3OctQutritState(
+            diag=d,
+            x12=torch.zeros_like(self.x12),
+            x23=torch.zeros_like(self.x23),
+            x13=torch.zeros_like(self.x13),
+        )
+
+    def coherence_norm_sq(self) -> float:
+        return float(((self.x12 * self.x12).sum() + (self.x23 * self.x23).sum() + (self.x13 * self.x13).sum()).item())
 
 
 class TopographicOpAL64:
@@ -134,9 +248,43 @@ class BilateralHemisphereController:
         self.seqlock = CallosumSeqLock(pin_memory=self.use_cuda)
         self.opal = TopographicOpAL64(n_areas=64, device="cpu")
         self.homeostat = ToriMotivationalHomeostat()
+        self.fano_sync = FanoCallosalFrameSync()
         self.tick: int = 0
         # Decaying recency window (prevents permanent 0xFFFF saturation)
         self._orthant_window: Deque[int] = deque(maxlen=max(1, int(orthant_window_ticks)))
+
+    def sync_fano_seeds(
+        self,
+        e1: Optional[Tensor] = None,
+        e2: Optional[Tensor] = None,
+        e4: Optional[Tensor] = None,
+    ) -> Dict[str, object]:
+        """Pack 3 orthogonal Fano seeds (H_L), unpack into 7 signed axes (H_R), and check Killing metric."""
+        eye8 = torch.eye(8, dtype=torch.float64)
+        s1 = eye8[1] if e1 is None else e1.detach().to(dtype=torch.float64, device="cpu")
+        s2 = eye8[2] if e2 is None else e2.detach().to(dtype=torch.float64, device="cpu")
+        s4 = eye8[4] if e4 is None else e4.detach().to(dtype=torch.float64, device="cpu")
+        pkt = self.fano_sync.pack_seed_packet(s1, s2, s4, tick=self.tick)
+        frame, rx_tick = self.fano_sync.unpack_seed_packet(pkt)
+        u_probe = frame[0] + 0.5 * frame[2] - 0.3 * frame[5]
+        v_probe = 0.4 * frame[1] + frame[3] + 0.7 * frame[6]
+        check = self.fano_sync.verify_killing_metric(u_probe, v_probe, frame_7x8=frame)
+        check["packet_bytes"] = len(pkt)
+        check["rx_tick"] = rx_tick
+        check["frame_7x8"] = frame
+        return check
+
+    def steer_transverse_born(self, p_born: Tensor | float, steer_bias: Tensor | float) -> Dict[str, Tensor]:
+        return transverse_born_steer(p_born, steer_bias)
+
+    def evaluate_gnw_associator(
+        self,
+        hl_oct8: Tensor,
+        hr_oct8: Tensor,
+        thalamus_oct8: Tensor,
+        threshold: float = 0.25,
+    ) -> Dict[str, object]:
+        return associator_gnw_ignition(hl_oct8, hr_oct8, thalamus_oct8, threshold=threshold)
 
     def hemispheric_d_base(self, base_d: float = 0.5) -> Tuple[float, float]:
         """Return asymmetric dissipation parameters (H_L = base + d_left, H_R = base + d_right)."""

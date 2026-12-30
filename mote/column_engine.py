@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -257,6 +257,10 @@ class Tier0ControlPlane:
         self.pkm_codebooks = self.pkm_codebooks_raw[: 3 * 1024 * 42 * 2].view(torch.float16).view(3, 1024, 42)
         self.theta_gamma_wm = self.theta_gamma_wm_raw.view(torch.float32).view(8, 512, 4)
         self.btsp_ring = self.btsp_ring_raw.view(torch.uint8).view(128, 1024)
+        # 128 floats (512 B) carved cleanly from existing 32,768 B opal_sc_crus_raw region (0 B added!)
+        self.area_trace_det = self.opal_sc_crus_raw[:512].view(torch.float32).view(64, 2)
+        self.area_trace_det[:, 0].fill_(-0.5)  # Default ATTRACTING_SPIRAL trace
+        self.area_trace_det[:, 1].fill_(1.0)   # Default ATTRACTING_SPIRAL det
 
         if pin_l2 and self.device.type == "cuda":
             self.l2_pin_rc = configure_tier0_l2_persist(self.buffer)
@@ -442,3 +446,190 @@ class SparseMoteColumnPool:
             gamma_ahp=gamma_ahp,
         )
         return MotePoolStepSummary(phi_mean=pm, g_plast=gp, l23_err=l23, l5_out=l5, launch_rc=0)
+
+    def bind_shared_cohort_template(self, template_col_id: int, cohort_col_ids: Tensor) -> int:
+        """Share one canonical NF4 intra-column tap template across a cohort of distinct area Motes."""
+        tid = int(template_col_id)
+        if not (0 <= tid < self.n_motes):
+            raise IndexError(f"template_col_id {tid} out of range [0, {self.n_motes}).")
+        ids = cohort_col_ids.detach().to(device=self.device, dtype=torch.long).reshape(-1)
+        tmpl_taps = self.nf4_taps_u32[tid].clone()
+        tmpl_scales = self.scales_fp16[tid].clone()
+        count = 0
+        for cid_t in ids.tolist():
+            cid = int(cid_t)
+            if not (0 <= cid < self.n_motes):
+                raise IndexError(f"cohort col_id {cid} out of range [0, {self.n_motes}).")
+            self.nf4_taps_u32[cid].copy_(tmpl_taps)
+            self.scales_fp16[cid].copy_(tmpl_scales)
+            count += 1
+        return count
+
+
+class SharedOperator64AreaCohort(torch.nn.Module):
+    """Shared-operator 64-area communicating-mote cohort with fixed rank-1 white-matter tracts.
+
+    Shares one core operator across 64 distinct persistent area states linked by scalar
+    self-retention and rank-1 tracts (u_{ba} v_{ba}^T), achieving >20x parameter compression
+    vs. 64 separate blocks while preserving antisymmetric (x, -x) working registers that
+    pooled Hyperloop averaging annihilates identically.
+    """
+
+    def __init__(
+        self,
+        n_areas: int = 64,
+        d_state: int = 256,
+        n_tracts: int = 256,
+        keep: float = 0.90,
+        gain: float = 0.08,
+        dtype: torch.dtype = torch.float64,
+        seed: int = 20261230,
+    ) -> None:
+        super().__init__()
+        self.n_areas = int(n_areas)
+        self.d_state = int(d_state)
+        self.n_tracts = int(n_tracts)
+        self.keep = float(keep)
+        self.gain = float(gain)
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        self.shared_core = torch.nn.Parameter(torch.eye(self.d_state, dtype=dtype))
+        u_raw = torch.randn((self.n_tracts, self.d_state), generator=gen, dtype=dtype)
+        v_raw = torch.randn((self.n_tracts, self.d_state), generator=gen, dtype=dtype)
+        self.register_buffer("tract_u", u_raw / u_raw.norm(dim=-1, keepdim=True).clamp_min(1e-12))
+        self.register_buffer("tract_v", v_raw / v_raw.norm(dim=-1, keepdim=True).clamp_min(1e-12))
+        src = torch.arange(self.n_tracts, dtype=torch.long) % self.n_areas
+        dst = (src + 1 + (torch.arange(self.n_tracts, dtype=torch.long) // self.n_areas)) % self.n_areas
+        self.register_buffer("src_areas", src)
+        self.register_buffer("dst_areas", dst)
+        self.register_buffer("tract_gains", torch.full((self.n_tracts,), self.gain, dtype=dtype))
+
+    @staticmethod
+    def parameter_compression_audit(
+        n_areas: int = 64,
+        d_state: int = 256,
+        n_tracts: int = 256,
+    ) -> Dict[str, float]:
+        shared_params = float(d_state * d_state + n_tracts * (2 * d_state + 1))
+        separate_params = float(n_areas * d_state * d_state)
+        return {
+            "shared_params": shared_params,
+            "separate_params": separate_params,
+            "compression_ratio": separate_params / max(shared_params, 1.0),
+        }
+
+    @staticmethod
+    def pooled_bottleneck_mean(area_states: Tensor) -> Tensor:
+        return area_states.mean(dim=0)
+
+    def step_cohort(self, area_states: Tensor, *, steps: int = 1) -> Tensor:
+        """Advance persistent area states via shared operator + scalar retention + rank-1 tracts."""
+        cur = area_states
+        dev, dt = cur.device, cur.dtype
+        core = self.shared_core.to(device=dev, dtype=dt)
+        u_t = self.tract_u.to(device=dev, dtype=dt)
+        v_t = self.tract_v.to(device=dev, dtype=dt)
+        src = self.src_areas.to(device=dev)
+        dst = self.dst_areas.to(device=dev)
+        gains = self.tract_gains.to(device=dev, dtype=dt)
+        for _ in range(max(1, int(steps))):
+            base = cur @ core.T
+            proj = (cur[src] * v_t).sum(dim=-1, keepdim=True) * gains.unsqueeze(-1)
+            msg = torch.zeros_like(cur)
+            msg.index_add_(0, dst, proj * u_t)
+            cur = self.keep * base + msg
+        return cur
+
+
+def classify_area_phase_portrait(tau_tr: float, delta_det: float, eps: float = 1e-9) -> str:
+    """Classify a 2-float (tau_a, Delta_a) pair into the 6 canonical linear phase portraits."""
+    t = float(tau_tr)
+    d = float(delta_det)
+    e = float(eps)
+    if d < -e:
+        return "SADDLE"
+    if abs(t) <= e and d > e:
+        return "CENTER"
+    disc = t * t - 4.0 * d
+    if t < -e:
+        return "ATTRACTING_SPIRAL" if disc < -e else "ATTRACTING_NODE"
+    if t > e:
+        return "REPELLING_SPIRAL" if disc < -e else "REPELLING_NODE"
+    return "CENTER"
+
+
+class AreaPhasePortraitSwitch:
+    """Per-area 2-float (tau_a, Delta_a) neuromodulatory switch (128 floats = 512 B across 64 areas)."""
+
+    def __init__(self, backing_64x2: Optional[Tensor] = None) -> None:
+        if backing_64x2 is None:
+            buf = torch.empty((64, 2), dtype=torch.float32)
+            buf[:, 0].fill_(-0.5)
+            buf[:, 1].fill_(1.0)
+            self.tau_delta = buf
+        else:
+            if tuple(backing_64x2.shape) != (64, 2) or backing_64x2.dtype != torch.float32:
+                raise ValueError(f"Expected (64, 2) float32 tensor, got {tuple(backing_64x2.shape)} {backing_64x2.dtype}.")
+            self.tau_delta = backing_64x2
+
+    @property
+    def nbytes(self) -> int:
+        return int(self.tau_delta.numel() * self.tau_delta.element_size())
+
+    def set_area_regime(self, area_id: int, tau_tr: float, delta_det: float) -> str:
+        idx = int(area_id) & 63
+        self.tau_delta[idx, 0] = float(tau_tr)
+        self.tau_delta[idx, 1] = float(delta_det)
+        return classify_area_phase_portrait(tau_tr, delta_det)
+
+    def get_area_regime(self, area_id: int) -> str:
+        idx = int(area_id) & 63
+        return classify_area_phase_portrait(
+            float(self.tau_delta[idx, 0].item()),
+            float(self.tau_delta[idx, 1].item()),
+        )
+
+    def step_cayley_midpoint(
+        self,
+        x2: Tensor,
+        area_id: int,
+        *,
+        dt: float = 0.05,
+        steps: int = 1,
+        nonlinear_cap: bool = False,
+    ) -> Tuple[Tensor, Dict[str, float]]:
+        """Step companion matrix A=[[0, 1], [-Delta_a, tau_a]] via exact symplectic Cayley midpoint."""
+        idx = int(area_id) & 63
+        t = float(self.tau_delta[idx, 0].item())
+        d = float(self.tau_delta[idx, 1].item())
+        h = 0.5 * float(dt)
+        denom = 1.0 - h * t + h * h * d
+        if abs(denom) < 1e-12:
+            raise ValueError("Singular Cayley midpoint step for given (tau, Delta, dt).")
+        c00 = ((1.0 - h * t) - h * h * d) / denom
+        c01 = ((1.0 - h * t) * h + h * (1.0 + h * t)) / denom
+        c10 = (-2.0 * h * d) / denom
+        c11 = (-h * h * d + (1.0 + h * t)) / denom
+        cay = torch.tensor([[c00, c01], [c10, c11]], dtype=torch.float64, device=x2.device)
+
+        xv = x2.to(dtype=torch.float64).clone()
+        e0 = float((abs(d) * xv[..., 0] ** 2 + xv[..., 1] ** 2).mean().item())
+        sign_flips = 0
+        prev_s = float(xv[..., 0].reshape(-1)[0].item())
+        for _ in range(max(1, int(steps))):
+            xv = xv @ cay.T
+            if nonlinear_cap:
+                r2 = (xv * xv).sum(dim=-1, keepdim=True)
+                xv = xv / (1.0 + 0.5 * r2)
+            cur_s = float(xv[..., 0].reshape(-1)[0].item())
+            if cur_s * prev_s < 0.0:
+                sign_flips += 1
+            if cur_s != 0.0:
+                prev_s = cur_s
+        e_end = float((abs(d) * xv[..., 0] ** 2 + xv[..., 1] ** 2).mean().item())
+        return xv.to(dtype=x2.dtype), {
+            "regime": classify_area_phase_portrait(t, d),  # type: ignore[dict-item]
+            "energy_start": e0,
+            "energy_end": e_end,
+            "energy_drift": abs(e_end - e0),
+            "sign_flips": float(sign_flips),
+        }

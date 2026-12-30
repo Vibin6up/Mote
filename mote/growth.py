@@ -403,3 +403,95 @@ class GyrencephalicGrowthController:
         wa, wb, sa, sb = bud_nf4_zero_shock(parent_nf4_u32, parent_scales_fp16)
         sum_w = unpack_mote_taps_nf4_u32(wa, sa) + unpack_mote_taps_nf4_u32(wb, sb)
         return float((sum_w - parent_w).abs().max().item())
+
+    def damped_activity_baseline(self, k_taps: int = 16) -> float:
+        """Compute Euler-binomial tail-damped baseline over recent activity history."""
+        if not self._activity_hist:
+            return 0.0
+        k = min(max(1, int(k_taps)), len(self._activity_hist))
+        w = euler_binomial_tail_weights(k, dtype=torch.float64)
+        tail = torch.tensor(self._activity_hist[-k:], dtype=torch.float64)
+        return float((tail * w).sum().item() / w.sum().clamp_min(1e-12).item())
+
+
+def okham_d2_scale_lock(sigma: float = 0.5) -> Dict[str, float]:
+    """Unconditional OKHAM d=2 reflected angular-momentum scale-lock identity.
+
+    For dyadic arms x_2 = 2^{-sigma}, y_2 = 2^{sigma - 1} (2*x_2*y_2 == 1):
+    e_2 = x_2^2 + y_2^2, delta_2 = -ln(2)*(x_2^2 - y_2^2), and
+    delta_2^2 == ln(2)^2 * (e_2^2 - 1), vanishing iff sigma == 0.5.
+    """
+    sig = float(sigma)
+    ln2 = math.log(2.0)
+    x2 = 2.0 ** (-sig)
+    y2 = 2.0 ** (sig - 1.0)
+    e2 = x2 * x2 + y2 * y2
+    delta2 = -ln2 * (x2 * x2 - y2 * y2)
+    identity_err = abs(delta2 * delta2 - (ln2 * ln2) * (e2 * e2 - 1.0))
+    return {
+        "sigma": sig,
+        "x2": x2,
+        "y2": y2,
+        "e2": e2,
+        "delta2": delta2,
+        "identity_err": identity_err,
+        "balanced": identity_err < 1e-12 and abs(delta2) < 1e-12,
+    }
+
+
+def okham_dual_band_homeostat(
+    ff_arm: Tensor | float,
+    fb_arm: Tensor | float,
+    gain: float = 0.05,
+    eps: float = 1e-12,
+) -> Dict[str, float]:
+    """Normalize empirical FF/FB wave arms to 2*x*y = 1 and return damping adjustment."""
+    xf = float(ff_arm.detach().norm().item()) if isinstance(ff_arm, Tensor) else max(0.0, float(ff_arm))
+    yb = float(fb_arm.detach().norm().item()) if isinstance(fb_arm, Tensor) else max(0.0, float(fb_arm))
+    ln2 = math.log(2.0)
+    prod = 2.0 * xf * yb
+    if prod > float(eps):
+        sc = 1.0 / math.sqrt(prod)
+        xn, yn = xf * sc, yb * sc
+        e2 = xn * xn + yn * yn
+        delta2 = -ln2 * (xn * xn - yn * yn)
+        id_err = abs(delta2 * delta2 - (ln2 * ln2) * (e2 * e2 - 1.0))
+    else:
+        e2 = 0.0
+        delta2 = -ln2 * (xf * xf - yb * yb)
+        id_err = 0.0
+    # Pull FF down / FB up when delta2 < 0 (FF dominant), vice versa when delta2 > 0
+    adj = max(-0.25, min(0.25, float(gain) * delta2))
+    return {
+        "e2": e2,
+        "delta2": delta2,
+        "identity_err": id_err,
+        "ff_gain_mult": 1.0 + adj,
+        "fb_gain_mult": 1.0 - adj,
+    }
+
+
+def euler_binomial_tail_weights(
+    k_taps: int = 32,
+    *,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+) -> Tensor:
+    """Order-K Euler-binomial tail damping weights w_r = (sum_{ell=r+1..K} C(K, ell)) / 2^K."""
+    k = max(1, int(k_taps))
+    denom = float(2 ** k)
+    vals = [sum(math.comb(k, ell) for ell in range(r + 1, k + 1)) / denom for r in range(k)]
+    return torch.tensor(vals, dtype=dtype, device=device)
+
+
+def euler_binomial_wave_damper(series: Tensor, k_taps: int = 32) -> Tensor:
+    """Apply K-tap Euler-binomial tail smoothing along last dim for slow wave settling."""
+    n = int(series.shape[-1])
+    k = min(max(1, int(k_taps)), n)
+    w_dtype = torch.float64 if series.dtype in (torch.float64, torch.complex128) else torch.float32
+    w_tail = euler_binomial_tail_weights(k, dtype=w_dtype, device=series.device)
+    if series.is_complex():
+        w_tail = w_tail.to(dtype=series.dtype)
+    if n <= k:
+        return (series * w_tail).sum(dim=-1)
+    return series[..., :-k].sum(dim=-1) + (series[..., -k:] * w_tail).sum(dim=-1)

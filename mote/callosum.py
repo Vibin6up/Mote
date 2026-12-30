@@ -9,9 +9,10 @@ import struct
 import threading
 import zlib
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
+from torch import Tensor
 
 # Exact 64 B cache-line binary layout:
 #   offset  0: uint64 seq            (8 B, odd=writer active, even=quiescent)
@@ -221,3 +222,141 @@ class CallosumSeqLock:
             return None
         self.accepted_reads += 1
         return snap
+
+
+def _qmul_cd(a: Tensor, b: Tensor) -> Tensor:
+    """Hamilton product (w, x, y, z) matching Cayley-Dickson octonion convention."""
+    a0, ax, ay, az = a.unbind(dim=-1)
+    b0, bx, by, bz = b.unbind(dim=-1)
+    return torch.stack(
+        (
+            a0 * b0 - ax * bx - ay * by - az * bz,
+            a0 * bx + ax * b0 + ay * bz - az * by,
+            a0 * by - ax * bz + ay * b0 + az * bx,
+            a0 * bz + ax * by - ay * bx + az * b0,
+        ),
+        dim=-1,
+    )
+
+
+def _qconj_cd(q: Tensor) -> Tensor:
+    return torch.cat((q[..., :1], -q[..., 1:]), dim=-1)
+
+
+def octonion_conj(u: Tensor) -> Tensor:
+    """Cayley-Dickson conjugate on 8D octonion fibers (..., 8)."""
+    return torch.cat((_qconj_cd(u[..., :4]), -u[..., 4:]), dim=-1)
+
+
+def octonion_mul(u: Tensor, v: Tensor) -> Tensor:
+    """Hurwitz/Degen 8-square norm-preserving Cayley-Dickson octonion product (..., 8)."""
+    p, q = u[..., :4], u[..., 4:]
+    r, s = v[..., :4], v[..., 4:]
+    lo = _qmul_cd(p, r) - _qmul_cd(_qconj_cd(s), q)
+    hi = _qmul_cd(s, p) + _qmul_cd(q, _qconj_cd(r))
+    return torch.cat((lo, hi), dim=-1)
+
+
+def octonion_cross7(u: Tensor, v: Tensor) -> Tensor:
+    """7D imaginary octonion cross product Im(u * v) with scalar slot zeroed."""
+    prod = octonion_mul(u, v)
+    return torch.cat((torch.zeros_like(prod[..., :1]), prod[..., 1:]), dim=-1)
+
+
+def octonion_associator(a: Tensor, b: Tensor, c: Tensor) -> Tensor:
+    """Octonionic 3-body associator [a, b, c] = (a * b) * c - a * (b * c)."""
+    return octonion_mul(octonion_mul(a, b), c) - octonion_mul(a, octonion_mul(b, c))
+
+
+_FANO_SEED_STRUCT = struct.Struct("<21fII")  # 92 B payload + 4 B CRC32 = 96 B exact wire packet
+_FANO_CRC_STRUCT = struct.Struct("<I")
+
+
+class FanoCallosalFrameSync:
+    """3->7 Fano callosal frame lock (480x reduction) & 96 B PC#1 <-> PC#2 seed sync."""
+
+    REDUCTION_FACTOR: int = 480
+    SEED_PACKET_BYTES: int = 96
+
+    @staticmethod
+    def reconstruct_7frame(e1: Tensor, e2: Tensor, e4: Tensor) -> Tensor:
+        """Deterministically reconstruct all 7 signed imaginary axes (..., 7, 8) from (e1, e2, e4)."""
+        e3 = octonion_cross7(e1, e2)
+        e5 = octonion_cross7(e1, e4)
+        e6 = octonion_cross7(e2, e4)
+        e7 = octonion_cross7(e3, e4)
+        return torch.stack((e1, e2, e3, e4, e5, e6, e7), dim=-2)
+
+    @classmethod
+    def pack_seed_packet(cls, e1: Tensor, e2: Tensor, e4: Tensor, *, tick: int = 0) -> bytes:
+        """Pack 3 imaginary 7D unit seeds into a 96 B CRC32-protected callosal wire packet."""
+        coords: list[float] = []
+        for ax in (e1, e2, e4):
+            v = ax.detach().float().reshape(8)[1:].tolist()
+            coords.extend(float(c) for c in v)
+        body = _FANO_SEED_STRUCT.pack(*coords, int(tick) & 0xFFFFFFFF, 0)
+        crc = zlib.crc32(body) & 0xFFFFFFFF
+        return body + _FANO_CRC_STRUCT.pack(crc)
+
+    @classmethod
+    def unpack_seed_packet(cls, packet: bytes) -> Tuple[Tensor, int]:
+        """Verify CRC32 and reconstruct the full (7, 8) float64 Fano frame from 3 seeds."""
+        if len(packet) != cls.SEED_PACKET_BYTES:
+            raise ValueError(f"Expected {cls.SEED_PACKET_BYTES} B Fano seed packet, got {len(packet)} B.")
+        body = packet[:92]
+        expected_crc = _FANO_CRC_STRUCT.unpack_from(packet, 92)[0]
+        actual_crc = zlib.crc32(body) & 0xFFFFFFFF
+        if actual_crc != expected_crc:
+            raise ValueError("CRC32 mismatch on Fano callosal seed packet.")
+        vals = _FANO_SEED_STRUCT.unpack(body)
+        tick = int(vals[21])
+        seeds = []
+        for i in range(3):
+            s = torch.zeros((8,), dtype=torch.float64)
+            s[1:] = torch.tensor(vals[i * 7 : (i + 1) * 7], dtype=torch.float64)
+            seeds.append(s)
+        return cls.reconstruct_7frame(seeds[0], seeds[1], seeds[2]), tick
+
+    @classmethod
+    def verify_killing_metric(
+        cls,
+        u: Tensor,
+        v: Tensor,
+        frame_7x8: Optional[Tensor] = None,
+        *,
+        tol: float = 1e-9,
+    ) -> Dict[str, object]:
+        """Verify 7D frame orthonormality, Lagrange identity & Killing trace -(1/6)Tr(C_u C_v)=<u,v>."""
+        u7 = u.detach().to(dtype=torch.float64).clone()
+        v7 = v.detach().to(dtype=torch.float64).clone()
+        u7[..., 0] = 0.0
+        v7[..., 0] = 0.0
+        if frame_7x8 is None:
+            eye8 = torch.eye(8, dtype=torch.float64, device=u7.device)
+            frame = cls.reconstruct_7frame(eye8[1], eye8[2], eye8[4])
+        else:
+            frame = frame_7x8.detach().to(dtype=torch.float64, device=u7.device)
+
+        ortho_err = float((frame @ frame.T - torch.eye(7, dtype=torch.float64, device=u7.device)).abs().max().item())
+        ip = float((u7 * v7).sum().item())
+        uv_c = octonion_cross7(u7, v7)
+        lag_lhs = float((uv_c * uv_c).sum().item()) + ip * ip
+        lag_rhs = float((u7 * u7).sum().item()) * float((v7 * v7).sum().item())
+        lagrange_err = abs(lag_lhs - lag_rhs)
+
+        k_sum = 0.0
+        for k in range(7):
+            ek = frame[k]
+            k_sum += float((ek * octonion_cross7(u7, octonion_cross7(v7, ek))).sum().item())
+        k_trace = -(1.0 / 6.0) * k_sum
+        killing_err = abs(k_trace - ip)
+        healthy = ortho_err <= float(tol) and lagrange_err <= float(tol) and killing_err <= float(tol)
+        return {
+            "healthy": healthy,
+            "killing_trace": k_trace,
+            "inner_product": ip,
+            "killing_err": killing_err,
+            "lagrange_err": lagrange_err,
+            "ortho_err": ortho_err,
+            "reduction_factor": cls.REDUCTION_FACTOR,
+        }

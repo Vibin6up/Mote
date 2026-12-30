@@ -13,9 +13,17 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 from torch import Tensor
 
-from mote.bilateral import BilateralHemisphereController, BilateralStepResult, qmul_t
+from mote.bilateral import (
+    BilateralHemisphereController,
+    BilateralStepResult,
+    J3OctQutritState,
+    associator_gnw_ignition,
+    qmul_t,
+    transverse_born_steer,
+    transverse_steering_cmi_bits,
+)
 from mote.callosum import EpistemicQuestion
-from mote.column_engine import SparseMoteColumnPool, Tier0ControlPlane
+from mote.column_engine import AreaPhasePortraitSwitch, SparseMoteColumnPool, Tier0ControlPlane
 from mote.column_spec import BRAIN_SUBSYSTEM_ARCHITECTURE, ToriSeedConfig
 from mote.growth import GyrencephalicGrowthController
 from mote.holon_store import CoWMerkleCartridgeStore, EntityHolonRegistry, ObliqueNullspaceHolon
@@ -430,6 +438,8 @@ class ToriAwakeTickReport:
     barge_in_fired: bool
     questions: List[EpistemicQuestion] = field(default_factory=list)
     dmn_hypothesis_id: Optional[str] = None
+    epistemic_debt: float = 0.0
+    gnw_associator_norm: float = 0.0
 
 
 class ToriMind:
@@ -511,6 +521,14 @@ class ToriMind:
         self.wm = LismanIdiartThetaGammaWM(self.control_plane.theta_gamma_wm)
         self.godiva = GODIVACompetitiveQueue(self.wm)
         self.btsp_ring = PagingSafeBTSPRing(self.control_plane.btsp_ring)
+        self.area_portraits = AreaPhasePortraitSwitch(self.control_plane.area_trace_det)
+        eye8_f64 = torch.eye(8, dtype=torch.float64)
+        self.qutrit_deliberator = J3OctQutritState(
+            diag=torch.tensor([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], dtype=torch.float64),
+            x12=eye8_f64[1].clone(),
+            x23=eye8_f64[2].clone(),
+            x13=eye8_f64[4].clone(),
+        )
         self.lexicon = OmegaLexicalGrounder()
         self.clock = RRNSAutobiographicalClock()
 
@@ -622,7 +640,7 @@ class ToriMind:
         if vis is not None:
             q126 = q126 + 0.5 * vis.face_object_vec_128[:126]
         k_req = min(256, self.growth.awake_count)
-        routing = self.router.route_query(q126, k_active=max(1, k_req))
+        routing, routing_debt = self.router.route_query_with_debt(q126, k_active=max(1, k_req))
         active_ids = routing.vram_hit_ids
 
         step_sum = self.pool.step_sparse(
@@ -642,11 +660,17 @@ class ToriMind:
         )
         joint_jac = self.motor_bus.build_joint_jacobian(voc_jac, self._last_visual_jac)
 
-        # Bilateral H_L / H_R step
+        # Bilateral H_L / H_R step + 3-party [H_L, H_R, Thalamus] associator magnitude
         n_half = max(1, step_sum.l5_out.shape[0] // 2)
+        hl_l5 = step_sum.l5_out[:n_half]
+        hr_l5 = step_sum.l5_out[n_half:]
+        hl_oct = torch.cat([hl_l5.mean(dim=0), hl_l5.std(dim=0, unbiased=False)], dim=-1).detach().cpu().to(torch.float64)
+        hr_oct = torch.cat([hr_l5.mean(dim=0), hr_l5.std(dim=0, unbiased=False)], dim=-1).detach().cpu().to(torch.float64)
+        th_oct = q126[:8].detach().cpu().to(torch.float64)
+        gnw_norm = float(associator_gnw_ignition(hl_oct, hr_oct, th_oct)["associator_norm"].item())
         bilat = self.bilateral.step(
-            step_sum.l5_out[:n_half],
-            step_sum.l5_out[n_half:],
+            hl_l5,
+            hr_l5,
             dt=dt,
             area_idx=DMN_AREA_ID if aud.source_tag == SourceTag.QUIET_ROOM else A1_AREA_ID,
             pred_error=float(aud.cochlear_env_24.norm().item()) if aud.source_tag == SourceTag.OTHER_AGENT else 0.05,
@@ -694,7 +718,45 @@ class ToriMind:
             barge_in_fired=aud.barge_in_stn_brake,
             questions=questions,
             dmn_hypothesis_id=dmn_hid,
+            epistemic_debt=routing_debt,
+            gnw_associator_norm=gnw_norm,
         )
+
+    def sync_callosal_fano_frame(
+        self,
+        e1: Optional[Tensor] = None,
+        e2: Optional[Tensor] = None,
+        e4: Optional[Tensor] = None,
+    ) -> Dict[str, object]:
+        """Sync 3->7 Fano callosal frame across H_L <-> H_R and verify Killing metric."""
+        return self.bilateral.sync_fano_seeds(e1=e1, e2=e2, e4=e4)
+
+    def deliberate_octonionic_agency(
+        self,
+        hl_oct8: Tensor,
+        hr_oct8: Tensor,
+        thalamus_oct8: Tensor,
+        *,
+        p_born: float = 0.5,
+        steer_bias: float = 0.5,
+        rule_out_branch: Optional[int] = 2,
+        threshold: float = 0.25,
+    ) -> Dict[str, object]:
+        """Run 3-party associator GNW cut, marginal-preserving Y-steering & rank-2 qutrit negation."""
+        gnw = associator_gnw_ignition(hl_oct8, hr_oct8, thalamus_oct8, threshold=threshold)
+        steer = transverse_born_steer(p_born, steer_bias)
+        cmi = transverse_steering_cmi_bits(float(steer["p_y1"].item()), float(steer["p_y0"].item()))
+        if rule_out_branch is not None:
+            q_next = self.qutrit_deliberator.negate_rank2(rule_out_branch)
+        else:
+            q_next = self.qutrit_deliberator
+        return {
+            "gnw": gnw,
+            "steering": steer,
+            "cmi_bits": cmi,
+            "qutrit_state": q_next,
+            "preserved_coherence_sq": q_next.coherence_norm_sq(),
+        }
 
     def verify_hypothesis_with_world_echo(
         self,

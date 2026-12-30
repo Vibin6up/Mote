@@ -2,7 +2,7 @@
 
 *Home of **`Tori`** — **Toroidal Omega Resonant Intelligence***
 
-`Mote` (`v0.4.0`, Apache-2.0) is a clean-room, sparse, growing bilateral neural architecture designed within [LocalRSI](https://github.com/Vibin6up/LocalRSI) (*RSI in every home*). It breaks past the `4.25 MiB` whole-brain cache ceiling of `Holofield v4.5.0` by factorizing cortical tissue into uniform **`256`-spinor 8-warp laminar toroidal microcolumns ("motes")** routed via an **`818 KiB` pinned Tier-0 L2 control plane** (`GA102` `4.125 MiB` max persisting ceiling) — rolling out in **two clear hardware phases**. Sprints `M0`–`M4` (`Gates M-01..M-05`) are complete (`0 B` `SM_86` spills, `13` Lean theorems, Phase-1 `Tori` cradle & blind shadow dream verifier ready for Hardware Phase 2).
+`Mote` (`v0.5.0`, Apache-2.0) is a clean-room, sparse, growing bilateral neural architecture designed within [LocalRSI](https://github.com/Vibin6up/LocalRSI) (*RSI in every home*). It breaks past the `4.25 MiB` whole-brain cache ceiling of `Holofield v4.6.0` by factorizing cortical tissue into uniform **`256`-spinor 8-warp laminar toroidal microcolumns ("motes")** routed via an **`818 KiB` pinned Tier-0 L2 control plane** (`GA102` `4.125 MiB` max persisting ceiling) — rolling out in **two clear hardware phases**. Sprints `M0`–`M5` (`Gates M-01..M-06`) are complete (`0 B` `SM_86` spills, `2` Lean modules / `21` theorems, shared-operator `64`-area cohorts, `(tau_a, Delta_a)` 6-regime switch, Astra future-obligation debt, OKHAM damper, `3 -> 7` Fano callosal sync, and Phase-1 `Tori` cradle ready for `64`-area Sprints `B1–B5`).
 
 > **Why `Tori` — Toroidal Omega Resonant Intelligence?**
 > - **$\Omega(\cdot)$ (Big-Omega):** Minimal asymptotic arithmetic tensor complexity per step (zero-SFU quaternion/Cayley FMA floor).
@@ -28,7 +28,7 @@
 - [docs/PHASE1_LIVE_HARDWARE_AUDIT.md](docs/PHASE1_LIVE_HARDWARE_AUDIT.md) — Exact read-only hardware audit of PC #1 (`9950X`, dual `RTL8126` `5GbE`) & PC #2 (`HermesPC` `1950X`), direct `10.10.10.0/30` link, and incoming `5GbE` card upgrade notes.
 - [docs/TORI_BRAIN_BLUEPRINT.md](docs/TORI_BRAIN_BLUEPRINT.md) — Complete Phase-1 full-brain blueprint (`64` areas, `34,816 B` white-matter delay bus, 3-scope plasticity, Kelly–Lochbaum vocal tract, flat slab pager, and Sprints `B1–B5`).
 - [ARCHITECTURE_MASTER_PLAN.md](ARCHITECTURE_MASTER_PLAN.md) — `256`-spinor `Mote` tile anatomy, 5-tier hierarchy, gyrencephalic budding/ATP homeostasis, and two-phase roadmap (`M0`–`M6`).
-- `lean/MoteInvariants/` — Zero-Mathlib Lean `v4.14.0` formal proofs (`ColumnMoEAndClusterTopology.lean`, `13` theorems, `0` `sorry`/`admit`/`axiom`, SHA-256 locked in `SPEC_LOCK.json`).
+- `lean/MoteInvariants/` — Zero-Mathlib Lean `v4.14.0` formal proofs (`ColumnMoEAndClusterTopology.lean` + `OctonionicAgencyAndCommunicatingCells.lean`, `2` modules / `21` theorems, `0` `sorry`/`admit`/`axiom`, SHA-256 locked in `SPEC_LOCK.json`).
 - `mote/` — Day-1 Python seed package (`topology.py`, `column_spec.py`) validating Phase 1/Phase 2 hardware rules, L2 budgets, and zero-shock symmetric column budding.
 - `tests/` — Unit & formal-lock verification suite (`unittest`).
 

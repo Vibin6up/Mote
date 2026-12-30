@@ -15,9 +15,44 @@ from typing import Dict, Optional, Tuple
 from mote.callosum import EpistemicQuestion
 
 _HDR_STRUCT = struct.Struct("!BBHIII")  # magic, chan, flags, seq, payload_len, crc32
+_RANK1_TRACT_STRUCT = struct.Struct("<BBHffI")  # 16 B: src_u8, dst_u8, tract_u16, proj_f32, gain_f32, tick_u32
 _MAGIC = 0x4D  # 'M'
 MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB hard allocation guard against corrupt length headers
 CH1_CHUNK_BYTES = 64 * 1024         # 64 KiB paced chunks prevent switch-buffer incast bursts
+
+
+def pack_rank1_tract_projection(
+    src_area: int,
+    dst_area: int,
+    tract_id: int,
+    scalar_proj: float,
+    gain: float,
+    tick: int,
+) -> bytes:
+    """Pack a 16 B rank-1 inter-area white-matter scalar projection (v^T x_src) for Channel 0."""
+    return _RANK1_TRACT_STRUCT.pack(
+        int(src_area) & 0xFF,
+        int(dst_area) & 0xFF,
+        int(tract_id) & 0xFFFF,
+        float(scalar_proj),
+        float(gain),
+        int(tick) & 0xFFFFFFFF,
+    )
+
+
+def unpack_rank1_tract_projection(payload: bytes) -> Dict[str, object]:
+    """Unpack a 16 B rank-1 inter-area white-matter scalar projection packet."""
+    if len(payload) != _RANK1_TRACT_STRUCT.size:
+        raise ValueError(f"Expected 16 B rank-1 tract payload, got {len(payload)} B.")
+    src_a, dst_a, tid, proj, gain, tick = _RANK1_TRACT_STRUCT.unpack(payload)
+    return {
+        "src_area": int(src_a),
+        "dst_area": int(dst_a),
+        "tract_id": int(tid),
+        "scalar_proj": float(proj),
+        "gain": float(gain),
+        "tick": int(tick),
+    }
 
 
 def pack_frame(channel: int, seq: int, payload: bytes, flags: int = 0) -> bytes:
@@ -232,6 +267,24 @@ class DualSocketWhiteMatterFabric:
             raise ValueError(f"Expected channel 0 frame, got {ch}")
         self.stats.ch0_packets_recv += 1
         return payload
+
+    def send_rank1_tract_ch0(
+        self,
+        *,
+        src_area: int,
+        dst_area: int,
+        tract_id: int,
+        scalar_proj: float,
+        gain: float,
+        tick: int,
+    ) -> Optional[EpistemicQuestion]:
+        """Transmit a 16 B rank-1 white-matter scalar projection over priority Channel 0."""
+        payload = pack_rank1_tract_projection(src_area, dst_area, tract_id, scalar_proj, gain, tick)
+        return self.send_wave_ch0(payload)
+
+    def recv_rank1_tract_ch0(self) -> Dict[str, object]:
+        """Receive and unpack a 16 B rank-1 white-matter scalar projection from Channel 0."""
+        return unpack_rank1_tract_projection(self.recv_wave_ch0())
 
     def send_dma_ch1(self, payload: bytes, col_id: int = -1, tick: int = 0) -> Optional[EpistemicQuestion]:
         """Chunk-pace bulk DMA in <= 64 KiB slices including header overhead."""

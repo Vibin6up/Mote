@@ -17,10 +17,13 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor
+
+from mote.nf4 import affine_shift_stretch_commutator
+from mote.pkm_router import compute_astra_future_obligation_debt
 
 
 def goldilocks_zpd_weight(err_norm: float, e_star: float = 0.1587) -> float:
@@ -69,6 +72,7 @@ class InternalMotivatorState:
     curiosity_appetite: float = 0.35
     social_affiliation_drive: float = 0.20
     epistemic_coherence_drive: float = 0.0
+    epistemic_debt_v: float = 0.0
 
     # Per-area (64 areas) anti-farming competence progress & anchor-locked Sigma EMAs
     err_ema_fast_area: List[float] = field(default_factory=lambda: [0.0] * 64)
@@ -161,6 +165,7 @@ class NeuromodulatorOutput:
     recommended_mode: str  # "LOGIC", "CREATIVE_EXPLORE", "REST_CONSOLIDATE", or "METABOLIC_THROTTLE"
     k_active_budget: int
     can_solicit_social: bool
+    epistemic_debt: float = 0.0
 
 
 class ToriMotivationalHomeostat:
@@ -180,6 +185,7 @@ class ToriMotivationalHomeostat:
         tau_lp_slow_s: float = 15.0,
         tau_hab_s: float = 120.0,
         overwhelm_threshold: float = 0.70,
+        kappa_debt: float = 0.40,
     ) -> None:
         self.state = state or InternalMotivatorState()
         self.alpha_lp = float(alpha_lp)
@@ -192,6 +198,7 @@ class ToriMotivationalHomeostat:
         self.tau_lp_slow_s = float(tau_lp_slow_s)
         self.tau_hab_s = float(tau_hab_s)
         self.overwhelm_threshold = float(overwhelm_threshold)
+        self.kappa_debt = float(kappa_debt)
         self.state.last_drive_potential = self.state.allostatic_drive_potential()
         self.loop_breaks_total: int = 0
 
@@ -227,6 +234,8 @@ class ToriMotivationalHomeostat:
         nrem_epoch_finished: bool = False,
         vocal_gaze_jacobian: Optional[Tensor] = None,
         residual_var: float = 0.05,
+        candidate_probs: Optional[Tensor | Sequence[float]] = None,
+        lazy_collapse_skip: bool = False,
     ) -> NeuromodulatorOutput:
         st = self.state
         a = int(area_idx) & 63
@@ -374,7 +383,20 @@ class ToriMotivationalHomeostat:
 
         cur_d = st.allostatic_drive_potential(dt=safe_dt)
         st.last_drive_potential = cur_d
-        rpe = (prev_d - cur_d) + lp_reward + self.alpha_emp * emp_bits + epist_res_rpe
+        debt_v = (
+            compute_astra_future_obligation_debt(candidate_probs)
+            if candidate_probs is not None
+            else 0.0
+        )
+        debt_rpe = 0.0
+        if lazy_collapse_skip and debt_v > 0.0:
+            # Charge lazy skips/collapses for unresolved compatible futures
+            debt_rpe = -self.kappa_debt * debt_v
+            st.energy_hunger = min(1.0, st.energy_hunger + 0.02 * debt_v * safe_dt * 40.0)
+        elif candidate_probs is not None and st.epistemic_debt_v > debt_v:
+            debt_rpe = 0.5 * self.kappa_debt * (st.epistemic_debt_v - debt_v)
+        st.epistemic_debt_v = debt_v
+        rpe = (prev_d - cur_d) + lp_reward + self.alpha_emp * emp_bits + epist_res_rpe + debt_rpe
 
         da = max(0.0, min(1.0, 0.35 + 0.8 * rpe))
         ach = max(
@@ -417,4 +439,5 @@ class ToriMotivationalHomeostat:
             recommended_mode=mode,
             k_active_budget=k_budget,
             can_solicit_social=can_solicit,
+            epistemic_debt=debt_v,
         )

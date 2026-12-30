@@ -17,9 +17,20 @@
       "learning_progress_curiosity_rejects_static_noise_and_dark_room",
       "cow_shadow_epoch_zero_drift_rollback_and_zero_awake_nvme_writes",
       "entity_bond_consolidation_expands_retention_days_to_years"
+    ],
+    "OctonionicAgencyAndCommunicatingCells.lean": [
+      "born_marginal_preserving_transverse_steering_and_equator_slack_peak",
+      "octonion_degen_norm_artin_two_body_vs_three_body_associator_cut",
+      "qutrit_rank2_coherent_negation_preserves_face_vs_rank1_erasure",
+      "fano_three_seed_logarithmic_seven_frame_lock_and_killing_metric",
+      "shared_operator_communicating_cells_rank1_tract_vs_pooled_bottleneck",
+      "zero_sfu_future_obligation_potential_epistemic_debt_monotonicity",
+      "okham_reflected_second_arm_angular_momentum_scale_lock_and_binomial_tail",
+      "affine_shift_stretch_plasticity_commutator_and_trace_det_phase_portraits"
     ]
   },
   "files": {
-    "ColumnMoEAndClusterTopology.lean": "c2a2119568b2915a7379de523d3874a53831e1d31a887d3b0092ac1aedf25f6c"
+    "ColumnMoEAndClusterTopology.lean": "c2a2119568b2915a7379de523d3874a53831e1d31a887d3b0092ac1aedf25f6c",
+    "OctonionicAgencyAndCommunicatingCells.lean": "97a464aa6afceae89ece83f772763ef79d84a220047730eaf3e6e10c036a9410"
   }
 }

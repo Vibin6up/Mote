@@ -2,6 +2,39 @@
 # Licensed under the Apache License, Version 2.0
 """Mote: Mixture of Toroidal Experts (home of Tori — Toroidal Omega Resonant Intelligence)."""
 
+from mote.bilateral import (
+    BilateralHemisphereController,
+    BilateralStepResult,
+    J3OctQutritState,
+    associator_gnw_ignition,
+    transverse_born_steer,
+    transverse_steering_cmi_bits,
+)
+from mote.callosum import (
+    FanoCallosalFrameSync,
+    octonion_associator,
+    octonion_conj,
+    octonion_cross7,
+    octonion_mul,
+)
+from mote.column_engine import (
+    AreaPhasePortraitSwitch,
+    SharedOperator64AreaCohort,
+    classify_area_phase_portrait,
+)
+from mote.fabric import (
+    DualSocketWhiteMatterFabric,
+    pack_rank1_tract_projection,
+    unpack_rank1_tract_projection,
+)
+from mote.growth import (
+    euler_binomial_tail_weights,
+    euler_binomial_wave_damper,
+    okham_d2_scale_lock,
+    okham_dual_band_homeostat,
+)
+from mote.nf4 import affine_shift_stretch_commutator
+from mote.pkm_router import compute_astra_future_obligation_debt
 from mote.column_spec import (
     BRAIN_SUBSYSTEM_ARCHITECTURE,
     CANONICAL_VOCAL_TRACT_12DOF,
@@ -65,7 +98,7 @@ from mote.topology import (
     WorkstationNodeSpec,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "__version__",
@@ -121,4 +154,27 @@ __all__ = [
     "compute_learning_progress_curiosity",
     "symmetric_bud_mote_state",
     "turrigiano_scale_step",
+    "AreaPhasePortraitSwitch",
+    "BilateralHemisphereController",
+    "BilateralStepResult",
+    "DualSocketWhiteMatterFabric",
+    "FanoCallosalFrameSync",
+    "J3OctQutritState",
+    "SharedOperator64AreaCohort",
+    "affine_shift_stretch_commutator",
+    "associator_gnw_ignition",
+    "classify_area_phase_portrait",
+    "compute_astra_future_obligation_debt",
+    "euler_binomial_tail_weights",
+    "euler_binomial_wave_damper",
+    "octonion_associator",
+    "octonion_conj",
+    "octonion_cross7",
+    "octonion_mul",
+    "okham_d2_scale_lock",
+    "okham_dual_band_homeostat",
+    "pack_rank1_tract_projection",
+    "transverse_born_steer",
+    "transverse_steering_cmi_bits",
+    "unpack_rank1_tract_projection",
 ]

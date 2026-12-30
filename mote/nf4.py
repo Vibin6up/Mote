@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -163,6 +163,19 @@ def bud_nf4_zero_shock(
     return packed_u32.clone(), packed_u32.clone(), half_s, half_s.clone()
 
 
+def affine_shift_stretch_commutator(
+    x: Tensor,
+    stretch_p: float | Tensor,
+    shift_b: float | Tensor,
+) -> Tensor:
+    """Affine ax+b shift-stretch plasticity commutator: p*(x + b) - (p*x + b) = (p - 1)*b.
+
+    Vanishes identically on pure commuting shifts (p == 1) and flat zero-shift signals (b == 0),
+    rejecting stationary noise before burning BF16 fast-weight ATP.
+    """
+    return stretch_p * (x + shift_b) - (stretch_p * x + shift_b)
+
+
 class AwakePlasticityOverlay:
     """Two-timescale sparse BF16 fast-weight & eligibility overlay over awake Motes."""
 
@@ -240,6 +253,45 @@ class AwakePlasticityOverlay:
         dw_fp32 = self.delta_w_bf16.float()
         dw_fp32.index_add_(0, slots, delta_upd)
         self.delta_w_bf16[uniq_slots] = dw_fp32[uniq_slots].to(torch.bfloat16)
+
+    def three_factor_step_shift_stretch_gated(
+        self,
+        awake_slots: Tensor,
+        pre_post_corr: Tensor,
+        mod_gain: float | Tensor,
+        *,
+        stretch_p: float = 1.0,
+        shift_b: float | Tensor = 0.0,
+        comm_threshold: float = 1e-4,
+        gate_vip_sst: float | Tensor = 1.0,
+        elig_decay: float = 0.85,
+        lr: float = 1.0,
+    ) -> Dict[str, object]:
+        """Gate BF16 awake fast-weight plasticity by the affine shift-stretch commutator defect.
+
+        Rejects flat stationary or pure commuting phase-shift noise (0 BF16 mutation, 0 ATP burn)
+        when ||(S_p T_b - T_b S_p) x|| <= comm_threshold.
+        """
+        comm_defect = affine_shift_stretch_commutator(
+            torch.zeros(1, dtype=torch.float32, device=self.device),
+            float(stretch_p),
+            torch.as_tensor(shift_b, dtype=torch.float32, device=self.device),
+        )
+        comm_mag = float(comm_defect.abs().mean().item())
+        thr = max(1e-8, float(comm_threshold))
+        if comm_mag <= thr:
+            return {"applied": False, "comm_mag": comm_mag, "effective_gate": 0.0}
+        scale_g = min(1.0, comm_mag / thr)
+        eff_gate = gate_vip_sst * scale_g
+        self.three_factor_step(
+            awake_slots=awake_slots,
+            pre_post_corr=pre_post_corr,
+            mod_gain=mod_gain,
+            gate_vip_sst=eff_gate,
+            elig_decay=elig_decay,
+            lr=lr,
+        )
+        return {"applied": True, "comm_mag": comm_mag, "effective_gate": scale_g}
 
     def consolidate_slot_to_nf4(
         self,

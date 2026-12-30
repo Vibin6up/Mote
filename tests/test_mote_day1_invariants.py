@@ -9,6 +9,8 @@ import getpass
 import hashlib
 import json
 import re
+import shutil
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -51,7 +53,21 @@ class TestMoteFoundationInvariants(unittest.TestCase):
         self.assertEqual(lock["package"], "MoteInvariants")
         self.assertEqual(lock["lean_version"], "4.14.0")
         self.assertFalse(lock["mathlib"])
-        self.assertEqual(len(lock["files"]), 1)
+        self.assertEqual(len(lock["files"]), 2)
+
+        lake_bin = shutil.which("lake")
+        if lake_bin is None:
+            cand = Path.home() / ".elan" / "bin" / "lake"
+            lake_bin = str(cand) if cand.exists() else None
+        if lake_bin is not None:
+            proc = subprocess.run(
+                [lake_bin, "build"],
+                cwd=str(REPO_ROOT / "lean" / "MoteInvariants"),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"lake build failed:\n{proc.stdout}\n{proc.stderr}")
 
         total_theorems = 0
         for filename, expected_hash in lock["files"].items():
@@ -70,7 +86,7 @@ class TestMoteFoundationInvariants(unittest.TestCase):
             for thm in lock["theorems"][filename]:
                 self.assertIn(f"theorem {thm}", text)
                 total_theorems += 1
-        self.assertEqual(total_theorems, 13)
+        self.assertEqual(total_theorems, 21)
 
     def test_02_c6320p_dual_imc_and_flat_mcdram_rules(self) -> None:
         for invalid in (0, 3, 5, 7):
