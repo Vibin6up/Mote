@@ -68,7 +68,7 @@ class TestMoteFoundationInvariants(unittest.TestCase):
             for thm in lock["theorems"][filename]:
                 self.assertIn(f"theorem {thm}", text)
                 total_theorems += 1
-        self.assertEqual(total_theorems, 12)
+        self.assertEqual(total_theorems, 13)
 
     def test_02_c6320p_dual_imc_and_flat_mcdram_rules(self) -> None:
         for invalid in (0, 3, 5, 7):
@@ -206,6 +206,15 @@ class TestMoteFoundationInvariants(unittest.TestCase):
         self.assertTrue(cfg.cradle.virtual_motor_efference_bus)
         with self.assertRaises(ValueError):
             VocalTractPlantSpec(active_backend="unknown_backend")
+
+        # Bond-strengthened multi-year face/voice EntityID persistence (days -> months -> decades)
+        em = cfg.entity_memory
+        self.assertEqual(em.half_life_scale_days(0.0), 7.0)
+        self.assertGreater(em.half_life_scale_days(2.0), 365.0)
+        self.assertGreater(em.half_life_scale_days(10.0), 9_000.0)
+        self.assertLess(em.retention_strength(365.0, bond_score=0.0), 0.30)
+        self.assertGreater(em.retention_strength(365.0, bond_score=10.0), 0.98)
+        self.assertEqual(em.pnn_crystallization_bond_threshold, 5.0)
 
     def test_07_repository_hygiene_and_headers(self) -> None:
         forbidden = [

@@ -156,6 +156,36 @@ class Tier0L2ControlPlaneSpec:
 
 
 @dataclass(frozen=True)
+class EntityBondPersistenceSpec:
+    """Bond-strengthened heavy-tailed power-law retention for pSTS/ATL/FFA face+voice holons.
+
+    Inspired by Bahrick's 'permastore' and Wixted & Ebbesen power-law forgetting: fleeting
+    strangers decay in days/weeks, acquaintances last months to a year+, and deeply bonded
+    people crystallize across NREM/PNN consolidation to persist for years/decades — while
+    remaining immediately deletable via explicit household 0600 `forget(entity_id)`.
+    """
+
+    stranger_base_tau_days: float = 7.0
+    linear_bond_days: float = 30.0
+    quadratic_bond_days: float = 90.0
+    power_law_exponent: float = 0.35
+    pnn_crystallization_bond_threshold: float = 5.0
+
+    def half_life_scale_days(self, bond_score: float) -> float:
+        b = max(0.0, float(bond_score))
+        return (
+            self.stranger_base_tau_days
+            + self.linear_bond_days * b
+            + self.quadratic_bond_days * b * b
+        )
+
+    def retention_strength(self, elapsed_absence_days: float, bond_score: float) -> float:
+        days = max(0.0, float(elapsed_absence_days))
+        tau = self.half_life_scale_days(bond_score)
+        return (1.0 + days / tau) ** (-self.power_law_exponent)
+
+
+@dataclass(frozen=True)
 class SensoryVocalCradleSpec:
     """Live Phase-1 communication and learning organs attached to Tori."""
 
@@ -252,6 +282,7 @@ class ToriSeedConfig:
     motor_seed_ceiling_neurons: int = PHASE1_MOTOR_EMBODIMENT_SEED_NEURONS
     subsystems: Tuple[str, ...] = BRAIN_SUBSYSTEM_ARCHITECTURE
     cradle: SensoryVocalCradleSpec = SensoryVocalCradleSpec()
+    entity_memory: EntityBondPersistenceSpec = EntityBondPersistenceSpec()
     column_spec: MoteColumnSpec = MoteColumnSpec()
 
     @property

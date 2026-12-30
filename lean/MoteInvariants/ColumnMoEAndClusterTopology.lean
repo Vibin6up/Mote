@@ -226,4 +226,26 @@ theorem cow_shadow_epoch_zero_drift_rollback_and_zero_awake_nvme_writes :
   unfold cowSelectRoot
   simp
 
+/-- Bond-strengthened entity memory time-constant (in days) for pSTS/ATL/FFA face+voice holons:
+    scales super-linearly with spaced cross-sleep interaction bond score B (Bahrick permastore). -/
+def entityBondHalfLifeDays (bondScore : Nat) : Nat :=
+  7 + 30 * bondScore + 90 * bondScore * bondScore
+
+/-- Theorem 13: Entity face/voice memory persistence scales monotonically from days (stranger, B=0:
+    7 days) to months/year+ (acquaintance, B=2: 427 days > 14 months) to decades (bonded person,
+    B=10: 9,307 days > 25 years), fading only over prolonged absence proportional to bond depth. -/
+theorem entity_bond_consolidation_expands_retention_days_to_years :
+    entityBondHalfLifeDays 0 = 7 ∧
+    entityBondHalfLifeDays 2 > 365 ∧
+    entityBondHalfLifeDays 10 > 365 * 25 ∧
+    (∀ b1 b2 : Nat, b1 < b2 → entityBondHalfLifeDays b1 < entityBondHalfLifeDays b2) := by
+  refine ⟨by decide, by decide, by decide, ?_⟩
+  intro b1 b2 hLt
+  unfold entityBondHalfLifeDays
+  have hLe : b1 ≤ b2 := Nat.le_of_lt hLt
+  have hSq : b1 * b1 ≤ b2 * b2 := Nat.mul_le_mul hLe hLe
+  have hSq90 : 90 * (b1 * b1) ≤ 90 * (b2 * b2) := Nat.mul_le_mul_left 90 hSq
+  rw [Nat.mul_assoc 90 b1 b1, Nat.mul_assoc 90 b2 b2]
+  omega
+
 end Mote

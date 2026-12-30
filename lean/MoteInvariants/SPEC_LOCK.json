@@ -15,10 +15,11 @@
       "eight_warp_laminar_mote_and_exact_tile_byte_accounting",
       "spectrolaminar_64_area_wavebus_snr_and_pkm_billion_mote_index",
       "learning_progress_curiosity_rejects_static_noise_and_dark_room",
-      "cow_shadow_epoch_zero_drift_rollback_and_zero_awake_nvme_writes"
+      "cow_shadow_epoch_zero_drift_rollback_and_zero_awake_nvme_writes",
+      "entity_bond_consolidation_expands_retention_days_to_years"
     ]
   },
   "files": {
-    "ColumnMoEAndClusterTopology.lean": "0093bd40bc643c5f428dff89bcef25975d5fc19c304684d7e681f9ae059e1288"
+    "ColumnMoEAndClusterTopology.lean": "c2a2119568b2915a7379de523d3874a53831e1d31a887d3b0092ac1aedf25f6c"
   }
 }

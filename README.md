@@ -26,7 +26,7 @@
 - [MISSION.md](MISSION.md) — Founding mission, threefold `Ω / ω` definition, household ownership, and grounded scientific non-claims.
 - [docs/HARDWARE_CLUSTER_SPEC.md](docs/HARDWARE_CLUSTER_SPEC.md) — Phase 1 live 2-PC PoC spec, Phase 2 `3rd 3090 + 12× C6320p` rack expansion, C6320p dual-IMC slot maps, and `5 Gbps` QoS protocol.
 - [ARCHITECTURE_MASTER_PLAN.md](ARCHITECTURE_MASTER_PLAN.md) — `256`-spinor `Mote` tile anatomy, 5-tier hierarchy, gyrencephalic budding/ATP homeostasis, and two-phase roadmap (`M0`–`M6`).
-- `lean/MoteInvariants/` — Zero-Mathlib Lean `v4.14.0` formal proofs (`ColumnMoEAndClusterTopology.lean`, `12` theorems, `0` `sorry`/`admit`/`axiom`, SHA-256 locked in `SPEC_LOCK.json`).
+- `lean/MoteInvariants/` — Zero-Mathlib Lean `v4.14.0` formal proofs (`ColumnMoEAndClusterTopology.lean`, `13` theorems, `0` `sorry`/`admit`/`axiom`, SHA-256 locked in `SPEC_LOCK.json`).
 - `mote/` — Day-1 Python seed package (`topology.py`, `column_spec.py`) validating Phase 1/Phase 2 hardware rules, L2 budgets, and zero-shock symmetric column budding.
 - `tests/` — Unit & formal-lock verification suite (`unittest`).
 
