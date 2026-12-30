@@ -457,6 +457,79 @@ class PendingHypothesis:
     note: str = ""
 
 
+@dataclass(frozen=True)
+class WitnessPriorRatioEntry:
+    """Immutable per-tick Witness log-prior baseline vs. post-sensory posterior record.
+
+    Enforces `COLLAPSE-IDENTIFIABILITY-001` algebraic separation: retaining `log_p_t`
+    before sensory input allows exact recovery of sensory surprise `ln(Q_t / p_t)` without
+    confounding evidence with prior habit.
+    """
+
+    tick: int
+    log_p_baseline: Tensor
+    log_q_posterior: Tensor
+    sensory_log_ratio: Tensor
+    kl_surprise: float
+
+
+class WitnessPriorRatioLedger:
+    """Tracks pre-tick log-prior `log_p_t` separately from post-sensory `log_q_t`."""
+
+    def __init__(self, n_channels: int = 64, *, max_history: int = 128) -> None:
+        self.n_channels = int(n_channels)
+        self.max_history = max(4, int(max_history))
+        uniform = torch.full((self.n_channels,), -math.log(float(self.n_channels)), dtype=torch.float32)
+        self._next_log_prior: Tensor = uniform.clone()
+        self._pending_tick: Optional[int] = None
+        self._pending_log_prior: Optional[Tensor] = None
+        self.history: List[WitnessPriorRatioEntry] = []
+
+    def reset_context(self) -> None:
+        """Reset baseline prior and pending snapshot cleanly (zero cross-context leakage)."""
+        uniform = torch.full((self.n_channels,), -math.log(float(self.n_channels)), dtype=torch.float32)
+        self._next_log_prior = uniform.clone()
+        self._pending_tick = None
+        self._pending_log_prior = None
+        self.history.clear()
+
+    def snapshot_pre_tick_prior(self, tick: int) -> Tensor:
+        """Freeze and clone pre-tick baseline `log_p_t` BEFORE any sensory or plasticity write."""
+        snap = self._next_log_prior.detach().clone()
+        self._pending_tick = int(tick)
+        self._pending_log_prior = snap
+        return snap.clone()
+
+    def record_posterior(self, tick: int, raw_evidence_logits: Tensor, *, ema_habit: float = 0.25) -> WitnessPriorRatioEntry:
+        """Record immutable `(log_p_t, log_q_t, log_q_t - log_p_t)` and advance prior for `t + 1`."""
+        t = int(tick)
+        if self._pending_tick != t or self._pending_log_prior is None:
+            log_p = self.snapshot_pre_tick_prior(t)
+        else:
+            log_p = self._pending_log_prior.detach().clone()
+        ev = raw_evidence_logits.detach().float().cpu().reshape(self.n_channels)
+        log_q = torch.log_softmax(ev, dim=0)
+        log_ratio = log_q - log_p
+        kl = float((torch.exp(log_q) * log_ratio).sum().item())
+        entry = WitnessPriorRatioEntry(
+            tick=t,
+            log_p_baseline=log_p.clone(),
+            log_q_posterior=log_q.clone(),
+            sensory_log_ratio=log_ratio.clone(),
+            kl_surprise=max(0.0, kl),
+        )
+        self.history.append(entry)
+        if len(self.history) > self.max_history:
+            self.history.pop(0)
+        # Only AFTER recording tick `t` do we blend posterior into tick `t + 1`'s baseline prior.
+        alpha = max(0.0, min(1.0, float(ema_habit)))
+        blended = (1.0 - alpha) * log_p + alpha * log_q
+        self._next_log_prior = torch.log_softmax(blended, dim=0).detach().clone()
+        self._pending_tick = None
+        self._pending_log_prior = None
+        return entry
+
+
 @dataclass
 class ToriAwakeTickReport:
     tick: int
@@ -476,6 +549,9 @@ class ToriAwakeTickReport:
     lee_yang_parity_gap: float = 0.0
     chartres_shell_idx: int = 0
     witness_norm_sq: float = 0.0
+    witness_log_prior_baseline: float = 0.0
+    witness_sensory_log_ratio: float = 0.0
+    witness_kl_surprise: float = 0.0
 
 
 class ToriMind:
@@ -573,6 +649,7 @@ class ToriMind:
         self.pkm_specializer = PostMitosisPKMSpecializer()
         self.pager: Optional[object] = None
         self.comoving_now = ComovingNowSkewPadeBuffer(n_modes=8, gamma_exit=0.35)
+        self.witness_ledger = WitnessPriorRatioLedger(n_channels=64)
         self._chartres_node: int = 0
 
         self.hypothesis_buffer: Dict[str, PendingHypothesis] = {}
@@ -631,6 +708,10 @@ class ToriMind:
         """Verify all 8 brain subsystems are live and wired."""
         return {name: True for name in BRAIN_SUBSYSTEM_ARCHITECTURE}
 
+    def reset_witness_context(self) -> None:
+        """Clear Witness prior-ratio ledger so fresh runs never inherit stale habit priors."""
+        self.witness_ledger.reset_context()
+
     def close(self) -> None:
         self.control_plane.close()
         if self._temp_dir_obj is not None:
@@ -654,6 +735,8 @@ class ToriMind:
     ) -> ToriAwakeTickReport:
         self.tick += 1
         questions: List[EpistemicQuestion] = []
+        # Snapshot pre-tick baseline log-prior BEFORE any sensory, routing, or plasticity mutation.
+        self.witness_ledger.snapshot_pre_tick_prior(self.tick)
 
         # Respect STN hyperdirect vocal brake (immediately yields floor on barge-in)
         stn_braked = float(self.bilateral.opal.stn_brake[VOCAL_AREA_ID].item()) >= 0.5
@@ -927,6 +1010,13 @@ class ToriMind:
         xi_orth = project_reward_orthogonal_witness(now_state, eval_xi)
         witness_norm_sq = float((now_state * (now_state + xi_orth)).sum().item())
 
+        # Record immutable Witness prior-likelihood log-ratio `ln(Q_t / p_t)` after tick evidence.
+        ev_logits_64 = l23_64.detach().float().cpu().norm(dim=-1) + 0.5 * l5_64.detach().float().cpu().norm(dim=-1)
+        w_entry = self.witness_ledger.record_posterior(self.tick, ev_logits_64)
+        w_log_p_mean = float(w_entry.log_p_baseline.mean().item())
+        w_log_ratio_max = float(w_entry.sensory_log_ratio.abs().max().item())
+        w_kl = float(w_entry.kl_surprise)
+
         # Quiet-room Default-Mode silent inner reflection -> staged strictly as HYPOTHESIS
         dmn_hid: Optional[str] = None
         if aud.source_tag == SourceTag.QUIET_ROOM and vis is None:
@@ -964,6 +1054,9 @@ class ToriMind:
             lee_yang_parity_gap=float(bilat.lee_yang_parity_gap),
             chartres_shell_idx=int(self._chartres_node),
             witness_norm_sq=witness_norm_sq,
+            witness_log_prior_baseline=w_log_p_mean,
+            witness_sensory_log_ratio=w_log_ratio_max,
+            witness_kl_surprise=w_kl,
         )
 
     def sync_callosal_fano_frame(

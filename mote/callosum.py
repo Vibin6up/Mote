@@ -371,3 +371,220 @@ class FanoCallosalFrameSync:
             "ortho_err": ortho_err,
             "reduction_factor": cls.REDUCTION_FACTOR,
         }
+
+
+# ---------------------------------------------------------------------------
+# QCPF v1.4.0 Module 22 lifts, monomial 2O, Galois 2I, log-prime & Spin(8)
+# ---------------------------------------------------------------------------
+
+
+def hopf_project_s2(q: Tensor) -> Tensor:
+    """Quadratic `Ad` / Hopf projection `SU(2) -> S^2` erasing Z_2 sign and right U(1) fiber."""
+    w, x, y, z = q.unbind(dim=-1)
+    return torch.stack(
+        (
+            2.0 * (x * z + w * y),
+            2.0 * (y * z - w * x),
+            w * w - x * x - y * y + z * z,
+        ),
+        dim=-1,
+    )
+
+
+def sym3_spin32_readout(q: Tensor) -> Tensor:
+    """Kim-Shahidi `Sym^3` (`GL_2 -> GL_4`) Z_2-faithful 4D spin-3/2 readout (`Sym^3(-q) == -Sym^3(q)`)."""
+    w, x, y, z = q.unbind(dim=-1)
+    return torch.stack(
+        (
+            w * (w * w - 3.0 * x * x),
+            x * (3.0 * w * w - x * x),
+            y * (3.0 * z * z - y * y),
+            z * (z * z - 3.0 * y * y),
+        ),
+        dim=-1,
+    )
+
+
+def sym3_character_trace(q: Tensor) -> Tensor:
+    """Cubic `Sym^3` character trace `4w(2w^2 - ||q||^2)` preserving Z_2 double-cover parity."""
+    w = q[..., 0]
+    norm2 = (q * q).sum(dim=-1)
+    return 4.0 * w * (2.0 * w * w - norm2)
+
+
+# 48-element signed-permutation monomial subgroup (2O rotational octahedral cover, zero multiplies):
+# Each entry is `(perm4, sign4)` where `out[i] = sign4[i] * v[perm4[i]]`.
+def _build_octahedral_2o_codebook_48() -> Tuple[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]], ...]:
+    """Build 48 distinct norm-preserving signed 4D monomial permutations (`2O` cold codebook)."""
+    import itertools
+
+    entries = []
+    # 24 even permutations x 2 sign parities (det = +1) = 48 elements, all pure gather + negate.
+    for perm in itertools.permutations(range(4)):
+        inv_cnt = sum(1 for i in range(4) for j in range(i + 1, 4) if perm[i] > perm[j])
+        perm_parity = 1 if (inv_cnt % 2 == 0) else -1
+        for s0 in (1, -1):
+            for s1 in (1, -1):
+                for s2 in (1, -1):
+                    for s3 in (1, -1):
+                        if s0 * s1 * s2 * s3 == perm_parity:
+                            entries.append((perm, (s0, s1, s2, s3)))
+                            if len(entries) == 48:
+                                return tuple(entries)
+    return tuple(entries)
+
+
+OCTAHEDRAL_2O_CODEBOOK_48: Tuple[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]], ...] = (
+    _build_octahedral_2o_codebook_48()
+)
+
+
+def octahedral_2o_zero_mul_apply(v: Tensor, code_id: int) -> Tensor:
+    """Apply a zero-multiply `2O` signed-permutation monomial lift (pure index gather + sign flip)."""
+    perm, sgn = OCTAHEDRAL_2O_CODEBOOK_48[int(code_id) % len(OCTAHEDRAL_2O_CODEBOOK_48)]
+    out_cols = []
+    for i in range(4):
+        comp = v[..., perm[i]]
+        out_cols.append(comp if sgn[i] > 0 else -comp)
+    return torch.stack(out_cols, dim=-1)
+
+
+def octahedral_2o_zero_mul_inverse(v: Tensor, code_id: int) -> Tensor:
+    """Exact zero-multiply inverse of `octahedral_2o_zero_mul_apply` (transpose of signed permutation)."""
+    perm, sgn = OCTAHEDRAL_2O_CODEBOOK_48[int(code_id) % len(OCTAHEDRAL_2O_CODEBOOK_48)]
+    inv_perm = [0, 0, 0, 0]
+    inv_sgn = [1, 1, 1, 1]
+    for i in range(4):
+        inv_perm[perm[i]] = i
+        inv_sgn[perm[i]] = sgn[i]
+    out_cols = []
+    for j in range(4):
+        comp = v[..., inv_perm[j]]
+        out_cols.append(comp if inv_sgn[j] > 0 else -comp)
+    return torch.stack(out_cols, dim=-1)
+
+
+ICOSA_2I_PLANCHEREL_SUM: int = 1 + 4 + 4 + 9 + 9 + 16 + 16 + 25 + 36  # 120
+
+
+def icosahedral_2i_galois_twin_sweep(
+    psi_4: Tensor,
+    *,
+    a_coeff: float = 1.0,
+    b_coeff: float = 1.0,
+) -> Dict[str, object]:
+    """`2I = SL_2(F_5)` golden Galois-conjugate twin sweep (`sqrt(5) -> -sqrt(5)` drift cancel).
+
+    Pairs conjugate rotors `(a + b*sqrt(5))` and `(a - b*sqrt(5))` so all irrational `sqrt(5)`
+    components cancel identically in trace sum (`2a`) and tensor trace product (`a^2 - 5b^2`).
+    """
+    a = float(a_coeff)
+    b = float(b_coeff)
+    s5 = math.sqrt(5.0)
+    lam_p = a + b * s5
+    lam_m = a - b * s5
+    phi_p = 0.5 * (1.0 + s5)
+    phi_m = 0.5 * (1.0 - s5)
+    # Build conjugate unit SU(2) twin rotors along golden-conjugated angles
+    def _twin_rotor(scale: float) -> Tensor:
+        th = 0.25 * scale
+        return torch.tensor(
+            [math.cos(th), math.sin(th) / math.sqrt(3.0), math.sin(th) / math.sqrt(3.0), math.sin(th) / math.sqrt(3.0)],
+            dtype=torch.float64,
+            device=psi_4.device,
+        )
+
+    x = psi_4.detach().to(dtype=torch.float64)
+    rp = _twin_rotor(b * s5).expand_as(x)
+    rm = _twin_rotor(-b * s5).expand_as(x)
+    xp = _qmul_cd(rp, x)
+    xm = _qmul_cd(rm, x)
+    recombined = 0.5 * (xp + xm)
+    return {
+        "recombined": recombined,
+        "plancherel_order": ICOSA_2I_PLANCHEREL_SUM,
+        "trace_sum": lam_p + lam_m,
+        "expected_trace_sum": 2.0 * a,
+        "tensor_trace": lam_p * lam_m,
+        "expected_tensor_trace": a * a - 5.0 * b * b,
+        "phi_sum_err": abs((phi_p + phi_m) - 1.0),
+        "phi_prod_err": abs((phi_p * phi_m) - (-1.0)),
+    }
+
+
+def _first_n_primes(n: int) -> Tuple[int, ...]:
+    primes: list[int] = []
+    cand = 2
+    while len(primes) < n:
+        is_p = True
+        for p in primes:
+            if p * p > cand:
+                break
+            if cand % p == 0:
+                is_p = False
+                break
+        if is_p:
+            primes.append(cand)
+        cand += 1
+    return tuple(primes)
+
+
+FIRST_256_PRIMES: Tuple[int, ...] = _first_n_primes(256)
+PYTHAGOREAN_COMMA_NUM: int = 3 ** 12      # 531,441
+PYTHAGOREAN_COMMA_DEN: int = 2 ** 19      # 524,288
+PYTHAGOREAN_COMMA_GAP: int = PYTHAGOREAN_COMMA_NUM - PYTHAGOREAN_COMMA_DEN  # 7,153 = 23 * 311
+
+
+def log_prime_carrier_bank(
+    n_carriers: int = 64,
+    *,
+    omega_0: float = 1.0,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+) -> Tensor:
+    """Continuous linearly-independent log-prime carrier bank `omega_l = omega_0 * ln(p_l)`."""
+    n = int(n_carriers)
+    if n <= 0:
+        raise ValueError("n_carriers must be positive.")
+    primes = FIRST_256_PRIMES[:n] if n <= len(FIRST_256_PRIMES) else _first_n_primes(n)
+    return torch.tensor([float(omega_0) * math.log(float(p)) for p in primes], dtype=dtype, device=device)
+
+
+def pythagorean_comma_lock_metric(phase_fifth_steps: int = 12, octave_steps: int = 7) -> Dict[str, float]:
+    """Compute exact 3-smooth Pythagorean comma lock ratio & phase residual (`531441/524288`)."""
+    lhs = 3 ** int(phase_fifth_steps)
+    rhs = 2 ** (int(phase_fifth_steps) + int(octave_steps))
+    ratio = lhs / float(rhs)
+    cents = 1200.0 * math.log2(ratio)
+    return {
+        "numerator": float(lhs),
+        "denominator": float(rhs),
+        "integer_gap": float(lhs - rhs),
+        "ratio": ratio,
+        "cents": cents,
+        "log_residual": abs(math.log(ratio)),
+        "exact_comma_match": float(lhs == PYTHAGOREAN_COMMA_NUM and rhs == PYTHAGOREAN_COMMA_DEN),
+    }
+
+
+def raychaudhuri_vorticity_rate(theta: float, sigma: float, omega: float) -> float:
+    """Raychaudhuri vorticity anti-collapse diagnostic `-theta^2 - 3*sigma^2 + 3*omega^2`."""
+    t, s, w = float(theta), float(sigma), float(omega)
+    return -(t * t) - 3.0 * (s * s) + 3.0 * (w * w)
+
+
+def oct8_spin8_triality_check(x: Tensor, y: Tensor, z: Tensor, *, tol: float = 1e-11) -> Dict[str, object]:
+    """Verify exact 8D `Spin(8)` octonionic triality pairing `<x*y, z> == <y, x* * z> == <x, z * y*>`."""
+    xd = x.detach().to(dtype=torch.float64)
+    yd = y.detach().to(dtype=torch.float64)
+    zd = z.detach().to(dtype=torch.float64)
+    t0 = (octonion_mul(xd, yd) * zd).sum(dim=-1)
+    t1 = (yd * octonion_mul(octonion_conj(xd), zd)).sum(dim=-1)
+    t2 = (xd * octonion_mul(zd, octonion_conj(yd))).sum(dim=-1)
+    err_l = float((t0 - t1).abs().max().item())
+    err_r = float((t0 - t2).abs().max().item())
+    return {
+        "healthy": max(err_l, err_r) <= float(tol),
+        "err_left": err_l,
+        "err_right": err_r,
+    }

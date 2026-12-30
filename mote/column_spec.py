@@ -16,12 +16,20 @@ GA102_L2_WAY_BYTES: int = 393_216
 GA102_PINNED_TIER0_WAYS: int = 3  # 1,179,648 B (1.125 MiB), leaving 13 ways (4.875 MiB) for streaming
 DEFAULT_L2_BUDGET_BYTES: int = 4_325_376  # 4.125 MiB exact GA102 max persisting L2
 
-MOTE_ACTIVE_BYTES: int = 8_192     # 32.0 B/neuron active tile
-MOTE_QUIESCENT_BYTES: int = 2_560  # 10.0 B/neuron resting int8x4 + chord tile
+TILE_FORMAT_V1: str = "v1_fp32"
+TILE_FORMAT_V2_POST_FP32: str = "v2_post_fp32"
+VALID_TILE_FORMATS: Tuple[str, ...] = (TILE_FORMAT_V1, TILE_FORMAT_V2_POST_FP32)
+
+MOTE_ACTIVE_BYTES: int = 8_192        # v1 32.0 B/neuron active tile
+MOTE_QUIESCENT_BYTES: int = 2_560     # v1 10.0 B/neuron resting int8x4 + chord tile
+MOTE_V2_ACTIVE_BYTES: int = 4_096     # v2 Post-FP32 16.0 B/neuron active tile
+MOTE_V2_QUIESCENT_BYTES: int = 1_536  # v2 Post-FP32 6.0 B/neuron lossless quiescent tile
+MOTE_V2_K_ACTIVE_MAX: int = 512       # v2 doubles GA102 pinned L2 active budget (131,072 neurons/tick)
 
 # Reference human neuron counts (Herculano-Houzel & Azevedo, J. Comp. Neurol. 2009)
 HUMAN_CEREBRAL_CORTEX_NEURONS: int = 16_340_000_000
 HUMAN_SUPPORTING_SUBCORTEX_NEURONS: int = 690_000_000
+HUMAN_CEREBELLUM_NEURONS: int = 69_030_000_000
 PHASE1_MOTOR_EMBODIMENT_SEED_NEURONS: int = 50_000_000
 PHASE1_TARGET_BRAIN_NEURONS: int = (
     HUMAN_CEREBRAL_CORTEX_NEURONS
@@ -201,29 +209,75 @@ class SensoryVocalCradleSpec:
 
 @dataclass(frozen=True)
 class MoteColumnSpec:
-    """Exact byte-accounted anatomy of one 256-spinor 8-warp laminar toroidal microcolumn."""
+    """Exact byte-accounted anatomy of one 256-spinor 8-warp laminar toroidal microcolumn.
+
+    Default `tile_format="v1_fp32"` keeps the immutable 8,192 B / 2,560 B layout (`k_active=256`).
+    Opt-in `tile_format="v2_post_fp32"` selects the QCPF v1.4.0 post-FP32 4,096 B / 1,536 B
+    layout (`k_active=512`, 131,072 firing neurons/tick inside GA102 pinned L2).
+    """
 
     n_spinors: int = 256
-    # Active tile exact layout (4,096 + 1,024 + 3,072 = 8,192 B = 32 B/n)
-    active_psi_bytes: int = 4_096
-    active_meta_bytes: int = 1_024
-    active_nf4_bytes: int = 3_072
-    # Quiescent tile exact layout (1,024 + 128 + 1,408 = 2,560 B = 10 B/n)
-    quiescent_psi_int8_bytes: int = 1_024
-    quiescent_header_bytes: int = 128
-    quiescent_nf4_bytes: int = 1_408
+    tile_format: str = TILE_FORMAT_V1
+    # Active tile exact layout:
+    #   v1: 4,096 (fp32x4) + 1,024 (meta) + 3,072 (NF4) = 8,192 B (32 B/n)
+    #   v2: 2,048 (BF16x4) + 1,024 (24b NF4 + 8b d_omega) + 1,024 (FP16/meta/Moose) = 4,096 B (16 B/n)
+    active_psi_bytes: int = -1
+    active_meta_bytes: int = -1
+    active_nf4_bytes: int = -1
+    # Quiescent tile exact layout:
+    #   v1: 1,024 (int8x4) + 128 (header) + 1,408 (NF4) + 0 = 2,560 B (10 B/n)
+    #   v2: 512 (16-bit spinor) + 768 (24-bit NF4) + 192 (6-bit d_omega) + 64 (header) = 1,536 B (6 B/n)
+    quiescent_psi_int8_bytes: int = -1
+    quiescent_header_bytes: int = -1
+    quiescent_nf4_bytes: int = -1
+    quiescent_d_omega_bytes: int = -1
     # Awake two-timescale plasticity overlay (VRAM-only on <= 10,000 awake Motes = ~30 MiB)
     awake_bf16_overlay_bytes_per_mote: int = 3_072
     # Runtime L2 / scheduling limits
     router_bus_l2_bytes: int = 1_048_576  # <= 3 GA102 L2 ways (1,179,648 B)
-    k_active: int = 256                   # Active columns per tick (65,536 firing neurons/tick)
+    k_active: int = -1                    # Default 256 (v1) / 512 (v2)
     l2_budget_bytes: int = DEFAULT_L2_BUDGET_BYTES  # 4,325,376 B (4.125 MiB GA102 max persisting)
     phi_min: float = 0.04                 # Stage-II sub-unit lower bound (Tori Omega space)
     phi_max: float = 0.96                 # Stage-II sub-unit upper bound (w_quad >= 0.0384)
-    bytes_per_neuron_nf4: int = 32
-    bytes_per_neuron_quiescent_nf4: int = 10
+    bytes_per_neuron_nf4: int = -1
+    bytes_per_neuron_quiescent_nf4: int = -1
     nf4_packing_layout: str = "uint32_lane_interleaved_vpermps"  # Pure AVX-512F + CUDA identical
     control_plane: Tier0L2ControlPlaneSpec = Tier0L2ControlPlaneSpec()
+
+    def __post_init__(self) -> None:
+        if self.tile_format not in VALID_TILE_FORMATS:
+            raise ValueError(
+                f"Unknown tile_format {self.tile_format!r}; expected one of {VALID_TILE_FORMATS}."
+            )
+        if self.tile_format == TILE_FORMAT_V2_POST_FP32:
+            defaults = {
+                "active_psi_bytes": 2_048,
+                "active_meta_bytes": 1_024,
+                "active_nf4_bytes": 1_024,
+                "quiescent_psi_int8_bytes": 512,
+                "quiescent_nf4_bytes": 768,
+                "quiescent_d_omega_bytes": 192,
+                "quiescent_header_bytes": 64,
+                "k_active": MOTE_V2_K_ACTIVE_MAX,
+                "bytes_per_neuron_nf4": 16,
+                "bytes_per_neuron_quiescent_nf4": 6,
+            }
+        else:
+            defaults = {
+                "active_psi_bytes": 4_096,
+                "active_meta_bytes": 1_024,
+                "active_nf4_bytes": 3_072,
+                "quiescent_psi_int8_bytes": 1_024,
+                "quiescent_header_bytes": 128,
+                "quiescent_nf4_bytes": 1_408,
+                "quiescent_d_omega_bytes": 0,
+                "k_active": 256,
+                "bytes_per_neuron_nf4": 32,
+                "bytes_per_neuron_quiescent_nf4": 10,
+            }
+        for field_name, val in defaults.items():
+            if getattr(self, field_name) < 0:
+                object.__setattr__(self, field_name, val)
 
     @property
     def mote_hot_bytes(self) -> int:
@@ -235,6 +289,7 @@ class MoteColumnSpec:
             self.quiescent_psi_int8_bytes
             + self.quiescent_header_bytes
             + self.quiescent_nf4_bytes
+            + self.quiescent_d_omega_bytes
         )
 
     @property
@@ -253,12 +308,22 @@ class MoteColumnSpec:
         )
 
     def fits_l2_budget(self) -> bool:
+        if self.tile_format == TILE_FORMAT_V2_POST_FP32:
+            bytes_ok = (
+                self.mote_hot_bytes == MOTE_V2_ACTIVE_BYTES
+                and self.mote_quiescent_bytes == MOTE_V2_QUIESCENT_BYTES
+                and 1 <= self.k_active <= MOTE_V2_K_ACTIVE_MAX
+            )
+        else:
+            bytes_ok = (
+                self.mote_hot_bytes == MOTE_ACTIVE_BYTES
+                and self.mote_quiescent_bytes == MOTE_QUIESCENT_BYTES
+                and 1 <= self.k_active <= 256
+            )
         return (
-            self.mote_hot_bytes == MOTE_ACTIVE_BYTES
-            and self.mote_quiescent_bytes == MOTE_QUIESCENT_BYTES
+            bytes_ok
             and self.router_bus_l2_bytes <= GA102_PINNED_TIER0_WAYS * GA102_L2_WAY_BYTES
             and self.active_column_bytes <= (16 - GA102_PINNED_TIER0_WAYS) * GA102_L2_WAY_BYTES
-            and self.k_active <= 256
             and self.total_active_l2_bytes <= self.l2_budget_bytes
             and self.control_plane.is_valid()
         )

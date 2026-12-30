@@ -201,6 +201,46 @@ def build_and_load_sm86_lib(force_rebuild: bool = False) -> tuple[ctypes.CDLL, K
     ]
     lib.launch_mote_laminar_sparse_step.restype = ctypes.c_int
 
+    if hasattr(lib, "launch_mote_laminar_sparse_step_v2"):
+        lib.launch_mote_laminar_sparse_step_v2.argtypes = [
+            ctypes.c_void_p,  # psi_pool_bf16
+            ctypes.c_void_p,  # nf4_domega_u32
+            ctypes.c_void_p,  # scales_meta_fp16
+            ctypes.c_void_p,  # bf16_overlay
+            ctypes.c_void_p,  # active_ids
+            ctypes.c_void_p,  # col_area_ids
+            ctypes.c_void_p,  # col_archetypes
+            ctypes.c_void_p,  # col_awake_slots
+            ctypes.c_void_p,  # col_ahp_mask
+            ctypes.c_void_p,  # areal_ff
+            ctypes.c_void_p,  # areal_fb
+            ctypes.c_void_p,  # out_phi_mean
+            ctypes.c_void_p,  # out_g_plast
+            ctypes.c_void_p,  # out_l23_err
+            ctypes.c_void_p,  # out_l5_out
+            ctypes.c_int,     # device_id
+            ctypes.c_int,     # n_motes
+            ctypes.c_int,     # max_awake
+            ctypes.c_int,     # K_active
+            ctypes.c_int,     # steps
+            ctypes.c_int,     # ff_stride
+            ctypes.c_int,     # fb_stride
+            ctypes.c_float,   # dt
+            ctypes.c_float,   # gamma
+            ctypes.c_float,   # lambda_anc
+            ctypes.c_float,   # j_scale
+            ctypes.c_float,   # g_pv
+            ctypes.c_float,   # g_bac
+            ctypes.c_float,   # d_base
+            ctypes.c_float,   # wk_kappa
+            ctypes.c_float,   # phi_max
+            ctypes.c_float,   # gamma_ahp
+            ctypes.c_float,   # step_gain
+            ctypes.c_int,     # polish_enabled
+            ctypes.c_void_p,  # cudaStream_t
+        ]
+        lib.launch_mote_laminar_sparse_step_v2.restype = ctypes.c_int
+
     report = KernelResourceReport(
         so_path=str(chosen_so),
         ptxas_log=ptxas_log,
@@ -238,6 +278,98 @@ def configure_tier0_l2_persist(
             _stream_ptr(stream),
         )
     )
+
+
+def launch_laminar_sparse_step_v2(
+    *,
+    psi_pool_bf16: torch.Tensor,
+    nf4_domega_u32: torch.Tensor,
+    scales_meta_fp16: torch.Tensor,
+    bf16_overlay: Optional[torch.Tensor],
+    active_ids: torch.Tensor,
+    col_area_ids: torch.Tensor,
+    col_archetypes: torch.Tensor,
+    col_awake_slots: torch.Tensor,
+    col_ahp_mask: torch.Tensor,
+    areal_ff: Optional[torch.Tensor],
+    areal_fb: Optional[torch.Tensor],
+    out_phi_mean: torch.Tensor,
+    out_g_plast: torch.Tensor,
+    out_l23_err: torch.Tensor,
+    out_l5_out: torch.Tensor,
+    n_motes: int,
+    max_awake: int,
+    steps: int = 1,
+    ff_stride: int = 64,
+    fb_stride: int = 32,
+    dt: float = 0.025,
+    gamma: float = 0.8,
+    lambda_anc: float = 0.35,
+    j_scale: float = 0.15,
+    g_pv: float = 0.8,
+    g_bac: float = 0.45,
+    d_base: float = 0.5,
+    wk_kappa: float = 0.25,
+    phi_max: float = 0.96,
+    gamma_ahp: float = 1.2,
+    step_gain: float = 1.0,
+    polish_enabled: bool = True,
+    stream: Optional[torch.cuda.Stream] = None,
+) -> int:
+    """Launch v2 post-FP32 4,096 B active-tile sparse kernel (k_active <= 512, 1-pass FMA polish)."""
+    lib, _ = build_and_load_sm86_lib()
+    if not hasattr(lib, "launch_mote_laminar_sparse_step_v2"):
+        raise RuntimeError("Loaded CUDA library does not export launch_mote_laminar_sparse_step_v2.")
+    dev_idx = psi_pool_bf16.device.index or 0
+    k_active = int(active_ids.numel())
+    return int(
+        lib.launch_mote_laminar_sparse_step_v2(
+            _ptr(psi_pool_bf16),
+            _ptr(nf4_domega_u32),
+            _ptr(scales_meta_fp16),
+            _ptr(bf16_overlay),
+            _ptr(active_ids),
+            _ptr(col_area_ids),
+            _ptr(col_archetypes),
+            _ptr(col_awake_slots),
+            _ptr(col_ahp_mask),
+            _ptr(areal_ff),
+            _ptr(areal_fb),
+            _ptr(out_phi_mean),
+            _ptr(out_g_plast),
+            _ptr(out_l23_err),
+            _ptr(out_l5_out),
+            int(dev_idx),
+            int(n_motes),
+            int(max_awake),
+            k_active,
+            int(steps),
+            int(ff_stride),
+            int(fb_stride),
+            ctypes.c_float(dt),
+            ctypes.c_float(gamma),
+            ctypes.c_float(lambda_anc),
+            ctypes.c_float(j_scale),
+            ctypes.c_float(g_pv),
+            ctypes.c_float(g_bac),
+            ctypes.c_float(d_base),
+            ctypes.c_float(wk_kappa),
+            ctypes.c_float(phi_max),
+            ctypes.c_float(gamma_ahp),
+            ctypes.c_float(step_gain),
+            int(1 if polish_enabled else 0),
+            _stream_ptr(stream),
+        )
+    )
+
+
+def build_prebuilt_sm86_so(out_path: Optional[Path] = None) -> tuple[Path, KernelResourceReport]:
+    """Compile `mote_column_moe_sm86.so` (zero-spill verified) for distribution to PC #2."""
+    _, report = build_and_load_sm86_lib(force_rebuild=True)
+    target = Path(out_path) if out_path is not None else (_BUILD_DIR / "mote_column_moe_sm86.so")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(report.so_path, target)
+    return target, report
 
 
 def reset_tier0_l2_persist(
@@ -326,3 +458,95 @@ def launch_laminar_sparse_step(
             _stream_ptr(stream),
         )
     )
+
+
+def launch_laminar_sparse_step_v2(
+    *,
+    psi_pool_bf16: torch.Tensor,
+    nf4_domega_u32: torch.Tensor,
+    scales_meta_fp16: torch.Tensor,
+    bf16_overlay: Optional[torch.Tensor],
+    active_ids: torch.Tensor,
+    col_area_ids: torch.Tensor,
+    col_archetypes: torch.Tensor,
+    col_awake_slots: torch.Tensor,
+    col_ahp_mask: torch.Tensor,
+    areal_ff: Optional[torch.Tensor],
+    areal_fb: Optional[torch.Tensor],
+    out_phi_mean: torch.Tensor,
+    out_g_plast: torch.Tensor,
+    out_l23_err: torch.Tensor,
+    out_l5_out: torch.Tensor,
+    n_motes: int,
+    max_awake: int,
+    steps: int = 1,
+    ff_stride: int = 64,
+    fb_stride: int = 32,
+    dt: float = 0.025,
+    gamma: float = 0.8,
+    lambda_anc: float = 0.35,
+    j_scale: float = 0.15,
+    g_pv: float = 0.8,
+    g_bac: float = 0.45,
+    d_base: float = 0.5,
+    wk_kappa: float = 0.25,
+    phi_max: float = 0.96,
+    gamma_ahp: float = 1.2,
+    step_gain: float = 1.0,
+    polish_enabled: bool = True,
+    stream: Optional[torch.cuda.Stream] = None,
+) -> int:
+    """Launch v2 post-FP32 4,096 B active-tile sparse kernel (k_active <= 512, 1-pass FMA polish)."""
+    lib, _ = build_and_load_sm86_lib()
+    if not hasattr(lib, "launch_mote_laminar_sparse_step_v2"):
+        raise RuntimeError("Loaded CUDA library does not export launch_mote_laminar_sparse_step_v2.")
+    dev_idx = psi_pool_bf16.device.index or 0
+    k_active = int(active_ids.numel())
+    return int(
+        lib.launch_mote_laminar_sparse_step_v2(
+            _ptr(psi_pool_bf16),
+            _ptr(nf4_domega_u32),
+            _ptr(scales_meta_fp16),
+            _ptr(bf16_overlay),
+            _ptr(active_ids),
+            _ptr(col_area_ids),
+            _ptr(col_archetypes),
+            _ptr(col_awake_slots),
+            _ptr(col_ahp_mask),
+            _ptr(areal_ff),
+            _ptr(areal_fb),
+            _ptr(out_phi_mean),
+            _ptr(out_g_plast),
+            _ptr(out_l23_err),
+            _ptr(out_l5_out),
+            int(dev_idx),
+            int(n_motes),
+            int(max_awake),
+            k_active,
+            int(steps),
+            int(ff_stride),
+            int(fb_stride),
+            ctypes.c_float(dt),
+            ctypes.c_float(gamma),
+            ctypes.c_float(lambda_anc),
+            ctypes.c_float(j_scale),
+            ctypes.c_float(g_pv),
+            ctypes.c_float(g_bac),
+            ctypes.c_float(d_base),
+            ctypes.c_float(wk_kappa),
+            ctypes.c_float(phi_max),
+            ctypes.c_float(gamma_ahp),
+            ctypes.c_float(step_gain),
+            int(1 if polish_enabled else 0),
+            _stream_ptr(stream),
+        )
+    )
+
+
+def build_prebuilt_sm86_so(out_path: Optional[Path] = None) -> tuple[Path, KernelResourceReport]:
+    """Compile `mote_column_moe_sm86.so` (zero-spill verified) for distribution to PC #2."""
+    _, report = build_and_load_sm86_lib(force_rebuild=True)
+    target = Path(out_path) if out_path is not None else (_BUILD_DIR / "mote_column_moe_sm86.so")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(report.so_path, target)
+    return target, report

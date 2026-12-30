@@ -11,16 +11,51 @@ from mote.bilateral import (
     transverse_steering_cmi_bits,
 )
 from mote.callosum import (
+    FIRST_256_PRIMES,
+    ICOSA_2I_PLANCHEREL_SUM,
+    OCTAHEDRAL_2O_CODEBOOK_48,
+    PYTHAGOREAN_COMMA_DEN,
+    PYTHAGOREAN_COMMA_GAP,
+    PYTHAGOREAN_COMMA_NUM,
     FanoCallosalFrameSync,
+    hopf_project_s2,
+    icosahedral_2i_galois_twin_sweep,
+    log_prime_carrier_bank,
+    oct8_spin8_triality_check,
+    octahedral_2o_zero_mul_apply,
+    octahedral_2o_zero_mul_inverse,
     octonion_associator,
     octonion_conj,
     octonion_cross7,
     octonion_mul,
+    pythagorean_comma_lock_metric,
+    raychaudhuri_vorticity_rate,
+    sym3_character_trace,
+    sym3_spin32_readout,
+)
+from mote.cerebellum_4claw import (
+    BYTES_PER_CEREBELLAR_CELL,
+    CLAWS_PER_GRANULE,
+    GRANULE_4CLAW_PATTERNS,
+    MOSSY_FIBERS_CANONICAL,
+    PHASE1_CEREBELLAR_SEED_CELLS,
+    WHOLE_BRAIN_CEREBELLAR_CELLS,
+    MarrAlbus4ClawCerebellum,
+    rank_4claw_tuple,
+    unrank_4claw_index,
 )
 from mote.column_engine import (
     AreaPhasePortraitSwitch,
     SharedOperator64AreaCohort,
     classify_area_phase_portrait,
+    mote_laminar_sparse_step_v2_pytorch,
+)
+from mote.functional_eval import (
+    FUNCTIONAL_CONDITIONS,
+    FunctionalAblationResult,
+    run_functional_ablation_suite,
+    summarize_ablation_table,
+    validate_functional_metric_names,
 )
 from mote.fabric import (
     DualSocketWhiteMatterFabric,
@@ -33,7 +68,12 @@ from mote.growth import (
     okham_d2_scale_lock,
     okham_dual_band_homeostat,
 )
-from mote.nf4 import affine_shift_stretch_commutator
+from mote.nf4 import (
+    affine_shift_stretch_commutator,
+    bf16_philox_stochastic_round,
+    bf16_stochastic_add_,
+    philox_2x32_uniform,
+)
 from mote.pkm_router import compute_astra_future_obligation_debt
 from mote.witness_jspace import (
     BETA_C_2D_SQUARE,
@@ -82,6 +122,7 @@ from mote.column_spec import (
     DEFAULT_L2_BUDGET_BYTES,
     GA102_L2_WAY_BYTES,
     GA102_PINNED_TIER0_WAYS,
+    HUMAN_CEREBELLUM_NEURONS,
     HUMAN_CEREBRAL_CORTEX_NEURONS,
     HUMAN_SUPPORTING_SUBCORTEX_NEURONS,
     HUMAN_WHOLE_BRAIN_NEURONS,
@@ -89,8 +130,13 @@ from mote.column_spec import (
     MICROCIRCUIT_ARCHETYPES,
     MOTE_ACTIVE_BYTES,
     MOTE_QUIESCENT_BYTES,
+    MOTE_V2_ACTIVE_BYTES,
+    MOTE_V2_K_ACTIVE_MAX,
+    MOTE_V2_QUIESCENT_BYTES,
     PHASE1_MOTOR_EMBODIMENT_SEED_NEURONS,
     PHASE1_TARGET_BRAIN_NEURONS,
+    TILE_FORMAT_V1,
+    TILE_FORMAT_V2_POST_FP32,
     MoteColumnSpec,
     EntityBondPersistenceSpec,
     SensoryVocalCradleSpec,
@@ -128,14 +174,23 @@ from mote.connectome_64 import (
     WHITE_MATTER_TOTAL_BYTES,
     CorticalAreaSpec,
     WhiteMatterConnectome64,
+    figure8_moose_energy,
+    moose_covariant_transport,
+    moose_gauge_transform_link,
+    moose_ring_kk_eigenvalues,
     zero_sfu_rational_shunt,
 )
 from mote.cortical_plasticity import (
+    POLAR_EXPRESS_6STEP_COEFFS,
     CorticalPredictiveDictionarySuite,
     InterArealTractPlasticity,
     LocalPredictiveCodingDictionary,
     PostMitosisPKMSpecializer,
+    bf16_self_correcting_inv_sqrt,
     compute_signal_shift_stretch,
+    marchenko_pastur_noise_edge,
+    mp_soft_polar_bf16,
+    polar_express_bf16,
 )
 from mote.dream_node import DREAM_SUMMARY_PAGE_ID
 from mote.live_devices import PartitionedBlockFDAFAEC
@@ -153,10 +208,17 @@ from mote.tori import (
 from mote.slab_pager import (
     COLD_EXTENT_HEADER_BYTES,
     MOTES_PER_COLD_EXTENT,
+    MOTES_PER_COLD_EXTENT_V2,
     MultiTierSlabPager,
+    decode_cold_extent_ref,
     detect_host_simd_isa,
+    encode_cold_extent_ref,
+    pack_mote_batch_to_1536b_v2,
     pack_mote_batch_to_2560b,
+    pack_mote_batch_to_4096b_v2,
+    unpack_mote_batch_from_1536b_v2,
     unpack_mote_batch_from_2560b,
+    unpack_mote_batch_from_4096b_v2,
 )
 from mote.live_devices import (
     DeviceProbeReport,
@@ -174,9 +236,11 @@ from mote.observatory import (
 )
 from mote.phase1_cluster import (
     ClusterTickSummary,
+    DualPCRamConfig,
     Phase1BilateralClusterRunner,
     Phase1ClusterConfig,
     RightHemisphereCompanionService,
+    format_dual_pc_sizing_report,
 )
 from mote.vocal_waveguide import (
     CANONICAL_PHONEME_GESTURES_12DOF,
@@ -194,6 +258,8 @@ from mote.tori import (
     RRNSAutobiographicalClock,
     ToriAwakeTickReport,
     ToriMind,
+    WitnessPriorRatioEntry,
+    WitnessPriorRatioLedger,
 )
 from mote.topology import (
     C6320P_VALID_DIMM_COUNTS,
@@ -204,7 +270,7 @@ from mote.topology import (
     WorkstationNodeSpec,
 )
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "__version__",
@@ -369,4 +435,65 @@ __all__ = [
     "tarjan_scc_and_toposort",
     "unsold_warp32_core_torque_shield",
     "validate_cartridge_license_and_source",
+    # v0.9.0 / QCPF v1.4.0 Module 22 exports
+    "BYTES_PER_CEREBELLAR_CELL",
+    "CLAWS_PER_GRANULE",
+    "DualPCRamConfig",
+    "FIRST_256_PRIMES",
+    "FUNCTIONAL_CONDITIONS",
+    "FunctionalAblationResult",
+    "GRANULE_4CLAW_PATTERNS",
+    "HUMAN_CEREBELLUM_NEURONS",
+    "ICOSA_2I_PLANCHEREL_SUM",
+    "MOSSY_FIBERS_CANONICAL",
+    "MOTES_PER_COLD_EXTENT_V2",
+    "MOTE_V2_ACTIVE_BYTES",
+    "MOTE_V2_K_ACTIVE_MAX",
+    "MOTE_V2_QUIESCENT_BYTES",
+    "MarrAlbus4ClawCerebellum",
+    "OCTAHEDRAL_2O_CODEBOOK_48",
+    "PHASE1_CEREBELLAR_SEED_CELLS",
+    "POLAR_EXPRESS_6STEP_COEFFS",
+    "PYTHAGOREAN_COMMA_DEN",
+    "PYTHAGOREAN_COMMA_GAP",
+    "PYTHAGOREAN_COMMA_NUM",
+    "TILE_FORMAT_V1",
+    "TILE_FORMAT_V2_POST_FP32",
+    "WHOLE_BRAIN_CEREBELLAR_CELLS",
+    "WitnessPriorRatioEntry",
+    "WitnessPriorRatioLedger",
+    "bf16_philox_stochastic_round",
+    "bf16_self_correcting_inv_sqrt",
+    "bf16_stochastic_add_",
+    "decode_cold_extent_ref",
+    "encode_cold_extent_ref",
+    "figure8_moose_energy",
+    "format_dual_pc_sizing_report",
+    "hopf_project_s2",
+    "icosahedral_2i_galois_twin_sweep",
+    "log_prime_carrier_bank",
+    "marchenko_pastur_noise_edge",
+    "moose_covariant_transport",
+    "moose_gauge_transform_link",
+    "moose_ring_kk_eigenvalues",
+    "mote_laminar_sparse_step_v2_pytorch",
+    "mp_soft_polar_bf16",
+    "oct8_spin8_triality_check",
+    "octahedral_2o_zero_mul_apply",
+    "octahedral_2o_zero_mul_inverse",
+    "pack_mote_batch_to_1536b_v2",
+    "pack_mote_batch_to_4096b_v2",
+    "philox_2x32_uniform",
+    "polar_express_bf16",
+    "pythagorean_comma_lock_metric",
+    "rank_4claw_tuple",
+    "raychaudhuri_vorticity_rate",
+    "run_functional_ablation_suite",
+    "summarize_ablation_table",
+    "sym3_character_trace",
+    "sym3_spin32_readout",
+    "unrank_4claw_index",
+    "unpack_mote_batch_from_1536b_v2",
+    "unpack_mote_batch_from_4096b_v2",
+    "validate_functional_metric_names",
 ]

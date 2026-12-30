@@ -16,5 +16,6 @@ lean_lib «MoteInvariants» where
   roots := #[
     `ColumnMoEAndClusterTopology,
     `OctonionicAgencyAndCommunicatingCells,
-    `IsingLayerJSpaceAndWitnessShells
+    `IsingLayerJSpaceAndWitnessShells,
+    `PostFP32TilesMooseLiftsAndWholeBrain2PC
   ]

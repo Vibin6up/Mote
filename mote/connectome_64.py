@@ -155,6 +155,68 @@ def zero_sfu_rational_shunt(psi: Tensor, kappa: float = 0.5) -> Tensor:
     return psi / (1.0 + k * norm2)
 
 
+def _quat_mul(a: Tensor, b: Tensor) -> Tensor:
+    """Hamilton product (w, x, y, z) for bi-fundamental SU(2) moose link transport."""
+    aw, ax, ay, az = a.unbind(dim=-1)
+    bw, bx, by, bz = b.unbind(dim=-1)
+    return torch.stack(
+        (
+            aw * bw - ax * bx - ay * by - az * bz,
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+        ),
+        dim=-1,
+    )
+
+
+def _quat_conj(q: Tensor) -> Tensor:
+    return torch.cat((q[..., :1], -q[..., 1:]), dim=-1)
+
+
+def moose_covariant_transport(u_link: Tensor, psi_src: Tensor) -> Tensor:
+    """Apply bi-fundamental `SU(2)` link rotor `U_{ba} * psi_a` (hep-th/0104005)."""
+    return _quat_mul(u_link.to(dtype=psi_src.dtype, device=psi_src.device), psi_src)
+
+
+def moose_gauge_transform_link(g_dst: Tensor, u_link: Tensor, g_src: Tensor) -> Tensor:
+    """Transform bi-fundamental link covariantly: `U'_{ba} = g_dst * U_{ba} * g_src^*`."""
+    return _quat_mul(_quat_mul(g_dst, u_link), _quat_conj(g_src))
+
+
+def figure8_moose_energy(
+    f_stiffness: float,
+    w_fulcrum: Tensor,
+    l1: Tensor,
+    l2: Tensor,
+    r1: Tensor,
+    r2: Tensor,
+) -> float:
+    """Figure-8 moose Laplacian energy joining H_L=(l1,l2) & H_R=(r1,r2) at Witness fulcrum w.
+
+    Vanishes identically at `f_stiffness == 0` (isolated 4D areas), is everywhere >= 0,
+    and vanishes at `f_stiffness > 0` iff all 5 sites lock to global 5D zero-mode consensus.
+    """
+    fs = float(f_stiffness)
+    d = (
+        (w_fulcrum - l1).pow(2).sum()
+        + (l1 - l2).pow(2).sum()
+        + (l2 - w_fulcrum).pow(2).sum()
+        + (w_fulcrum - r1).pow(2).sum()
+        + (r1 - r2).pow(2).sum()
+        + (r2 - w_fulcrum).pow(2).sum()
+    )
+    return float((fs * fs) * d.item())
+
+
+def moose_ring_kk_eigenvalues(n_sites: int) -> Tensor:
+    """Exact discrete Kaluza-Klein ring Laplacian eigenvalues `4 sin^2(pi k / N)`."""
+    n = max(2, int(n_sites))
+    eye = torch.eye(n, dtype=torch.float64)
+    lap = 2.0 * eye - torch.roll(eye, 1, dims=0) - torch.roll(eye, -1, dims=0)
+    return torch.linalg.eigvalsh(lap).sort().values
+
+
 def _sigmoid_scalar(x: float) -> float:
     return 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, float(x)))))
 
@@ -200,8 +262,16 @@ class WhiteMatterConnectome64:
         self.last_written_tick: int = 0
         self.structural_mask_bool = torch.zeros((64, 64), dtype=torch.bool, device=self.device)
 
+        # Sidecar bi-fundamental SU(2) moose link rotors (8 B = 4 x BF16 per tract) + condensate stiffness
+        # (keeps Tier-0 pinned white_matter_raw byte-locked at EXACTLY 34,816 B!).
+        self.moose_u_bf16 = torch.zeros((64, 64, 4), dtype=torch.bfloat16, device=self.device)
+        self.moose_u_bf16[..., 0] = 1.0
+        self.moose_f_fp16 = torch.zeros((64, 64), dtype=torch.float16, device=self.device)
+        self._moose_is_identity: bool = True
+
         if preserve_existing:
             self.structural_mask_bool = (self.w_tract_fp16.float().abs() > 0.0)
+            self.moose_f_fp16.copy_(self.structural_mask_bool.to(torch.float16))
         else:
             self.initialize_canonical_tracts()
 
@@ -382,6 +452,24 @@ class WhiteMatterConnectome64:
         )
         self.reserved_meta.zero_()
         self.structural_mask_bool = (w > 0.0).to(device=self.device)
+        self.moose_u_bf16.zero_()
+        self.moose_u_bf16[..., 0] = 1.0
+        self.moose_f_fp16.copy_(self.structural_mask_bool.to(torch.float16))
+        self._moose_is_identity = True
+
+    def set_moose_link(self, dst_area: int, src_area: int, u_quat_4: Tensor, *, stiffness: float = 1.0) -> None:
+        """Set normalized bi-fundamental SU(2) link rotor `U_{dst, src}` (8 B BF16x4) & stiffness."""
+        d, s = int(dst_area) & 63, int(src_area) & 63
+        u = u_quat_4.detach().to(device=self.device, dtype=torch.float32).reshape(4)
+        nrm = float(u.norm().item())
+        u_unit = u / nrm if nrm > 1e-8 else torch.tensor([1.0, 0.0, 0.0, 0.0], device=self.device)
+        self.moose_u_bf16[d, s].copy_(u_unit.to(torch.bfloat16))
+        self.moose_f_fp16[d, s] = torch.tensor(max(0.0, float(stiffness)), dtype=torch.float16, device=self.device)
+        self._moose_is_identity = False
+
+    def moose_link_bytes(self) -> int:
+        """Exact byte size of bi-fundamental SU(2) link array (8 B/tract across 64x64 tracts)."""
+        return int(self.moose_u_bf16.numel() * self.moose_u_bf16.element_size())
 
     def get_delayed_source_ff(self, src_area: int, delay: int) -> Tensor:
         """Read FF_gamma packet emitted by `src_area` exactly `delay` ticks ago (1..8)."""
@@ -421,6 +509,11 @@ class WhiteMatterConnectome64:
 
         ff_delayed = self.delay_ring_ff[read_slots, src_idx]  # (64, 64, 4)
         fb_delayed = self.delay_ring_fb[read_slots, src_idx]  # (64, 64, 4)
+        if not self._moose_is_identity:
+            u_f = self.moose_u_bf16.float()
+            f_s = self.moose_f_fp16.float().unsqueeze(-1)
+            ff_delayed = moose_covariant_transport(u_f, ff_delayed) * f_s
+            fb_delayed = moose_covariant_transport(_quat_conj(u_f), fb_delayed) * f_s
 
         write_slot = self.tick % ring_len
         self.delay_ring_ff[write_slot].copy_(ff_in)

@@ -25,6 +25,12 @@ from torch import Tensor
 from mote.bilateral import bilateral_16d_syndrome, chebyshev_harmonic_chord_16d, su2_orthant_bitmask
 from mote.callosum import CallosumSeqLock, CallosumSnapshot, EpistemicQuestion, FanoCallosalFrameSync
 from mote.column_engine import SparseMoteColumnPool
+from mote.column_spec import (
+    HUMAN_CEREBELLUM_NEURONS,
+    HUMAN_WHOLE_BRAIN_NEURONS,
+    PHASE1_TARGET_BRAIN_NEURONS,
+    TILE_FORMAT_V2_POST_FP32,
+)
 from mote.connectome_64 import CANONICAL_64_AREAS
 from mote.dream_node import ShadowDreamVerifierNode
 from mote.fabric import DualSocketWhiteMatterFabric
@@ -509,3 +515,129 @@ class Phase1BilateralClusterRunner:
                 pass
         self.connected = False
         self.fabric.close()
+
+
+_BYTES_PER_GIB = 1024 ** 3
+
+
+@dataclass(frozen=True)
+class DualPCRamConfig:
+    """2-PC VRAM + Warm RAM sizing verifier for post-FP32 v2 tiles & 4-claw cerebellum.
+
+    - Existing 2 PCs (`2 x RTX 3090`, `40 GiB` hot VRAM + `81 GiB` warm RAM):
+      fits >= `17.08B` live (`17.18B` exact, `0` NVMe paging).
+    - Upgraded 2 PCs (`4 x RTX 3090`, `80 GiB` hot VRAM + `216 GiB` warm RAM):
+      fits >= `86.06B` whole human brain live (`5.37B` hot + `11.67B` warm + `69.03B` 4-claw cerebellum).
+    """
+
+    label: str
+    gpu_count: int
+    usable_hot_vram_gib: float
+    usable_warm_ram_gib: float
+    tile_format: str = TILE_FORMAT_V2_POST_FP32
+    active_bytes_per_neuron: int = 16
+    warm_bytes_per_neuron: int = 6
+    cerebellar_bytes_per_cell: int = 2
+    warm_cortical_subcortical_neurons: int = 0
+    cerebellar_cells: int = 50_000_000
+
+    @classmethod
+    def for_existing_2pc(cls) -> "DualPCRamConfig":
+        return cls(
+            label="existing_2pc_2x3090",
+            gpu_count=2,
+            usable_hot_vram_gib=40.0,
+            usable_warm_ram_gib=81.0,
+            tile_format=TILE_FORMAT_V2_POST_FP32,
+            active_bytes_per_neuron=16,
+            warm_bytes_per_neuron=6,
+            cerebellar_bytes_per_cell=2,
+            warm_cortical_subcortical_neurons=0,
+            cerebellar_cells=50_000_000,
+        )
+
+    @classmethod
+    def for_upgraded_2pc_whole_brain(cls) -> "DualPCRamConfig":
+        return cls(
+            label="upgraded_2pc_4x3090",
+            gpu_count=4,
+            usable_hot_vram_gib=80.0,
+            usable_warm_ram_gib=216.0,
+            tile_format=TILE_FORMAT_V2_POST_FP32,
+            active_bytes_per_neuron=16,
+            warm_bytes_per_neuron=6,
+            cerebellar_bytes_per_cell=2,
+            warm_cortical_subcortical_neurons=11_667_000_000,
+            cerebellar_cells=HUMAN_CEREBELLUM_NEURONS,
+        )
+
+    @property
+    def hot_vram_bytes(self) -> int:
+        return int(self.usable_hot_vram_gib * _BYTES_PER_GIB)
+
+    @property
+    def warm_ram_bytes(self) -> int:
+        return int(self.usable_warm_ram_gib * _BYTES_PER_GIB)
+
+    @property
+    def hot_neurons(self) -> int:
+        return self.hot_vram_bytes // self.active_bytes_per_neuron
+
+    @property
+    def max_warm_only_neurons(self) -> int:
+        return self.warm_ram_bytes // self.warm_bytes_per_neuron
+
+    @property
+    def split_warm_bytes_required(self) -> int:
+        return (
+            self.warm_cortical_subcortical_neurons * self.warm_bytes_per_neuron
+            + self.cerebellar_cells * self.cerebellar_bytes_per_cell
+        )
+
+    @property
+    def live_capacity_neurons(self) -> int:
+        if self.warm_cortical_subcortical_neurons > 0:
+            return self.hot_neurons + self.warm_cortical_subcortical_neurons + self.cerebellar_cells
+        return self.hot_neurons + self.max_warm_only_neurons
+
+    def sizing_report(self) -> Dict[str, object]:
+        fits_phase1 = self.live_capacity_neurons >= PHASE1_TARGET_BRAIN_NEURONS
+        fits_whole = (
+            self.live_capacity_neurons >= HUMAN_WHOLE_BRAIN_NEURONS
+            and (
+                self.warm_cortical_subcortical_neurons == 0
+                or self.split_warm_bytes_required <= self.warm_ram_bytes
+            )
+        )
+        warm_used_ok = (
+            self.split_warm_bytes_required <= self.warm_ram_bytes
+            if self.warm_cortical_subcortical_neurons > 0
+            else True
+        )
+        return {
+            "label": self.label,
+            "tile_format": self.tile_format,
+            "gpu_count": self.gpu_count,
+            "usable_hot_vram_gib": self.usable_hot_vram_gib,
+            "usable_warm_ram_gib": self.usable_warm_ram_gib,
+            "hot_neurons": self.hot_neurons,
+            "warm_only_neurons": self.max_warm_only_neurons,
+            "cerebellar_cells": self.cerebellar_cells,
+            "split_warm_bytes_required": self.split_warm_bytes_required,
+            "warm_budget_ok": warm_used_ok,
+            "live_capacity_neurons": self.live_capacity_neurons,
+            "fits_phase1_17_08b": fits_phase1,
+            "fits_whole_brain_86_06b": fits_whole,
+        }
+
+
+def format_dual_pc_sizing_report(cfg: DualPCRamConfig) -> str:
+    rep = cfg.sizing_report()
+    return (
+        f"[DualPCRamConfig {rep['label']}] GPUs={rep['gpu_count']} "
+        f"VRAM={rep['usable_hot_vram_gib']:.0f}GiB RAM={rep['usable_warm_ram_gib']:.0f}GiB "
+        f"live={rep['live_capacity_neurons']:,} "
+        f"phase1_17.08B={rep['fits_phase1_17_08b']} "
+        f"whole_86.06B={rep['fits_whole_brain_86_06b']} "
+        f"warm_ok={rep['warm_budget_ok']}"
+    )

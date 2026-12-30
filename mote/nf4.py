@@ -176,6 +176,84 @@ def affine_shift_stretch_commutator(
     return stretch_p * (x + shift_b) - (stretch_p * x + shift_b)
 
 
+def philox_2x32_uniform(
+    shape: Tuple[int, ...] | torch.Size,
+    *,
+    device: torch.device | str = "cpu",
+    step_seed: int = 0,
+    key: int = 0x9E3779B9,
+    rounds: int = 7,
+) -> Tensor:
+    """Stateless counter-based Philox-style integer hash generating uniform floats in `[0, 1)`.
+
+    Fully reproducible from `(element_index, step_seed, key)` with zero RNG state mutation.
+    """
+    n = 1
+    for s in shape:
+        n *= int(s)
+    if n == 0:
+        return torch.empty(shape, dtype=torch.float32, device=device)
+    ctr = torch.arange(n, dtype=torch.int64, device=device)
+    k = int(key) & 0xFFFFFFFF
+    lo = (ctr + (int(step_seed) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    hi = ((ctr >> 32) ^ (int(step_seed) >> 32) ^ k) & 0xFFFFFFFF
+    mul_c = 0xD2511F53
+    weyl = 0x9E3779B9
+    rk = k
+    for _ in range(max(1, int(rounds))):
+        prod = lo * mul_c
+        p_lo = prod & 0xFFFFFFFF
+        p_hi = (prod >> 32) & 0xFFFFFFFF
+        lo = (p_hi ^ hi ^ rk) & 0xFFFFFFFF
+        hi = p_lo
+        rk = (rk + weyl) & 0xFFFFFFFF
+    # Map top 24 bits strictly into [0, 1) with exact uniform dyadic spacing 2^-24.
+    u24 = (lo >> 8) & 0xFFFFFF
+    return (u24.to(torch.float32) * (1.0 / 16_777_216.0)).reshape(shape)
+
+
+def bf16_philox_stochastic_round(
+    x_fp32: Tensor,
+    *,
+    step_seed: int = 0,
+    key: int = 0x9E3779B9,
+) -> Tensor:
+    """Unbiased Philox stochastic rounding from FP32 to BF16 using exact `nextafter` bracketing.
+
+    Preserves exact expectation `E[SR(x)] == x` across positive, negative, zero, and
+    power-of-two exponent boundaries while passing NaN/Inf cleanly without corruption.
+    """
+    x = x_fp32.float()
+    b_near = x.to(torch.bfloat16)
+    b_near_f = b_near.float()
+    neg_inf_bf = torch.full_like(b_near, float("-inf"))
+    pos_inf_bf = torch.full_like(b_near, float("inf"))
+    b_lo_bf = torch.where(b_near_f > x, torch.nextafter(b_near, neg_inf_bf), b_near)
+    b_hi_bf = torch.where(b_near_f < x, torch.nextafter(b_near, pos_inf_bf), b_near)
+    b_lo = b_lo_bf.float()
+    b_hi = b_hi_bf.float()
+    span = b_hi - b_lo
+    prob_hi = torch.where(span > 0.0, ((x - b_lo) / span.clamp_min(1e-38)).clamp(0.0, 1.0), torch.zeros_like(x))
+    u = philox_2x32_uniform(x.shape, device=x.device, step_seed=step_seed, key=key)
+    out = torch.where(u < prob_hi, b_hi_bf, b_lo_bf)
+    return torch.where(torch.isfinite(x), out, b_near)
+
+
+def bf16_stochastic_add_(
+    w_bf16: Tensor,
+    delta_fp32: Tensor,
+    *,
+    step_seed: int = 0,
+    key: int = 0x9E3779B9,
+) -> Tensor:
+    """In-place unbiased Philox stochastic-rounded BF16 weight update `w <- SR_BF16(w + delta)`."""
+    if w_bf16.dtype != torch.bfloat16:
+        raise ValueError(f"Expected bfloat16 tensor, got {w_bf16.dtype}.")
+    updated = bf16_philox_stochastic_round(w_bf16.float() + delta_fp32.float(), step_seed=step_seed, key=key)
+    w_bf16.copy_(updated)
+    return w_bf16
+
+
 class AwakePlasticityOverlay:
     """Two-timescale sparse BF16 fast-weight & eligibility overlay over awake Motes."""
 
@@ -218,6 +296,8 @@ class AwakePlasticityOverlay:
         gate_vip_sst: float | Tensor = 1.0,
         elig_decay: float = 0.85,
         lr: float = 1.0,
+        stochastic_round_bf16: bool = False,
+        sr_seed: int = 0,
     ) -> None:
         """Update eligibility trace and apply VIP/SST-gated three-factor BF16 delta.
 
@@ -237,7 +317,11 @@ class AwakePlasticityOverlay:
         elig_sub = self.elig_bf16[uniq_slots].float()
         elig_sub = elig_decay * elig_sub
         elig_sub.index_add_(0, inv, corr)
-        self.elig_bf16[uniq_slots] = elig_sub.to(torch.bfloat16)
+        self.elig_bf16[uniq_slots] = (
+            bf16_philox_stochastic_round(elig_sub, step_seed=sr_seed)
+            if stochastic_round_bf16
+            else elig_sub.to(torch.bfloat16)
+        )
 
         new_elig = elig_sub[inv]
         if isinstance(mod_gain, Tensor):
@@ -252,7 +336,11 @@ class AwakePlasticityOverlay:
         delta_upd = (lr * mg * gv) * new_elig
         dw_sub = self.delta_w_bf16[uniq_slots].float()
         dw_sub.index_add_(0, inv, delta_upd)
-        self.delta_w_bf16[uniq_slots] = dw_sub.to(torch.bfloat16)
+        self.delta_w_bf16[uniq_slots] = (
+            bf16_philox_stochastic_round(dw_sub, step_seed=sr_seed + 1)
+            if stochastic_round_bf16
+            else dw_sub.to(torch.bfloat16)
+        )
 
     def three_factor_step_shift_stretch_gated(
         self,

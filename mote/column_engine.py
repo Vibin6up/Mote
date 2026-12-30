@@ -10,10 +10,18 @@ from typing import Dict, Optional, Tuple
 import torch
 from torch import Tensor
 
-from mote.column_spec import MoteColumnSpec, Tier0L2ControlPlaneSpec
+from mote.column_spec import (
+    MOTE_V2_K_ACTIVE_MAX,
+    TILE_FORMAT_V1,
+    TILE_FORMAT_V2_POST_FP32,
+    VALID_TILE_FORMATS,
+    MoteColumnSpec,
+    Tier0L2ControlPlaneSpec,
+)
 from mote.cuda_kernels import (
     configure_tier0_l2_persist,
     launch_laminar_sparse_step,
+    launch_laminar_sparse_step_v2,
     reset_tier0_l2_persist,
 )
 from mote.nf4 import nf4_lut16_tensor
@@ -266,6 +274,228 @@ def mote_laminar_sparse_step_pytorch(
     return out_phi_mean, out_g_plast, out_l23_err, out_l5_out
 
 
+def mote_laminar_sparse_step_v2_pytorch(
+    *,
+    psi_pool_bf16: Tensor,
+    nf4_domega_u32: Tensor,
+    scales_meta_fp16: Tensor,
+    bf16_overlay: Optional[Tensor] = None,
+    active_ids: Tensor,
+    col_area_ids: Tensor,
+    col_archetypes: Tensor,
+    col_awake_slots: Tensor,
+    col_ahp_mask: Tensor,
+    areal_ff: Optional[Tensor] = None,
+    areal_fb: Optional[Tensor] = None,
+    steps: int = 1,
+    dt: float = 0.025,
+    gamma: float = 0.8,
+    lambda_anc: float = 0.35,
+    j_scale: float = 0.15,
+    g_pv: float = 0.8,
+    g_bac: float = 0.45,
+    d_base: float = 0.5,
+    wk_kappa: float = 0.25,
+    phi_max: float = 0.96,
+    gamma_ahp: float = 1.2,
+    step_gain: float = 1.0,
+    polish_enabled: bool = True,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Exact PyTorch reference matching `mote_laminar_sparse_step_v2_kernel` (4,096 B active tile)."""
+    device = psi_pool_bf16.device
+    n_motes = int(psi_pool_bf16.shape[0])
+    max_awake = int(bf16_overlay.shape[0]) if bf16_overlay is not None else 0
+    k_active = int(active_ids.numel())
+    lut = nf4_lut16_tensor(device)
+
+    tid = torch.arange(256, device=device, dtype=torch.long)
+    warp_id = tid >> 5
+    offsets = (-1, 1, -3, 3, -32, 32)
+    nbr_signed = torch.stack([tid + off for off in offsets], dim=-1)
+    nbr_idx = nbr_signed & 255
+
+    out_phi_mean = torch.empty((k_active,), dtype=torch.float32, device=device)
+    out_g_plast = torch.empty((k_active,), dtype=torch.float32, device=device)
+    out_l23_err = torch.empty((k_active, 4), dtype=torch.float32, device=device)
+    out_l5_out = torch.empty((k_active, 4), dtype=torch.float32, device=device)
+
+    is_exc_mask = (warp_id <= 5).float().view(256, 1)
+    is_l4 = (warp_id <= 1).float().view(256, 1)
+    is_l5 = (warp_id == 4).float().view(256, 1)
+    is_l56 = ((warp_id == 4) | (warp_id == 5)).float().view(256, 1)
+    omega_scale = torch.where((warp_id == 4) | (warp_id == 5), 0.25, 1.0).float()
+    half_dt_gamma = 0.5 * dt * gamma
+    unit_mode = (d_base == 0.0 and gamma_ahp == 0.0 and phi_max >= 1.0)
+
+    for b in range(k_active):
+        col_id = int(active_ids[b].item())
+        if col_id < 0 or col_id >= n_motes:
+            raise IndexError(f"active_id {col_id} out of range [0, {n_motes}).")
+        area_id = int(col_area_ids[col_id].item()) & 63
+        archetype = int(col_archetypes[col_id].item()) & 3
+        raw_awake = int(col_awake_slots[col_id].item())
+        awake_slot = raw_awake if (0 <= raw_awake < max_awake) else -1
+        ahp_on = int(col_ahp_mask[col_id].item()) != 0
+
+        meta = scales_meta_fp16[col_id].float()
+        w_scale = meta[:8][warp_id].view(256, 1)
+        w_out_s = float(meta[8].item())
+        om_min = float(meta[9].item())
+        om_span = float(meta[10].item())
+
+        psi = psi_pool_bf16[col_id].float().clone()
+        packed_word = nf4_domega_u32[col_id]
+        d_om_u8 = ((packed_word >> 24) & 0xFF).float()
+        omega_raw = om_min + (d_om_u8 * (1.0 / 255.0)) * om_span
+
+        w_taps = []
+        for k in range(6):
+            nib = ((packed_word >> (4 * k)) & 0xF).long()
+            wk = lut[nib].unsqueeze(-1) * w_scale
+            if awake_slot >= 0 and bf16_overlay is not None:
+                wk = wk + bf16_overlay[awake_slot, :, k].float().unsqueeze(-1)
+            w_taps.append(wk.squeeze(-1))
+        w_mat = torch.stack(w_taps, dim=-1)
+        if archetype == 2:
+            w_mat = w_mat.clone()
+            for k in range(6):
+                if k in (1, 3, 5):
+                    w_mat[:, k] = 0.0
+                else:
+                    w_mat[nbr_signed[:, k] < 0, k] = 0.0
+
+        omega_eff = omega_raw * omega_scale
+        fib_t = 0.5 * dt * omega_eff
+        fib_inv = 1.0 / (fib_t * fib_t + 1.0)
+        rf_w = (1.0 - fib_t * fib_t) * fib_inv
+        rf_z = (2.0 * fib_t) * fib_inv
+
+        ff_drv = torch.zeros((256, 4), dtype=torch.float32, device=device)
+        if areal_ff is not None:
+            ff_drv[:64] = areal_ff[area_id, :64].float()
+        fb_drv = torch.zeros((256, 4), dtype=torch.float32, device=device)
+        fb_e_mean = 0.0
+        if areal_fb is not None:
+            fb_drv[128:160] = areal_fb[area_id, :32].float()
+            fb_e_mean = float((fb_drv[128:160] ** 2).sum(dim=-1).mean().item())
+
+        g_plast = 0.0
+        for _ in range(steps):
+            phi_cur = (psi * psi).sum(dim=-1)
+            l6_e = float(phi_cur[160:192].mean().item())
+            pv_e = float(phi_cur[192:224].mean().item())
+            sst_e = float(phi_cur[224:240].mean().item())
+            vip_e = float(phi_cur[240:256].mean().item())
+            pv_shunt = 1.0 / (1.0 + g_pv * pv_e)
+            l6_prec = 0.5 * l6_e + 0.75
+            g_plast = max(0.0, vip_e - sst_e)
+
+            r = torch.zeros((256, 4), dtype=torch.float32, device=device)
+            if j_scale != 0.0:
+                for k in range(6):
+                    coeff = (w_mat[:, k] * j_scale).unsqueeze(-1)
+                    r = r + coeff * psi[nbr_idx[:, k]]
+
+            exc_gain = is_exc_mask * pv_shunt + (1.0 - is_exc_mask)
+            h = exc_gain * r
+            h = h + (lambda_anc * l6_prec) * is_l4 * ff_drv
+            if g_bac != 0.0:
+                bac_s = (g_bac * phi_cur * (1.0 + 3.5 * fb_e_mean)).unsqueeze(-1)
+                h = h + bac_s * is_l5 * fb_drv
+            sst_damp = 1.0 / (1.0 + 0.25 * sst_e)
+            h = h * (is_l56 * sst_damp + (1.0 - is_l56))
+
+            ty, tz, tw = _qmul_conj_rhs_xyz(h, psi)
+            wx, wy, wz = half_dt_gamma * ty, half_dt_gamma * tz, half_dt_gamma * tw
+            w2 = wx * wx + wy * wy + wz * wz
+            over = w2 > 1.0
+            s_jia = torch.where(over, torch.rsqrt(w2.clamp_min(1e-12)), torch.ones_like(w2))
+            wx, wy, wz = wx * s_jia, wy * s_jia, wz * s_jia
+            w2 = wx * wx + wy * wy + wz * wz
+            inv_d = 1.0 / (1.0 + w2)
+            rotor_l = torch.stack([(1.0 - w2) * inv_d, 2.0 * wx * inv_d, 2.0 * wy * inv_d, 2.0 * wz * inv_d], dim=-1)
+            psi = _qmul(rotor_l, psi)
+            psi = torch.stack(
+                [
+                    psi[:, 0] * rf_w - psi[:, 3] * rf_z,
+                    psi[:, 1] * rf_w + psi[:, 2] * rf_z,
+                    psi[:, 2] * rf_w - psi[:, 1] * rf_z,
+                    psi[:, 3] * rf_w + psi[:, 0] * rf_z,
+                ],
+                dim=-1,
+            )
+            if step_gain != 1.0:
+                psi = psi * float(step_gain)
+
+            psi = psi.to(torch.bfloat16).float()
+            phi_raw = (psi * psi).sum(dim=-1)
+            if unit_mode:
+                bad = ~((phi_raw >= 1e-12) & torch.isfinite(phi_raw))
+                if bool(bad.any().item()):
+                    psi = torch.where(bad.unsqueeze(-1), torch.tensor([1.0, 0.0, 0.0, 0.0], device=device), psi)
+                    phi_raw = torch.where(bad, torch.ones_like(phi_raw), phi_raw)
+                if polish_enabled:
+                    big = phi_raw > 2.75
+                    if bool(big.any().item()):
+                        rs = torch.rsqrt(phi_raw.clamp_min(1e-12)).unsqueeze(-1)
+                        psi = torch.where(big.unsqueeze(-1), psi * rs, psi)
+                        phi_raw = (psi * psi).sum(dim=-1)
+                    pol = (1.5 - 0.5 * phi_raw).unsqueeze(-1)
+                    psi = (psi * pol).to(torch.bfloat16).float()
+            else:
+                bad = ~((phi_raw >= 1e-12) & torch.isfinite(phi_raw))
+                if bool(bad.any().item()):
+                    psi = torch.where(bad.unsqueeze(-1), torch.tensor([0.2, 0.0, 0.0, 0.0], device=device), psi)
+                    phi_raw = torch.where(bad, torch.full_like(phi_raw, 0.04), phi_raw)
+                far = (phi_raw < 0.04) | (phi_raw > phi_max)
+                phi = phi_raw.clamp(min=0.04, max=phi_max)
+                w_quad = phi * (1.0 - phi)
+                d_eff = d_base * (1.0 + wk_kappa * w_quad)
+                d_phi = dt * d_eff * w_quad * (2.0 * phi - 1.0)
+                if ahp_on and gamma_ahp > 0.0:
+                    d_phi = d_phi - dt * gamma_ahp * (phi - 0.5)
+                phi_new = (phi + d_phi).clamp(min=0.04, max=phi_max)
+                if bool(far.any().item()):
+                    lo_rr = 0.25 * phi_new
+                    hi_rr = 4.0 * phi_new
+                    for _ in range(12):
+                        tiny = far & (phi_raw < lo_rr)
+                        if not bool(tiny.any().item()):
+                            break
+                        psi = torch.where(tiny.unsqueeze(-1), psi * 4.0, psi)
+                        phi_raw = torch.where(tiny, phi_raw * 16.0, phi_raw)
+                    for _ in range(12):
+                        huge = far & (phi_raw > hi_rr)
+                        if not bool(huge.any().item()):
+                            break
+                        psi = torch.where(huge.unsqueeze(-1), psi * 0.25, psi)
+                        phi_raw = torch.where(huge, phi_raw * 0.0625, phi_raw)
+                sc1 = (phi_raw + 3.0 * phi_new) / (3.0 * phi_raw + phi_new)
+                psi = psi * sc1.unsqueeze(-1)
+                if bool(far.any().item()):
+                    phi_mid = (phi_raw * sc1 * sc1).clamp_min(1e-12)
+                    sc2 = (phi_mid + 3.0 * phi_new) / (3.0 * phi_mid + phi_new)
+                    psi = torch.where(far.unsqueeze(-1), psi * sc2.unsqueeze(-1), psi)
+                    phi_mid2 = (phi_mid * sc2 * sc2).clamp_min(1e-12)
+                    sc3 = (phi_mid2 + 3.0 * phi_new) / (3.0 * phi_mid2 + phi_new)
+                    psi = torch.where(far.unsqueeze(-1), psi * sc3.unsqueeze(-1), psi)
+                if polish_enabled:
+                    nsq = (psi * psi).sum(dim=-1)
+                    r_ratio = nsq / phi_new.clamp_min(1e-6)
+                    safe_p = torch.isfinite(r_ratio) & (r_ratio > 0.05) & (r_ratio <= 2.75)
+                    pol = torch.where(safe_p, 1.5 - 0.5 * r_ratio, torch.ones_like(r_ratio)).unsqueeze(-1)
+                    psi = psi * pol
+                psi = psi.to(torch.bfloat16).float()
+
+        psi_pool_bf16[col_id] = psi.to(torch.bfloat16)
+        out_phi_mean[b] = (psi * psi).sum(dim=-1).mean()
+        out_g_plast[b] = g_plast
+        out_l23_err[b] = psi[64:128].mean(dim=0) * w_out_s
+        out_l5_out[b] = psi[128:160].mean(dim=0) * w_out_s
+
+    return out_phi_mean, out_g_plast, out_l23_err, out_l5_out
+
+
 class Tier0ControlPlane:
     """Exact 818 KiB (837,632 B) contiguous L2-pinned Tier-0 control plane."""
 
@@ -347,20 +577,25 @@ class SparseMoteColumnPool:
         spec: MoteColumnSpec | None = None,
         control_plane: Optional[Tier0ControlPlane] = None,
         max_awake: int = 10_000,
+        tile_format: Optional[str] = None,
     ) -> None:
         self.n_motes = int(n_motes)
         self.max_awake = int(max_awake)
-        self.spec = spec or MoteColumnSpec()
+        if spec is not None:
+            if tile_format is not None and spec.tile_format != tile_format:
+                raise ValueError(f"spec.tile_format={spec.tile_format!r} conflicts with tile_format={tile_format!r}.")
+            self.spec = spec
+        else:
+            fmt = TILE_FORMAT_V1 if tile_format is None else str(tile_format)
+            if fmt not in VALID_TILE_FORMATS:
+                raise ValueError(f"Unknown tile_format {fmt!r}; expected one of {VALID_TILE_FORMATS}.")
+            self.spec = MoteColumnSpec(tile_format=fmt)
+        self.tile_format = self.spec.tile_format
+        self.is_v2 = self.tile_format == TILE_FORMAT_V2_POST_FP32
+        self.k_active_max = MOTE_V2_K_ACTIVE_MAX if self.is_v2 else 256
         self.device = torch.device(device)
         self.control_plane = control_plane or Tier0ControlPlane(device=self.device)
 
-        self.psi_pool = torch.zeros((self.n_motes, 256, 4), dtype=torch.float32, device=self.device)
-        self.psi_pool[..., 0] = 0.70710678  # resting sub-unit Phi = 0.50 equator
-        self.nf4_taps_u32 = default_laminar_nf4_taps_u32(device=self.device).unsqueeze(0).expand(self.n_motes, 256).contiguous()
-        self.scales_fp16 = torch.full((self.n_motes, 8), 0.25, dtype=torch.float16, device=self.device)
-        # Per-column outgoing wave readout scale (halved on mitotic budding for exact Step-0 invariance)
-        self.w_out_scale_fp16 = torch.ones((self.n_motes,), dtype=torch.float16, device=self.device)
-        self.omega_pool = torch.ones((self.n_motes, 256), dtype=torch.float32, device=self.device)
         self.col_area_ids = torch.zeros((self.n_motes,), dtype=torch.int32, device=self.device)
         self.col_archetypes = torch.zeros((self.n_motes,), dtype=torch.uint8, device=self.device)
         self.col_awake_slots = torch.full((self.n_motes,), -1, dtype=torch.int32, device=self.device)
@@ -368,12 +603,42 @@ class SparseMoteColumnPool:
         self._free_awake_slots: list[int] = list(range(self.max_awake - 1, -1, -1))
         self._awake_slot_owner: list[int] = [-1] * self.max_awake
 
-        self.out_phi_mean = torch.zeros((256,), dtype=torch.float32, device=self.device)
-        self.out_g_plast = torch.zeros((256,), dtype=torch.float32, device=self.device)
-        self.out_l23_err = torch.zeros((256, 4), dtype=torch.float32, device=self.device)
-        self.out_l5_out = torch.zeros((256, 4), dtype=torch.float32, device=self.device)
+        self.out_phi_mean = torch.zeros((self.k_active_max,), dtype=torch.float32, device=self.device)
+        self.out_g_plast = torch.zeros((self.k_active_max,), dtype=torch.float32, device=self.device)
+        self.out_l23_err = torch.zeros((self.k_active_max, 4), dtype=torch.float32, device=self.device)
+        self.out_l5_out = torch.zeros((self.k_active_max, 4), dtype=torch.float32, device=self.device)
 
         self.bf16_overlay = torch.zeros((self.max_awake, 256, 6), dtype=torch.bfloat16, device=self.device)
+
+        if self.is_v2:
+            # Exact 4,096 B/Mote active tile layout:
+            #   2,048 B BF16x4 psi + 1,024 B uint32 (24b NF4 + 8b d_omega) + 1,024 B FP16 scales/meta/Moose
+            self.psi_pool_bf16 = torch.zeros((self.n_motes, 256, 4), dtype=torch.bfloat16, device=self.device)
+            self.psi_pool_bf16[..., 0] = 0.70703125  # Phi ~ 0.50 equator in BF16
+            base_taps = default_laminar_nf4_taps_u32(device=self.device) & 0xFFFFFF
+            # Default 8-bit d_omega = 0 -> omega == om_min (1.0f)
+            self.nf4_domega_u32 = base_taps.unsqueeze(0).expand(self.n_motes, 256).contiguous()
+            self.scales_meta_fp16 = torch.zeros((self.n_motes, 512), dtype=torch.float16, device=self.device)
+            self.scales_meta_fp16[:, :8].fill_(0.25)   # 8 warp NF4 scales
+            self.scales_meta_fp16[:, 8].fill_(1.0)     # w_out_scale
+            self.scales_meta_fp16[:, 9].fill_(1.0)     # om_min
+            self.scales_meta_fp16[:, 10].fill_(0.0)    # om_span
+            self.scales_meta_fp16[:, 11].fill_(1.0)    # Moose U_w identity
+            self.scales_meta_fp16[:, 15].fill_(1.0)    # Moose stiffness f_ab
+            # Views kept for ergonomic interoperability with existing helpers
+            self.psi_pool = self.psi_pool_bf16
+            self.nf4_taps_u32 = self.nf4_domega_u32
+            self.scales_fp16 = self.scales_meta_fp16[:, :8]
+            self.w_out_scale_fp16 = self.scales_meta_fp16[:, 8]
+            self.omega_pool = torch.ones((self.n_motes, 256), dtype=torch.float32, device=self.device)
+        else:
+            self.psi_pool = torch.zeros((self.n_motes, 256, 4), dtype=torch.float32, device=self.device)
+            self.psi_pool[..., 0] = 0.70710678  # resting sub-unit Phi = 0.50 equator
+            self.nf4_taps_u32 = default_laminar_nf4_taps_u32(device=self.device).unsqueeze(0).expand(self.n_motes, 256).contiguous()
+            self.scales_fp16 = torch.full((self.n_motes, 8), 0.25, dtype=torch.float16, device=self.device)
+            # Per-column outgoing wave readout scale (halved on mitotic budding for exact Step-0 invariance)
+            self.w_out_scale_fp16 = torch.ones((self.n_motes,), dtype=torch.float16, device=self.device)
+            self.omega_pool = torch.ones((self.n_motes, 256), dtype=torch.float32, device=self.device)
 
     def acquire_awake_slot(self, col_id: int, overlay: Optional[object] = None) -> int:
         """Allocate a unique BF16 awake overlay slot without modulo aliasing."""
@@ -438,14 +703,16 @@ class SparseMoteColumnPool:
         wk_kappa: float = 0.25,
         phi_max: float = 0.96,
         gamma_ahp: float = 1.2,
+        step_gain: float = 1.0,
+        polish_enabled: bool = True,
         use_cuda_kernel: bool = True,
         clone_outputs: bool = True,
         validate_ids: bool = True,
         stream: Optional[torch.cuda.Stream] = None,
     ) -> MotePoolStepSummary:
         k = int(active_ids.numel())
-        if k <= 0 or k > 256:
-            raise ValueError(f"K_active must lie in [1, 256], got {k}.")
+        if k <= 0 or k > self.k_active_max:
+            raise ValueError(f"K_active must lie in [1, {self.k_active_max}] for {self.tile_format}, got {k}.")
         ids_i32 = (
             active_ids
             if (active_ids.device == self.device and active_ids.dtype == torch.int32 and active_ids.is_contiguous())
@@ -482,6 +749,89 @@ class SparseMoteColumnPool:
             if tuple(fb_c.shape) not in ((64, 32, 4), (64, 128, 4)):
                 raise ValueError(f"areal_fb must have shape (64, 32, 4) or (64, 128, 4), got {tuple(fb_c.shape)}.")
             fb_stride = int(fb_c.shape[1])
+
+        if self.is_v2:
+            if use_cuda_kernel and self.device.type == "cuda":
+                with torch.cuda.device(self.device):
+                    rc = launch_laminar_sparse_step_v2(
+                        psi_pool_bf16=self.psi_pool_bf16,
+                        nf4_domega_u32=self.nf4_domega_u32,
+                        scales_meta_fp16=self.scales_meta_fp16,
+                        bf16_overlay=self.bf16_overlay,
+                        active_ids=ids_i32,
+                        col_area_ids=self.col_area_ids,
+                        col_archetypes=self.col_archetypes,
+                        col_awake_slots=self.col_awake_slots,
+                        col_ahp_mask=self.col_ahp_mask,
+                        areal_ff=ff_c,
+                        areal_fb=fb_c,
+                        out_phi_mean=self.out_phi_mean,
+                        out_g_plast=self.out_g_plast,
+                        out_l23_err=self.out_l23_err,
+                        out_l5_out=self.out_l5_out,
+                        n_motes=self.n_motes,
+                        max_awake=self.max_awake,
+                        steps=steps,
+                        ff_stride=ff_stride,
+                        fb_stride=fb_stride,
+                        dt=dt,
+                        gamma=gamma,
+                        lambda_anc=lambda_anc,
+                        j_scale=j_scale,
+                        g_pv=g_pv,
+                        g_bac=g_bac,
+                        d_base=d_base,
+                        wk_kappa=wk_kappa,
+                        phi_max=phi_max,
+                        gamma_ahp=gamma_ahp,
+                        step_gain=step_gain,
+                        polish_enabled=polish_enabled,
+                        stream=stream,
+                    )
+                if rc != 0:
+                    raise RuntimeError(f"launch_mote_laminar_sparse_step_v2 failed with CUDA error {rc}.")
+                if clone_outputs:
+                    return MotePoolStepSummary(
+                        phi_mean=self.out_phi_mean[:k].clone(),
+                        g_plast=self.out_g_plast[:k].clone(),
+                        l23_err=self.out_l23_err[:k].clone(),
+                        l5_out=self.out_l5_out[:k].clone(),
+                        launch_rc=rc,
+                    )
+                return MotePoolStepSummary(
+                    phi_mean=self.out_phi_mean[:k],
+                    g_plast=self.out_g_plast[:k],
+                    l23_err=self.out_l23_err[:k],
+                    l5_out=self.out_l5_out[:k],
+                    launch_rc=rc,
+                )
+            pm, gp, l23, l5 = mote_laminar_sparse_step_v2_pytorch(
+                psi_pool_bf16=self.psi_pool_bf16,
+                nf4_domega_u32=self.nf4_domega_u32,
+                scales_meta_fp16=self.scales_meta_fp16,
+                bf16_overlay=self.bf16_overlay,
+                active_ids=ids_i32,
+                col_area_ids=self.col_area_ids,
+                col_archetypes=self.col_archetypes,
+                col_awake_slots=self.col_awake_slots,
+                col_ahp_mask=self.col_ahp_mask,
+                areal_ff=ff_c,
+                areal_fb=fb_c,
+                steps=steps,
+                dt=dt,
+                gamma=gamma,
+                lambda_anc=lambda_anc,
+                j_scale=j_scale,
+                g_pv=g_pv,
+                g_bac=g_bac,
+                d_base=d_base,
+                wk_kappa=wk_kappa,
+                phi_max=phi_max,
+                gamma_ahp=gamma_ahp,
+                step_gain=step_gain,
+                polish_enabled=polish_enabled,
+            )
+            return MotePoolStepSummary(phi_mean=pm, g_plast=gp, l23_err=l23, l5_out=l5, launch_rc=0)
 
         if use_cuda_kernel and self.device.type == "cuda":
             with torch.cuda.device(self.device):
