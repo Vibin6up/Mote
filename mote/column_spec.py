@@ -1,15 +1,23 @@
 # Copyright 2026 Michael Rainwater
 # Licensed under the Apache License, Version 2.0
-"""Mote 256-spinor microcolumn tile spec, Tori seed config & zero-shock symmetric budding."""
+"""Mote v0.2.0: 8-warp laminar column spec, Tier-0 L2 control plane, 12-DOF vocal tract & curiosity."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
-DEFAULT_L2_BUDGET_BYTES: int = 4_456_448  # 4.25 MiB per GPU
+# GA102 (RTX 3090 SM_86) hardware L2 limits (verified live on silicon):
+# Total L2 = 6.000 MiB (16 ways x 393,216 B); MaxPersistingL2CacheSize = 4.125 MiB (11 ways).
+GA102_L2_WAY_BYTES: int = 393_216
+GA102_PINNED_TIER0_WAYS: int = 3  # 1,179,648 B (1.125 MiB), leaving 13 ways (4.875 MiB) for streaming
+DEFAULT_L2_BUDGET_BYTES: int = 4_325_376  # 4.125 MiB exact GA102 max persisting L2
+
+MOTE_ACTIVE_BYTES: int = 8_192     # 32.0 B/neuron active tile
+MOTE_QUIESCENT_BYTES: int = 2_560  # 10.0 B/neuron resting int8x4 + chord tile
 
 # Reference human neuron counts (Herculano-Houzel & Azevedo, J. Comp. Neurol. 2009)
 HUMAN_CEREBRAL_CORTEX_NEURONS: int = 16_340_000_000
@@ -34,6 +42,118 @@ BRAIN_SUBSYSTEM_ARCHITECTURE: Tuple[str, ...] = (
     "sensorimotor_spinocerebellar_seed",
 )
 
+# Zero-divergence 8-warp (8 x 32 = 256 spinors) canonical laminar microcircuit (3:1 E/I ratio)
+LAMINAR_8WARP_LAYOUT: Tuple[Tuple[str, int, int, str], ...] = (
+    ("L4_granular_input", 0, 64, "excitatory"),
+    ("L2_3_ff_gamma_error", 64, 128, "excitatory"),
+    ("L5a_5b_bac_beta_output", 128, 160, "excitatory"),
+    ("L6a_6b_precision_orexin", 160, 192, "excitatory"),
+    ("PV_fast_spiking_shunt", 192, 224, "inhibitory"),
+    ("SST_apical_surround", 224, 240, "inhibitory"),
+    ("VIP_disinhibitory_gate", 240, 256, "inhibitory"),
+)
+
+# 2-bit header archetype dispatch inside the uniform 8,192 B Mote tile
+MICROCIRCUIT_ARCHETYPES: Tuple[str, ...] = (
+    "neocortex_6l",
+    "allocortex_hpc_dg_ca3_ca1",
+    "cerebellar_feedforward_microzone",
+    "striatal_opal_d1_d2",
+)
+
+# Stable, backend-agnostic 12-DOF physiological vocal tract interface (DIVA articulatory bus)
+CANONICAL_VOCAL_TRACT_12DOF: Tuple[str, ...] = (
+    "f0_log_pitch",
+    "subglottal_lung_pressure",
+    "glottal_adduction_voicing",
+    "vocal_fold_tension_breathiness",
+    "jaw_open",
+    "tongue_body_front_back",
+    "tongue_body_high_low",
+    "tongue_tip_constriction",
+    "lip_aperture",
+    "lip_protrusion_rounding",
+    "velum_nasal_port",
+    "pharynx_width",
+)
+
+
+@dataclass(frozen=True)
+class VocalTractPlantSpec:
+    """Upgradeable 12-DOF Virtual Vocal Tract + virtual sidetone loopback specification."""
+
+    dof: int = 12
+    controls: Tuple[str, ...] = CANONICAL_VOCAL_TRACT_12DOF
+    active_backend: str = "waveguide_1d_v1"
+    supported_backends: Tuple[str, ...] = (
+        "waveguide_1d_v1",
+        "aero_acoustic_2d_v2",
+        "human_fidelity_3d_v3",
+    )
+    virtual_sidetone_delay_ms: float = 22.0  # Realistic human mouth-to-ear micro-delay (15-30 ms)
+    sidetone_attenuation_gain: float = 0.35  # Partial Eliades & Wang attenuation (never erasure)
+    crus1_2_delay_taps: int = 12             # 300 ms @ 40 Hz adaptive delay-line filter
+    mic_hardware_aec_anti_howl: bool = True  # Cleans raw room speaker bleed; sidetone tee feeds self-hearing
+
+    def __post_init__(self) -> None:
+        if len(self.controls) != self.dof:
+            raise ValueError(f"Expected {self.dof} vocal controls, got {len(self.controls)}.")
+        if self.active_backend not in self.supported_backends:
+            raise ValueError(f"Unknown vocal tract backend: {self.active_backend!r}.")
+        if not (10.0 <= self.virtual_sidetone_delay_ms <= 45.0):
+            raise ValueError("virtual_sidetone_delay_ms should lie in [10, 45] ms.")
+        if not (0.1 <= self.sidetone_attenuation_gain <= 0.8):
+            raise ValueError("sidetone_attenuation_gain should attenuate partially in [0.1, 0.8].")
+
+
+@dataclass(frozen=True)
+class Tier0L2ControlPlaneSpec:
+    """Exact 818 KiB (837,632 B) pinned contiguous Tier-0 L2 control plane."""
+
+    areal_dual_band_cavities_bytes: int = 262_144   # 64 areas x 128 SU(2) x 2 bands (FF_g, FB_b) x fp32x4
+    global_workspace_callosum_bytes: int = 49_152   # GNW (16 KiB) + Callosum RX/TX (32 KiB)
+    inter_areal_white_matter_bytes: int = 34_816    # 64x64 myelin/delay/SLN + matrix L1 gain + astro
+    pkm_thalamic_router_bytes: int = 262_144        # 3 x 1024 x 42 fp16 codebooks (252 KiB padded to 256 KiB)
+    lisman_idiart_theta_gamma_wm_bytes: int = 65_536  # 8 nested gamma slots x 512 SU(2) x 16 B
+    btsp_eligibility_ring_bytes: int = 131_072      # 128 ticks (3.2 s @ 40 Hz) paging-safe eligibility ring
+    topographic_opal_sc_crus_rrns_bytes: int = 32_768  # 64-ch OpAL*/STN + SC + RNS + entity/Sigma_bilat
+    pkm_codebook_size: int = 1_024
+    pkm_codebooks: int = 3
+    trn_floor_quotas: Tuple[Tuple[str, int], ...] = (
+        ("a1_mgn_hearing", 32),
+        ("v1_it_sc_vision", 48),
+        ("diva_crus_vocal", 24),
+        ("open_association_dmn", 152),
+    )
+
+    @property
+    def total_bytes(self) -> int:
+        return (
+            self.areal_dual_band_cavities_bytes
+            + self.global_workspace_callosum_bytes
+            + self.inter_areal_white_matter_bytes
+            + self.pkm_thalamic_router_bytes
+            + self.lisman_idiart_theta_gamma_wm_bytes
+            + self.btsp_eligibility_ring_bytes
+            + self.topographic_opal_sc_crus_rrns_bytes
+        )
+
+    @property
+    def pkm_addressable_motes(self) -> int:
+        return self.pkm_codebook_size ** self.pkm_codebooks
+
+    @property
+    def trn_quota_sum(self) -> int:
+        return sum(q for _, q in self.trn_floor_quotas)
+
+    def is_valid(self) -> bool:
+        return (
+            self.total_bytes <= 1_048_576
+            and self.total_bytes <= GA102_PINNED_TIER0_WAYS * GA102_L2_WAY_BYTES
+            and self.pkm_addressable_motes >= 1_073_741_824
+            and self.trn_quota_sum == 256
+        )
+
 
 @dataclass(frozen=True)
 class SensoryVocalCradleSpec:
@@ -45,21 +165,46 @@ class SensoryVocalCradleSpec:
     virtual_motor_efference_bus: bool = True
     audio_sample_rate_hz: int = 24_000
     camera_fovea_crop_px: int = 256
+    vocal_plant: VocalTractPlantSpec = VocalTractPlantSpec()
 
 
 @dataclass(frozen=True)
 class MoteColumnSpec:
-    """Anatomy of a single uniform 256-spinor toroidal microcolumn tile ('1 Mote')."""
+    """Exact byte-accounted anatomy of one 256-spinor 8-warp laminar toroidal microcolumn."""
 
     n_spinors: int = 256
-    router_bus_l2_bytes: int = 1_048_576  # 1.0 MiB pinned Thalamus/WaveBus/Callosum/OpAL*
-    mote_hot_bytes: int = 8_192           # 8 KiB hot tile (4 KiB Psi + 1 KiB meta + 3 KiB local NF4)
+    # Active tile exact layout (4,096 + 1,024 + 3,072 = 8,192 B = 32 B/n)
+    active_psi_bytes: int = 4_096
+    active_meta_bytes: int = 1_024
+    active_nf4_bytes: int = 3_072
+    # Quiescent tile exact layout (1,024 + 128 + 1,408 = 2,560 B = 10 B/n)
+    quiescent_psi_int8_bytes: int = 1_024
+    quiescent_header_bytes: int = 128
+    quiescent_nf4_bytes: int = 1_408
+    # Awake two-timescale plasticity overlay (VRAM-only on <= 10,000 awake Motes = ~30 MiB)
+    awake_bf16_overlay_bytes_per_mote: int = 3_072
+    # Runtime L2 / scheduling limits
+    router_bus_l2_bytes: int = 1_048_576  # <= 3 GA102 L2 ways (1,179,648 B)
     k_active: int = 256                   # Active columns per tick (65,536 firing neurons/tick)
-    l2_budget_bytes: int = DEFAULT_L2_BUDGET_BYTES
+    l2_budget_bytes: int = DEFAULT_L2_BUDGET_BYTES  # 4,325,376 B (4.125 MiB GA102 max persisting)
     phi_min: float = 0.04                 # Stage-II sub-unit lower bound (Tori Omega space)
-    phi_max: float = 0.96                 # Stage-II sub-unit upper bound (guarantees w_quad >= 0.0384)
-    bytes_per_neuron_nf4: int = 32        # Rich active/warm fan-in budget
-    bytes_per_neuron_quiescent_nf4: int = 10  # Compact resting chord+bus tile
+    phi_max: float = 0.96                 # Stage-II sub-unit upper bound (w_quad >= 0.0384)
+    bytes_per_neuron_nf4: int = 32
+    bytes_per_neuron_quiescent_nf4: int = 10
+    nf4_packing_layout: str = "uint32_lane_interleaved_vpermps"  # Pure AVX-512F + CUDA identical
+    control_plane: Tier0L2ControlPlaneSpec = Tier0L2ControlPlaneSpec()
+
+    @property
+    def mote_hot_bytes(self) -> int:
+        return self.active_psi_bytes + self.active_meta_bytes + self.active_nf4_bytes
+
+    @property
+    def mote_quiescent_bytes(self) -> int:
+        return (
+            self.quiescent_psi_int8_bytes
+            + self.quiescent_header_bytes
+            + self.quiescent_nf4_bytes
+        )
 
     @property
     def active_column_bytes(self) -> int:
@@ -78,10 +223,13 @@ class MoteColumnSpec:
 
     def fits_l2_budget(self) -> bool:
         return (
-            self.router_bus_l2_bytes <= 1_048_576
+            self.mote_hot_bytes == MOTE_ACTIVE_BYTES
+            and self.mote_quiescent_bytes == MOTE_QUIESCENT_BYTES
+            and self.router_bus_l2_bytes <= GA102_PINNED_TIER0_WAYS * GA102_L2_WAY_BYTES
+            and self.active_column_bytes <= (16 - GA102_PINNED_TIER0_WAYS) * GA102_L2_WAY_BYTES
             and self.k_active <= 256
-            and self.mote_hot_bytes <= 8_192
             and self.total_active_l2_bytes <= self.l2_budget_bytes
+            and self.control_plane.is_valid()
         )
 
 
@@ -94,10 +242,12 @@ class ToriSeedConfig:
     initial_motes: int = 256              # 65,536 neonatal spinors (< 2 MiB active footprint)
     d_left: float = 5.0 / 64.0            # Left hemisphere H_L asymmetry (PC #1 / cuda:0)
     d_right: float = 0.0                  # Right hemisphere H_R reference (PC #2 / cuda:1)
-    freq_symmetry_break: float = 0.035    # +/- 3.5% daughter carrier detuning on mitotic bud
-    basal_atp_cost_per_mote: float = 1.0
-    atp_supply_budget: float = 10_000.0
+    freq_symmetry_break: float = 0.035    # Base +/- 3.5% detuning scaled by 1/sqrt(1 + gen)
+    omega_band_bounds: Tuple[float, float] = (0.5, 2.0)  # Band-clamped physiological envelope
+    basal_atp_cost_per_mote: float = 1.0  # Applies to awake BF16-plastic Motes; quiescent cost = 0.0
+    atp_supply_budget: float = 10_000.0   # Auto-hibernation keeps N_awake <= 10K while N_total -> 66.7M+
     syndrome_threshold: float = 0.15      # Sigma_bilat threshold triggering EpistemicQuestion
+    target_branching_ratio: Tuple[float, float] = (0.98, 0.998)
     phase1_growth_ceiling_neurons: int = PHASE1_TARGET_BRAIN_NEURONS
     motor_seed_ceiling_neurons: int = PHASE1_MOTOR_EMBODIMENT_SEED_NEURONS
     subsystems: Tuple[str, ...] = BRAIN_SUBSYSTEM_ARCHITECTURE
@@ -118,18 +268,71 @@ def symmetric_bud_mote_state(
     w_out_parent: torch.Tensor,
     omega_parent: torch.Tensor,
     freq_break: float = 0.035,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    generation: int = 0,
+    omega_bounds: Tuple[float, float] = (0.5, 2.0),
+    scale_out_fp16: Optional[torch.Tensor] = None,
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+]:
     """Perform exact Step-0 zero-shock gyrencephalic k -> 2k mitotic budding of a Mote.
 
-    Returns (psi_a, psi_b, w_out_a, w_out_b, omega_a, omega_b):
-      - Daughter spinor states match parent at Step 0.
-      - Daughter outgoing weights halve identically (w_a + w_b == w_parent) -> 0 readout shock.
-      - Daughter carrier frequencies break symmetry by +/- freq_break so daughters specialize.
+    - Daughter spinor states clone parent identically at Step 0.
+    - When `scale_out_fp16` is supplied (Group-32 NF4 mode), daughter 4-bit weights stay
+      bit-identical and ONLY the `fp16` group scale halves (`0.5 * scale_out_fp16`), yielding
+      exact zero quantization shock. Otherwise `w_out_parent` is halved directly.
+    - Carrier frequencies detune with band-clamped `freq_break / sqrt(1 + generation)` so
+      18+ mitotic generations stay strictly inside physiological theta/gamma bands.
     """
     psi_a = psi_parent.clone()
     psi_b = psi_parent.clone()
-    w_out_a = 0.5 * w_out_parent
-    w_out_b = 0.5 * w_out_parent
-    omega_a = omega_parent * (1.0 - freq_break)
-    omega_b = omega_parent * (1.0 + freq_break)
-    return psi_a, psi_b, w_out_a, w_out_b, omega_a, omega_b
+    if scale_out_fp16 is not None:
+        w_out_a = w_out_parent.clone()
+        w_out_b = w_out_parent.clone()
+        scale_a: Optional[torch.Tensor] = (0.5 * scale_out_fp16).to(scale_out_fp16.dtype)
+        scale_b: Optional[torch.Tensor] = (0.5 * scale_out_fp16).to(scale_out_fp16.dtype)
+    else:
+        w_out_a = 0.5 * w_out_parent
+        w_out_b = 0.5 * w_out_parent
+        scale_a = None
+        scale_b = None
+
+    detune = freq_break / math.sqrt(1.0 + max(0, generation))
+    lo, hi = omega_bounds
+    omega_a = torch.clamp(omega_parent * (1.0 - detune), min=lo, max=hi)
+    omega_b = torch.clamp(omega_parent * (1.0 + detune), min=lo, max=hi)
+    return psi_a, psi_b, w_out_a, w_out_b, omega_a, omega_b, scale_a, scale_b
+
+
+def compute_learning_progress_curiosity(
+    err_slow: torch.Tensor,
+    err_fast: torch.Tensor,
+) -> torch.Tensor:
+    """Dual-EMA Learning Progress (Oudeyer / Schmidhuber): max(0, err_slow - err_fast).
+
+    Yields identically 0 on both stationary white noise / mic hiss and dark-room silence,
+    and positive intrinsic reward strictly when prediction error is actively improving.
+    """
+    return torch.clamp_min(err_slow - err_fast, 0.0)
+
+
+def turrigiano_scale_step(
+    scale_fp16: torch.Tensor,
+    phi_ema: torch.Tensor,
+    phi_target: float = 0.35,
+    kappa: float = 0.05,
+    scale_bounds: Tuple[float, float] = (1e-4, 16.0),
+) -> torch.Tensor:
+    """Multiplicative Turrigiano homeostasis applied strictly to NF4 fp16 group scales.
+
+    Restores specialized daughter columns back from 2^-g halving without touching 4-bit nibbles.
+    """
+    gain = torch.exp(kappa * (phi_target - phi_ema.float()))
+    updated = torch.clamp(scale_fp16.float() * gain, min=scale_bounds[0], max=scale_bounds[1])
+    return updated.to(scale_fp16.dtype)

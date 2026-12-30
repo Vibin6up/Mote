@@ -1,6 +1,6 @@
 # Mote / Tori · Two-Phase Physical Hardware Cluster Specification
 
-*Locked Baseline: December 30, 2026 (`Mote v0.1.0`)*
+*Locked Baseline: December 30, 2026 (`Mote v0.2.0`)*
 
 This document records the exact physical compute, memory, storage, and network topology dedicated to running `Mote` (*Mixture of Toroidal Experts*) and raising `Tori` (*Toroidal Omega Resonant Intelligence*) across **two major hardware phases**:
 
@@ -33,7 +33,7 @@ Once Phase 1 passes **Gate `M-05`**, the rack expands capacity **`8× – 16×`*
 | **CPU / RAM** | AMD Ryzen 9 9950X (`16C/32T`, `AVX-512`), `58 GiB` OS-visible DDR5 | Host executive, `CallosumSeqLock` consumer, `OpAL*` telemetry, `PBKC` coordinator |
 | **GPU 0 (`cuda:0`)** | NVIDIA GeForce RTX 3090 (`24 GiB` GDDR6X @ `936 GB/s`, `82` SMs) | **Left Hemisphere (`H_L`, `d_L = 5/64`)** — discrete, syntactic, sequential, causal-tool focus |
 | **GPU 1 (`cuda:1`)** | **3rd RTX 3090 added** (`24 GiB` GDDR6X @ `936 GB/s`, `82` SMs) | **Right Hemisphere (`H_R`, `d_R = 0.0`)** — continuous, spatial, prosodic, holistic-context focus |
-| **Inter-GPU Link** | PCIe 4.0 P2P (+ `pin_memory=True` host `CallosumSeqLock`) | Kilobyte-scale `SU(2)^(512)` `BilateralCallosalBridge` wave packets (`0` host sync stalls) |
+| **Inter-GPU Link** | **`cudaHostAllocMapped` `CallosumSeqLock` primary** (+ optional NVLink P2P) | Kilobyte-scale `SU(2)^(512)` wave packets (`< 2 µs`, `0` sync stalls; GeForce AM5 blocks BAR1 P2P w/o NVLink bridge) |
 
 ### Node 2 (Focused) — Dedicated 3D World, Multimodal Sensory & Shadow Dream Verification
 - AMD Ryzen Threadripper 1950X (`16C/32T`), `64 GiB` DDR4, `1 × RTX 3090` (`24 GiB` GDDR6X @ `936 GB/s`), `2 TB` NVMe + SSDs.
@@ -47,14 +47,14 @@ Once Phase 1 passes **Gate `M-05`**, the rack expands capacity **`8× – 16×`*
 | **DDR4 ECC Slots** | `6` slots across **2 parallel 3-channel IMCs** (`IMC0: A1,B1,C1` / `IMC1: D1,E1,F1`) | `72` total DIMM slots (`30` populated at Phase-2 launch) |
 | **Persistent SSD** | Shared chassis drive pool (`3–6 TB` SSD per C6300 server) | **`9–18 TB` SSD** (`36–72 TB` if per-sled SSD) for `0600` `PBKC` cold-column cartridges |
 
-#### Mandatory KNL Execution Rule (`AVX-512` Native Daemons)
-Each Xeon Phi KNL core provides **two `512-bit` `AVX-512` FMA pipes** packing **`4` `float4` `SU(2)` spinors per `zmm` register**:
-- **DO:** Run compiled **C++20 / OpenMP / `AVX-512` column daemons** (`-march=knl -O3 -fno-math-errno`) directly on contiguous `256`-spinor `Mote` tiles inside `MCDRAM`.
-- **DO NOT:** Run scalar Python loops or GIL-bound orchestration on KNL sleds.
+#### Mandatory KNL Execution Rule (Pure `AVX-512F` Native Daemons)
+Each Xeon Phi KNL core provides **two `512-bit` `AVX-512` FMA pipes**, supporting **`AVX-512F/CD/ER/PF` + `F16C` ONLY** (**NO `AVX-512BW`, `AVX-512DQ`, `AVX-512VL`, or native `FP16` FMA**):
+- **DO:** Run compiled **C++20 / persistent `64/128`-thread pool** (`-march=knl -O3 -fno-math-errno`, Core 0 reserved for `5 Gbps` NIC IRQs; forbid `-ffast-math`) unpacking **`uint32` lane-interleaved `NF4`** via 1-instruction **`_mm512_permutexvar_ps` (`vpermps`)**.
+- **DO NOT:** Use `vpshufb`/byte-shuffle LUTs (`SIGILL`!), `256`-thread OpenMP fork/join barriers, scalar Python loops, or GIL-bound orchestration on KNL sleds.
 
-#### Recommended BIOS `MCDRAM` Mode
-- **`Flat` mode** (preferred for deterministic placement via `numactl --membind=1` for Tier-2 hot association/DMN columns and `--membind=0` for Tier-3 warm DDR4 mantle), or **`Hybrid` mode** (`8 GiB` L3 cache + `8 GiB` flat scratchpad).
-- Use **Quadrant** clustering mode for balanced mesh latency without extra NUMA sub-node fragmentation.
+#### Mandatory BIOS `MCDRAM` Mode (`100% Flat` + `Quadrant` Only)
+- **`Flat` + `Quadrant` mode (enforced in `C6320pSledSpec`):** Explicitly bind Tier-2 hot pools to NUMA node 1 (`MCDRAM`, `~450 GB/s`) via `libnuma`/`memkind` and Tier-3 warm DDR4 mantle to NUMA node 0.
+- **`Hybrid`/`Cache` modes are DISALLOWED:** KNL's `MCDRAM` cache is **1-way direct-mapped**, causing catastrophic alias thrashing on `8,192 B` power-of-two `Mote` slabs — especially across the **9 Lobe Sleds** with `2` DIMMs (`~34–38 GB/s` DDR4 vs `~450 GB/s` `MCDRAM`).
 
 ---
 
@@ -108,12 +108,13 @@ All inter-node links run over switched **`5 Gbps` Ethernet** (`625 MB/s` raw lin
 | Channel | Traffic Class | Transport & QoS | Payload & Rate | Bandwidth Budget | Latency Target |
 | :--- | :--- | :--- | :--- | :---: | :---: |
 | **Channel 0 (Fast White-Matter & Sensory)** | `SU(2)^(512)` WaveBus packets, `Sigma_bilat` alerts, `EpistemicQuestion`s, `256×256` 60 FPS stereo vision & audio | `UDP` / `TCP_NODELAY` (DSCP `EF` priority queue) | `4–32 KiB` wave packets @ `40 Hz` (`~6.4 MB/s`) + stereo vision/audio (`~23.6 MB/s`) | **`<= 35 MB/s` (`~6%` of `5 Gbps`)** | **`< 0.8 ms` phase RTT** |
-| **Channel 1 (Paced Thalamic Column-Paging DMA)** | Compressed `NF4` `256`-spinor `Mote` tiles, NREM `Holon` checkpoint deltas, `PBKC` prefetch | Separate TCP bulk socket with **token-bucket ingress cap** | `256K` neurons (`8 MiB`) in `~14–24 ms`; `2.5M` neurons (`80 MiB`) in `~138–235 ms` | **`<= 350 MB/s` aggregate ingress** | **Thalamic Up-State Dwell `tau_dwell >= 8–16` ticks** |
+| **Channel 1 (Paced Thalamic Column-Paging DMA)** | Compressed `NF4` `256`-spinor `Mote` tiles, NREM `Holon` checkpoint deltas, `PBKC` prefetch | Separate TCP bulk socket with **token-bucket ingress cap** | `256K` neurons (`8 MiB`) in `~14–24 ms`; `2.5M` neurons (`80 MiB`) in `~138–235 ms` | **`<= 350 MB/s` aggregate ingress** | **Thalamic Up-State Dwell `tau_dwell >= 10` ticks (`87.5 MB >= 80 MiB`)** |
 
-### Anti-Incast, Anti-Thrash & Graceful Degradation
+### Anti-Incast, Anti-Thrash, NVMe Endurance & Graceful Degradation
 1. **No 12-into-1 burst storms:** Chassis Hub Sleds pace outbound replies under Node 1's `<= 350 MB/s` ingress token bucket.
-2. **Thalamic Up-State Dwell (`tau_dwell >= 8`):** Formally proven in `lean/MoteInvariants/ColumnMoEAndClusterTopology.lean` so amortized Channel-1 paging stays strictly below the anti-incast cap.
-3. **Graceful disconnect resilience:** If PC #2 or any KNL sled goes offline, Node 1 continues autonomously on local VRAM + DDR5 + NVMe while emitting structured `EpistemicQuestion`s for missing remote lobe domains.
+2. **Thalamic Up-State Dwell (`tau_dwell >= 10`):** Formally proven in `lean/MoteInvariants/ColumnMoEAndClusterTopology.lean` so even `80 MiB` (`83,886,080 B`) swap bursts stay strictly below `10 × 8.75 MB/tick = 87.5 MB`.
+3. **Node 2 (`1950X`) NUMA Affinity & Zero-Awake-Write NVMe:** Bind Threadripper DMA worker threads to the GPU-attached Zeppelin die; keep NVMe base cartridges **100% read-only during awake `40 Hz` ticks**, flushing consolidated CoW deltas only as `2 MiB`-aligned sequential `O_DIRECT` extents during NREM (`WAF ≈ 1.05×`, `> 65 years` SSD endurance).
+4. **Graceful disconnect resilience:** If PC #2 or any KNL sled goes offline, Node 1 continues autonomously on local VRAM + DDR5 + NVMe while emitting structured `EpistemicQuestion`s for missing remote lobe domains.
 
 ---
 

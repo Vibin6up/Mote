@@ -11,10 +11,14 @@
       "thalamic_upstate_dwell_caps_lan_paging_bandwidth",
       "omega_subunit_sample_space_complement_pos",
       "two_phase_hardware_expansion_capacity_ladder",
-      "phase1_full_cortex_with_motor_seed_fits_and_phase2_exceeds_whole_brain"
+      "phase1_full_cortex_with_motor_seed_fits_and_phase2_exceeds_whole_brain",
+      "eight_warp_laminar_mote_and_exact_tile_byte_accounting",
+      "spectrolaminar_64_area_wavebus_snr_and_pkm_billion_mote_index",
+      "learning_progress_curiosity_rejects_static_noise_and_dark_room",
+      "cow_shadow_epoch_zero_drift_rollback_and_zero_awake_nvme_writes"
     ]
   },
   "files": {
-    "ColumnMoEAndClusterTopology.lean": "c6dbfabe5c5d876bb82b3d3b547b50b77ae0bf239132c5ec4631c2668e4a56d7"
+    "ColumnMoEAndClusterTopology.lean": "0093bd40bc643c5f428dff89bcef25975d5fc19c304684d7e681f9ae059e1288"
   }
 }

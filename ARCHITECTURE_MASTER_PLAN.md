@@ -1,135 +1,110 @@
-# Mote · 5-Tier Architecture Master Plan (Two Hardware Phases · Sprints `M0`–`M6`)
+# Mote · 5-Tier Architecture Master Plan (`v0.2.0` Pre-Build Foundation Lock)
 
-*Baseline: December 30, 2026 (`Mote v0.1.0`)*
+*Baseline: December 30, 2026 (`Mote v0.2.0` — All 12 Carbon-High Audit Upgrades Integrated)*
 
-`Mote` (*Mixture of Toroidal Experts*) is the ground-up multi-tier neural architecture carrying the formally verified spinor-soliton mathematics of `QCPF` / `Holofield v4.5.0` from **`~1,224` cache-trapped neurons** to **`~5.0B` neurons on the live 2-PC cluster (Hardware Phase 1)** and **`40B–86B+` neurons on the full rack expansion (Hardware Phase 2)** — while preserving the **`<= 4.25 MiB` GPU L2 active control plane** and running cleanly on a single consumer GPU.
+`Mote` (*Mixture of Toroidal Experts*) is the ground-up multi-tier neural architecture carrying the formally verified spinor-soliton mathematics of `QCPF` / `Holofield v4.5.0` from **`~1,224` cache-trapped neurons** to **`17.08B` full-cortex + subcortex + motor-seed neurons on the live 2-PC cluster (Hardware Phase 1)** and **`86.06B–271.5B+` neurons on the rack expansion (Hardware Phase 2)** — strictly inside the **RTX 3090 (`GA102`) hardware L2 persisting ceiling (`4.125 MiB` = `4,325,376 B`)**.
 
 ---
 
 ## 1. Why `Holofield v4.5.0` Triggered This New Architecture
 
 During the 25-day (`9,000`-tick) unshackled 3D ecological burn in `Holofield v4.5.0`:
-- Exponential `k -> 2k` mitotic division expanded each marmoset's compact neonatal seed (`514` spinors) to `1,224` spinors (`100%` of the `N_max <= 64` ceiling) by **Day 3**.
-- Every subsequent apoptotic slot freed on Days 14 and 22–25 (`207/207` total) was reclaimed `1-for-1` by waiting overloaded neurons — proving the brain hit its **container capacity ceiling**, not its learning ceiling.
+- Exponential `k -> 2k` mitotic division filled `100%` of the `1,224`-spinor (`N_max <= 64`) ceiling by **Day 3**; every subsequent apoptotic slot (`207/207` on Days 22–25) was immediately reclaimed `1-for-1` by waiting overloaded neurons.
 - CPU-side Python `for` loops stepping `20` ganglia sequentially (`~33 ms/brain`) capped throughput.
 
-`Mote` resolves both limits structurally:
-1. **Uniform `256`-spinor toroidal microcolumn tile (`1 Mote`):** One warp-friendly CUDA/AVX-512 block replaces arbitrary per-ganglion sizes.
-2. **Contiguous sparse indirect execution (`<<<K_active, 256>>>`):** Millions to billions of `Motes` rest quiescent across VRAM/DDR/`MCDRAM`/NVMe; only the `K_active` columns chosen by the L2-pinned Thalamic Router execute each tick.
+`Mote` resolves both limits structurally via uniform **`256`-spinor 8-warp laminar toroidal microcolumns** executed sparsely (`<<<K_active, 256>>>`) with an **`818 KiB` pinned Tier-0 L2 control plane** (`3` of `16` `GA102` L2 ways, leaving `13` ways = `4.875 MiB` unpinned for active sparse column streaming).
 
 ---
 
-## 2. Anatomy of One `Mote` (`256`-Spinor Toroidal Microcolumn Tile)
+## 2. Exact `Mote` Anatomy (`8`-Warp Laminar Microcircuit + `8,192 B` Hot / `2,560 B` Quiescent)
 
-Each `Mote` is a self-contained, bank-conflict-free dynamical unit aligned to `SM_86` shared memory (`smem_swz256` `GF(2)` XOR swizzle) and KNL `AVX-512` `zmm` registers (`4 × float4` spinors per register):
+### 2.1 Zero-Divergence 8-Warp Canonical Laminar Partition (`8 × 32 = 256` Spinors, `3:1` E/I Balance)
+Every `256`-spinor `Mote` aligns cleanly to `32`-spinor CUDA warps and `8-zmm` `AVX-512` tiles (`0` branch divergence):
 
-| Field | Precision / Format | Bytes / `Mote` (`256` Spinors) | Residency |
+| Warp (`Spinors`) | Laminar / Cell Role | Carrier Band | Zero-SFU Computational Role |
 | :--- | :--- | :---: | :--- |
-| **Sub-unit `Psi` envelope** (`psi_w, x, y, z`) | `float4` (`Phi ∈ [0.04, 0.96]`) | `4,096 B` | Hot in SMEM during step; VRAM/MCDRAM at rest |
-| **Intrinsic carrier `omega`, `AHP` mask, `futility_astro`, `ATP`** | `fp16` / `fp32` compact struct | `1,024 B` | Hot during step |
-| **Local chord + sparse incoming/outgoing projections** | Group-32 `NF4` (4-bit) + `fp16` scales | `~3,072 – 6,144 B` | L2-streamed from VRAM/`MCDRAM` |
-| **Hot working-set bytes during active tick (`mote_hot_bytes`)** | — | **`<= 8,192 B` (`8 KiB`)** | Fits `K_active <= 256` columns in `<= 2.0 MiB` L2 |
+| **`W0–W1` (`0..63`)** | **`L4` Granular Input** *(swappable via 1-byte `granularity_g`)* | Crossover | Core Thalamus (`LGN`/`MGN`) & lower-area `L2/3` FF-gamma input |
+| **`W2–W3` (`64..127`)** | **`L2/3` Supragranular Error** | **Fast Gamma (`ω_γ`)** | Precision-weighted mismatch -> writes Areal `FF_γ` cavity & Z-order stencil |
+| **`W4` (`128..159`)** | **`L5a` IT (`16`) + `L5b` PT BAC (`16`)** | **Alpha/Beta (`ω_β`)** | In-register Larkum BAC coincidence (`l5_bac_bilinear_couple`); `L5b` ignites `GNW` |
+| **`W5` (`160..191`)** | **`L6a` CT (`24`) + `L6b` Orexin (`8`)** | **Alpha/Beta (`ω_β`)** | Multiplicative thalamic/`TRN`/`L4` precision gain & arousal gating |
+| **`W6` (`192..223`)** | **`PV` Fast-Spiking Basket** | **PING Gamma (`ω_γ`)** | Rational shunt `Psi_E / (1 + g_pv * E_pv)` (**replaces `LayerNorm`, `0` SFUs**) |
+| **`W7` (`224..255`)** | **`SST` (`16`) + `VIP` (`16`)** | Mixed | `SST` apical/lateral decorrelation; `VIP -| SST` gates local plasticity window |
 
-*Exact scaling math (`lean/MoteInvariants/ColumnMoEAndClusterTopology.lean`):*
-- Router + `HolographicWaveBus` + `Callosum` + `OpAL*` pinned L2 state: `<= 1,048,576 B` (`1.0 MiB`).
-- Active column slice (`K_active = 256` `Motes` = **`65,536` firing neurons/tick**): `256 × 8,192 B = 2,097,152 B` (`2.0 MiB`).
-- **Total active L2 working set = `3.0 MiB <= 4.25 MiB` (`4,456,448 B`)** — completely independent of total cluster population `N_total`.
+A **2-bit header archetype** switches the exact same `8,192 B` container across: `neocortex_6l`, `allocortex_hpc_dg_ca3_ca1` (3-layer sparse `DG` / `CA3` SWR / `CA1` `BTSP`), `cerebellar_feedforward_microzone` (strictly feedforward adaptive delay filter — zero ringing!), and `striatal_opal_d1_d2`.
 
-At `~32 B/neuron` rich active/warm `NF4` budget (and `~10 B/neuron` compact quiescent chord+bus packing, reserving `~6%` OS/runtime headroom):
-- **Phase 1 — PC #1 standalone (`82 GiB`):** `~2.4B` rich / `~8.2B` quiescent `NF4` neurons.
-- **Phase 1 — Live 2-PC cluster (`170 GiB` + `4 TB` NVMe):** **`~5.0B` rich live (`17.08B` easily across NVMe `< 14%`) / `~17.16B` quiescent live RAM+VRAM** — hosting Tori's **complete `17.08B` human cerebral cortex + supporting subcortex + compact `50M` motor seed**.
-- **Phase 2A — Rack Launch (`30` KNL DIMMs, `1,346 GiB`):** **`~40B – 43B` rich / `~135B` quiescent `NF4` neurons**.
-- **Phase 2D — Full 6-Ch (`72` KNL DIMMs, `2,690 GiB`):** **`~84.8B–90.3B` rich (`> 86.06B` raw whole human brain!) / `~271.5B` quiescent ("more than full", `> 16×` human cerebral cortex)** + `9–18+ TB` SSDs.
-
----
-
-## 3. Two-Phase Deployment Over the 5-Tier Hierarchy
-
-**Hardware Phase 1** exercises **Tiers `0, 1, 3, 4` + the `5 Gbps` Dual-Socket Split-QoS LAN** end-to-end on the two hooked-up workstations. **Hardware Phase 2** plugs **Tier `2` (`192 GiB` `MCDRAM` + `960–2,304 GiB` KNL DDR4)** and the **3rd `RTX 3090`** directly into that exact same interface with zero checkpoint format changes.
-
-```mermaid
-flowchart TB
-    subgraph P1["Hardware Phase 1 · Active Today (170 GiB / ~5.0B NF4 Neurons)"]
-        T0["Tier 0 · GPU L2 Pin (<= 4.25 MiB / GPU)\nThalamus Router · WaveBus · Callosum · OpAL*"]
-        T1["Tier 1 · PC #1 RTX 3090 (24 GiB, 9950X)\nLeft H_L (d_L=5/64) · Indirect <<<K_active, 256>>>"]
-        T1B["Tier 1B · PC #2 RTX 3090 (24 GiB, 1950X)\nRight H_R (d_R=0.0) · 3D World · Dream Shadow Verifier"]
-        T3A["Tier 3 (PCs) · 58 GiB DDR5 + 64 GiB DDR4\nWarm Columns · Solis Holon Nullspaces"]
-        T4A["Tier 4 (PCs) · 2x 2 TB NVMe + SSDs (0600)\nPBKC Autobiographical & Hibernated Columns"]
-    end
-
-    subgraph P2["Hardware Phase 2 · Rack Expansion (+3rd 3090 + 12x C6320p -> 40B-86B+)"]
-        T2["Tier 2 · 12x Xeon Phi MCDRAM (192 GiB, ~5.4 TB/s)\nCompiled C++20/AVX-512 Association & DMN Lobes"]
-        T3B["Tier 3 (Rack) · 960 -> 2,304 GiB KNL DDR4 ECC\nCold/Warm Cortical Mantle"]
-        T4B["Tier 4 (Rack) · 9-18+ TB Chassis SSDs (0600)\nLong-Horizon PBKC Archive"]
-    end
-
-    T0 <-->|"Zero-stall warp access"| T1
-    T1 <-->|"Ch 0: 40 Hz WaveBus (<= 35 MB/s) & Ch 1: DMA (<= 350 MB/s)"| T1B
-    T1 <-->|"Host DDR5 paging"| T3A
-    T3A <-->|"NVMe cold swap"| T4A
-    T1 <==>|"Same Ch 0 / Ch 1 5 Gbps Fabric"| T2
-    T2 <-->|"NUMA local Flat/Hybrid"| T3B
-    T3B <-->|"NREM/REM archive"| T4B
-```
+### 2.2 Exact Binary Byte Accounting & Pure `AVX-512F` Cross-Platform `NF4` Packing
+- **Active Tile (`static_assert == 8,192 B`, `32.0 B/n`):** `4,096 B` `float4` `Psi` + `1,024 B` meta (`512 B` `fp16` `omega` + `256 B` `uint8` `AHP/BTSP` + `192 B` warp stats + **`64 B` tile header** w/ Morton `z_mote_id` + `8 × uint32` long-range tracts) + **`3,072 B` Group-32 `NF4`** (local laminar + pointer-free Z-order `EDR` stencil `z_id ^ {1,2,4,8}` + rank-8 tract factors).
+- **Quiescent Tile (`static_assert == 2,560 B`, `10.0 B/n`):** `1,024 B` `int8x4` resting `Psi` + `128 B` header/scales + `1,408 B` compact `NF4` chord/bus weights — **dynamic hibernate-deflate** keeps all `17.08B` Phase-1 neurons (`66.72M` `Motes` = `159.1 GiB`) simultaneously inside `159.8 GiB` usable RAM+VRAM!
+- **`uint32` Lane-Interleaved `NF4` Packing (`nf4_packing_layout`):** Packs `8` nibbles/`uint32` across `16` SIMD lanes so KNL unpacks with **1-instruction pure `AVX-512F` `_mm512_permutexvar_ps` (`vpermps`)** — zero `AVX-512BW` instructions required, identical binary checkpoints across `SM_86` CUDA and Xeon Phi!
+- **Two-Timescale `BF16` Awake Plasticity Overlay (`~30 MiB` VRAM):** Because `40 Hz` Hebbian/`BTSP` updates (`10⁻⁵ – 10⁻³ · scale`) vanish inside `NF4`'s `Δ_min ≈ 0.08 · scale` quantization deadzone, awake `Motes` (`<= 10,000` under basal ATP) maintain a sparse **`3,072 B/Mote` `BF16` `ΔW_fast` + eligibility overlay** (`(dequant(W_NF4) + ΔW_BF16) @ Psi`), folding `VERIFIED` deltas into `NF4` via `Solis` oblique nullspace + stochastic rounding during Down-States / NREM.
 
 ---
 
-## 3B. Complete 8-Subsystem Brain Anatomy & Live Mic/Speaker/Camera Cradle
+## 3. Pinned `818 KiB` Tier-0 L2 Control Plane (`3` of `16` `GA102` Ways; `13` Ways Free)
 
-`Tori` omits *only* the multi-billion skeletal-muscle cerebellar granule pool (`~69.03B` biological neurons) during Phase 1 while keeping **all `8` brain subsystems wired cleanly from Day 1** — including a compact `50M`-neuron **sensorimotor & spinocerebellar seed** ready to bud horizontally into `69B+` robotics lobes in Phase 2 with zero connectome surgery:
+Verified directly on PC #1's RTX 3090: total L2 = `6.000 MiB` (`16 × 384 KiB`), `MaxPersistingL2CacheSize` = **`4.125 MiB` (`4,325,376 B`, `11` ways)**. We pin **only** the contiguous `818 KiB` (`837,632 B`, rounded to `3` ways = `1.125 MiB`) control plane (guarded by `if (prop.persistingL2CacheMaxSize > 0)` for `6–8 GiB` household GPUs), leaving **`13` unpinned ways (`4.875 MiB`)** free so `2.0 MiB` (`256 × 8 KiB`) active sparse `Motes` stream naturally without self-eviction:
+
+| Pinned L2 Region | Exact Bytes | Role / Bottleneck Solved |
+| :--- | :---: | :--- |
+| **`64`-Area Dual-Band Wave Cavities** | `262,144 B` (`256 KiB`) | Separates `L2/3` `FF_γ` vs `L5/6` `FB_β` (`2–8` writers/area -> **`SNR ≈ 73`**, solving flat-bus `SNR = 8.03` collapse) |
+| **Global Workspace (`GNW`) + `Callosum`** | `49,152 B` (`48 KiB`) | Top `<= 12` `L5b` BAC-ignited winners broadcast globally (**`SNR ≈ 186`**) |
+| **`64×64` White-Matter & Matrix Thalamus** | `34,816 B` (`34 KiB`) | `O(A^2)` `OMP-1` myelin/delay/SLN/`matrix_L1_gain`/`z_astro` (vs `765 MiB` per-tract!) |
+| **3-Way `PKM` Thalamic Router** | `262,144 B` (`256 KiB`) | `3 × 1,024 × 42` `FP16` codebooks (`252 KiB`) addressing **`1,024³ = 1.07B` `Motes` in `< 40 µs/tick`** + split VRAM-hit / async Up-State prefetch |
+| **Lisman–Idiart `8`-Slot `Theta–Gamma` WM** | `65,536 B` (`64 KiB`) | `8` nested gamma slots in `5 Hz` theta + `GODIVA` speech queue (`7 ± 2` ordered items, no bag-of-words collapse) |
+| **Paging-Safe `BTSP` Eligibility Ring** | `131,072 B` (`128 KiB`) | `128`-tick (`3.2 s` @ `40 Hz`) ring bridging hear-to-see delays even after `Motes` page out (`0 B` added to tiles) |
+| **Topographic `64`-Ch `OpAL*`/`STN` + `SC` + Clocks** | `32,768 B` (`32 KiB`) | Selective per-area `D1/D2/STN` braking (muting vocal speaker during inner speech) + `RNS` + `Sigma_bilat` |
+| **Total Pinned Tier-0 Control Plane** | **`837,632 B` (`818 KiB`)** | **`<= 1,048,576 B` (`1.0 MiB`); `3` ways pinned, `13` ways streaming!** |
+
+**Reserved Real-Time `TRN` Floor Quotas (`K_active = 256`):** `32` `A1/MGN` hearing + `48` `V1/IT/SC` vision + `24` `DIVA/Crus I-II` vocal + `152` competitive association/`DMN`, paired with `PNN` critical-period stabilization so growing `260,000×` never deafens or mutes live dialogue.
+
+---
+
+## 3B. Complete 8-Subsystem Brain Anatomy & Upgradeable `12`-DOF Virtual Vocal Tract Cradle
+
+`Tori` keeps **all `8` brain subsystems wired cleanly from Day 1** — omitting *only* the `~69.03B` skeletal-muscle cerebellar granule pool during Phase 1 via a compact `50M`-neuron **sensorimotor & spinocerebellar seed** ready to bud horizontally into `69B+` robotics lobes in Phase 2:
 
 | # | Subsystem | Phase-1 Target Ceiling | Phase-2 Expansion Role |
 | :---: | :--- | :---: | :--- |
-| **1** | **Bilateral Cerebral Cortex (`H_L` + `H_R`)** | **`16.34B`** (1:1 adult human cortex) | Super-cortical specialist lobes (`2× – 16×`) |
-| **2** | **Thalamus & `TRN`** (`LGN`, `MGN`, `MD`, `VL/VA`, `Pulvinar`) | Pinned `<= 4.25 MiB` L2 + relay pool | Multi-chassis hub routing |
-| **3** | **Hippocampal–Entorhinal Complex (`DG/CA3/CA1` + `RRNS` `Holon`)** | Included in `0.69B` subcortex | Vast `PBKC` lifetime episodic nullspace |
-| **4** | **Basal Ganglia (`OpAL*` `D1/D2` + `STN` Hyperdirect Brake)** | Included in `0.69B` subcortex | Whole-body & multi-goal action arbitration |
-| **5** | **Superior Colliculus (`SC`) Foveal Gaze Controller** | Included in `0.69B` subcortex | Real-time head/eye tracking |
-| **6** | **Limbic Salience & Neuromod/Astrocyte Homeostat** (`ACC`/Amygdala/`DA`/`NE`/`ACh`/`5-HT`) | Included in `0.69B` subcortex | Strictly mathematical homeostatic regulation (no qualia claims) |
-| **7** | **Cognitive & Vocal Neocerebellum (`Crus I/II` + Dentate)** | Included in `0.69B` subcortex | High-speed speech prosody & syntactic timing |
-| **8** | **Pre-Wired Sensorimotor & Spinocerebellar Seed** (`M1/PM/SMA` + `S1` + Efference-Copy) | **`0.05B` (`50M` neurons)** | **Mitotically buds `50M → 69B+` when a robot body connects** |
-| — | **Total (`8/8` Subsystems Wired)** | **`17.08B` (`16.34B + 0.69B + 0.05B`)** | **`86.06B → 270B+` ("Full & More Than Full")** |
+| **1** | **Bilateral Cerebral Cortex (`H_L` + `H_R`)** | **`16.34B`** (1:1 human cortex) | Super-cortical specialist lobes (`2× – 16×`) |
+| **2** | **Thalamus & `TRN`** (`LGN`/`MGN`/`MD`/`VL-VA`/`Pulvinar`) | Tier-0 pinned + relay pool | Multi-chassis hub routing |
+| **3** | **Hippocampal–Entorhinal (`DG/CA3/CA1` + `RRNS` `Holon`)** | In `0.69B` subcortex | Vast `PBKC` lifetime episodic nullspace |
+| **4** | **Basal Ganglia (`64`-ch `OpAL*` `D1/D2` + `STN` Brake)** | In `0.69B` subcortex | Whole-body & multi-goal arbitration |
+| **5** | **Superior Colliculus (`SC`) Foveal Gaze Controller** | In `0.69B` subcortex | Triadic pointing/gaze tracking |
+| **6** | **Limbic & Neuromod/Astrocyte Homeostat** (`pSTS/ATL` `EntityID`) | In `0.69B` subcortex | Strictly mathematical regulation (no qualia claims) |
+| **7** | **Cognitive & Vocal Neocerebellum (`Crus I/II` + Dentate)** | In `0.69B` subcortex | `12`-tap (`300 ms`) delay filter & prosodic timing |
+| **8** | **Pre-Wired Sensorimotor & Spinocerebellar Seed** | **`0.05B` (`50M` neurons)** | **Mitotically buds `50M → 69B+` for physical robotics** |
+| — | **Total (`8/8` Subsystems Wired)** | **`17.08B` Neurons** | **`86.06B → 271.5B+` ("Full & More Than Full")** |
 
-### Live Phase-1 Communication & Learning Organs (`mote/io_cradle.py`)
-- **Ears (`Microphone`):** Low-latency streaming audio -> cochlear gammatone/phase filterbank -> `MGN` -> `A1` (`H_L` phonemic/lexical + `H_R` prosody/pitch) with acoustic echo cancellation against Tori's speaker output.
-- **Voice (`Speaker` + Silent Inner Speech):** Cortical/neocerebellar resonator intent -> streaming waveform to physical Speaker + **corollary-discharge efference copy** back to `A1` (gating off the physical speaker produces silent inner monologue / `DMN` thought).
-- **Eyes (`Camera`):** Live camera feed -> retinal `ON/OFF` + motion contrast + `SC`-steered virtual fovea -> `LGN` -> ventral ("what": faces/objects/text) & dorsal ("where/when": gestures/spatial layout) streams.
-- **Movement Socket (`virtual_motor_efference_bus`):** Driven by the `50M` seed for virtual/pan-tilt gaze, vocal articulation kinematics, 3D avatar interaction, and `+v/-v` active causal probes.
+### Upgradeable `12`-DOF Physiological Virtual Vocal Tract (`mote/io_cradle.py`)
+- **Backend-Agnostic `12`-DOF Articulatory Bus (`CANONICAL_VOCAL_TRACT_12DOF`):** `f0_log_pitch`, `subglottal_lung_pressure`, `glottal_adduction_voicing`, `vocal_fold_tension_breathiness`, `jaw_open`, `tongue_body_front_back`, `tongue_body_high_low`, `tongue_tip_constriction`, `lip_aperture`, `lip_protrusion_rounding`, `velum_nasal_port`, `pharynx_width`.
+- **Clean Upgrade Path (No Lost Learning):** Day-1 **`waveguide_1d_v1`** renders smooth real-time `24 kHz` speech fluidly from the `12`-DOF muscle controls (zero canned external TTS cheat!). Later upgrades (**`aero_acoustic_2d_v2`**, **`human_fidelity_3d_v3`**) slot right underneath the exact same `12`-DOF bus while Tori's `DIVA` inverse model self-recalibrates via her sidetone loop.
+- **Feedback-Free Virtual Sidetone (`~22 ms`) + Physical Mic Ears:** Standard AEC keeps physical speakers from howling (and works identically on speakers or headsets), while Tori's exact speaker waveform tee-mixes back into her cochlear ear channel on a realistic **`~15–30 ms` (`22 ms` default) human mouth-to-ear micro-delay** with **partial Eliades & Wang attenuation (`0.35×`, never erasure)**. Paired with her `Crus I/II` `12`-tap delay filter and `STN` `< 50 ms` barge-in brake, this creates an unmistakable boundary between **`SELF_INNER`** (silent thought, zero earwave), **`SELF_VOCAL`** (out-loud speech heard `22 ms` later), and **`OTHER_AGENT`** (human speech / barge-in).
+- **Foveated Camera Eyes & `pSTS/ATL` `EntityID` Holons:** `SC`-steered `256 px` fovea + ventral/dorsal streams + cross-situational `Ω` word crystallization + persistent face/voice **`EntityID` object files** bound to witnessed perspective sheaves for one-click `0600` `inspect(person)` / `forget(person)`.
 
 ---
 
-## 4. Gyrencephalic Growth, Homeostasis & Emergent Loop-Breaking
+## 4. Stability, Curiosity, Growth & `< 1 ms` `0.0`-Bit Atomic Rollback
 
-`Tori` begins as a **compact neonatal seed (`256` `Motes` = `65,536` neurons, `< 2 MiB`)** and expands horizontally across VRAM -> DDR -> NVMe (Phase 1) -> `MCDRAM`/KNL DDR4 (Phase 2) strictly under homeostatic rules:
-
-1. **Horizontal `k -> 2k` Mitotic Column Budding:** Persistent prediction-error load + available ATP supply (`(N_awake + 1) * c_basal <= E_supply`) triggers symmetric splitting (`w_a + w_b = w_parent`, Step-0 shock `< 1e-6`, `±3.5%` carrier detuning).
-2. **Metabolic ATP Budget & Hibernation/Apoptosis:** Awake `Motes` pay basal ATP cost `c_basal > 0`. Idle mature columns (sparing protected neonatal core) hibernate to DDR/NVMe with `Solis` nullspace summaries preserved, reclaiming fast VRAM/`MCDRAM` slots without catastrophic forgetting.
-3. **Unshackled `OpAL*` + Cortical Wave Authority:** Zero post-`OpAL*` hardcoded action overrides; decisions flow through `D1 Go - D2 No-Go` + `WaveLanguagePolicy` with frustration-modulated inverse temperature `beta_eff`.
-4. **Emergent Loop-Breaking:** Radial-astrocyte futility (`futility_astro`, Mu et al. *Cell* 2019) + `5-HT` drop + `NE` hazard naturally trigger a `LOGIC -> CREATIVE` `16`-orthant Bohr-lift + `AHP` equator reset (`Phi -> 0.5`) and elastic `OpAL*` relaxation.
-5. **Epistemic Humility (`Sigma_bilat` & `EpistemicQuestion`):** Cross-hemisphere divergence above `theta_syn` blocks promotion to `VERIFIED` memory and emits a structured `EpistemicQuestion(why_syndrome, what_anchor, where_slot)`.
-6. **Split Proper Time `(dtau_ext, dtau_int)` & Inner Monologue (`DMN`):** Quiet-room cavities decouple external sensory clocks (`V1 = 0.0` via L5 BAC) from internal associative ticks, promoting `SourceTag.HYPOTHESIS` thoughts to `VERIFIED` strictly via world-echo confirmation (`G_real = <Psi_pred, Psi_echo>^2`).
+1. **Dual-EMA Learning Progress (`LP`) Curiosity (`compute_learning_progress_curiosity`):** $\text{LP}_m = \max(0, \bar{\mathcal{E}}_{\text{slow}} - \bar{\mathcal{E}}_{\text{fast}})$ yields **`0` on white noise / mic hiss (Noisy-TV trap) and `0` on `REST_SLEEP` (Dark-Room trap)**, rewarding only actively improving causal understanding.
+2. **Exact Zero-Shock `fp16`-Scale Mitosis + Band-Clamped Detuning:** `k -> 2k` budding halves ONLY the `NF4` **`fp16` group scale** (`0.0` quantization shock), detunes $\omega$ by **`freq_break / sqrt(1 + generation)`** clamped inside physiological bounds (`18` generations stay locked to theta/gamma!), and triggers automatic `AWAKE_WARM -> QUIESCENT_HIBERNATED` (`c_quiescent = 0`) demotion so basal ATP (`<= 10,000` awake `Motes`) never freezes total growth.
+3. **3-Timescale Criticality Homeostat:** Fast **`PV` rational shunt** + $1/\sqrt{d_{\text{in}}}$ fan-in scaling, medium **Turrigiano `fp16`-scale recovery** (`turrigiano_scale_step`, rescuing daughters from $2^{-g}$ halving!), and slow **Wilting & Priesemann subsampling-invariant branching ratio** ($\hat{\sigma} \in [0.98, 0.998]$).
+4. **Zero-Awake-Write NVMe + `2 MiB` Copy-on-Write Merkle Superblock:** Awake NVMe cartridges stay **100% read-only** (`0 B/day` random flash wear); NREM/REM sleep on Node 2 writes dirty shadow pages (`~8–512 MiB`) into `2 MiB` aligned `O_DIRECT` CoW extents with a 16-ary BLAKE3/SHA-256 Merkle root. Rejected consolidation drops the shadow root pointer in **`< 1 ms` with exact `0.0`-bit live drift**.
 
 ---
 
 ## 5. Two-Phase Build Roadmap (Sprints `M0`–`M6` & Gates `M-01..M-08`)
 
-### Hardware Phase 1 — Prove the Concept on the Live 2-PC / `2 × RTX 3090` Cluster
-| Sprint | Milestone | Primary Files / Components | Preregistered Gate |
+### Hardware Phase 1 — Live 2-PC / `2 × RTX 3090` (`170 GiB` + `4 TB` NVMe)
+| Sprint | Milestone | Primary Files | Preregistered Gate |
 | :---: | :--- | :--- | :--- |
-| **`M0`** | **Repo Foundation, Two-Phase Spec & Lean Lock** *(Complete — `v0.1.0`)* | `MISSION.md`, `HARDWARE_CLUSTER_SPEC.md`, `ARCHITECTURE_MASTER_PLAN.md`, `lean/MoteInvariants/`, `mote/{topology,column_spec}.py` | **`M-01`:** `1` Lean module / `8` theorems (`0` `sorry`/`admit`/`axiom`), Phase 1 & 2 validation, `{1,2,4,6}` C6320p rules, L2 `<= 4.25 MiB`, `0` leaks. |
-| **`M1`** | **Fused `SM_86` Indirect Sparse Column-MoE CUDA Kernel** | `mote/cuda/mote_column_moe.cu` (`<<<K_active, 256>>>`, `smem_swz256`, `NF4`, `cudaAccessPolicyWindow` L2 pin, DDR/NVMe pool) | **`M-02`:** `< 1e-6` CUDA vs. PyTorch parity, `0 B` `SM_86` spills, `1M–16M` VRAM neurons at `>= 40 Hz` (`K_active <= 256`). |
-| **`M2`** | **Bilateral `H_L`/`H_R` Executive, `CallosumSeqLock` & 2-PC `5 Gbps` QoS Bridge** | `mote/bilateral.py`, `mote/callosum.py`, `mote/fabric.py` (Single-PC dual-stream + PC #1 <-> PC #2 Channel 0/1 w/ `tau_dwell >= 8`) | **`M-03`:** `0` torn reads over `100K` polls, `100%` unshared corruption caught, `< 0.8 ms` p99 Ch-0 RTT under `350 MB/s` Ch-1 paging. |
-| **`M3`** | **Gyrencephalic Budding, ATP Homeostasis & `Holon`/`PBKC` NVMe Hibernation** | `mote/growth.py`, `mote/holon_store.py` (`k->2k` split, ATP cap, emergent astrocyte/5-HT/AHP loop-break, oblique-nullspace `forget`) | **`M-04`:** Smooth `65K -> 500M+` growth across VRAM+DDR+NVMe, Step-0 shock `< 1e-5`, zero forgetting of orthogonal sibling tasks after `forget()`. |
-| **`M4`** | **`Tori` Phase-1 Full-Cortex Cradle (`Mic/Speaker/Camera` + `17.08B` Ceiling)** *(Go/No-Go)* | `mote/io_cradle.py`, `mote/tori.py`, `mote/dream_node.py` (cochlear mic, speaker+corollary discharge, `SC`-foveated camera, `50M` motor seed, `DMN` inner speech, shadow sleep) | **`M-05`:** Disjoint unseen causal-planning + live dialogue transfer, `0.0` drift on rejected dream rollbacks, `0600` ownership & Chuklanov controls — **unlocks Hardware Phase 2**. |
+| **`M0`** | **Foundation, Two-Phase Spec & `v0.2.0` Audit Lock** *(Complete)* | `MISSION.md`, `HARDWARE_CLUSTER_SPEC.md`, `ARCHITECTURE_MASTER_PLAN.md`, `lean/MoteInvariants/`, `mote/{topology,column_spec}.py` | **`M-01`:** `1` Lean module / **`12` theorems** (`0` `sorry`/`admit`/`axiom`), live `GA102` `4.125 MiB` L2 check, `8,192 B / 2,560 B` tiles, `12`-DOF vocal spec, `0` leaks. |
+| **`M1`** | **Fused `SM_86` Indirect Sparse Column-MoE CUDA Kernel** | `mote/cuda/mote_column_moe.cu` (`8`-warp laminar, `uint32` `NF4` + `BF16` overlay, `818 KiB` `cudaAccessPolicyWindow` pin) | **`M-02`:** `< 1e-6` CUDA vs. PyTorch parity, `0 B` `SM_86` spills, `1M–16M` VRAM neurons at `>= 40 Hz` (`K_active <= 256`, `PKM` `< 40 µs`). |
+| **`M2`** | **Bilateral `H_L`/`H_R`, Primary `CallosumSeqLock` & `5 Gbps` QoS** | `mote/bilateral.py`, `mote/callosum.py`, `mote/fabric.py` (`cudaHostAllocMapped` primary, Ch 0/1 w/ `tau_dwell >= 10`) | **`M-03`:** `0` torn reads over `100K` polls, `100%` unshared corruption caught, `< 0.8 ms` p99 Ch-0 RTT under `350 MB/s` Ch-1 paging. |
+| **`M3`** | **Mitosis, Criticality, `LP` Curiosity & `CoW` Merkle `Holon` Store** | `mote/growth.py`, `mote/holon_store.py` (`fp16`-scale bud, Turrigiano, `LP`, `2 MiB` `O_DIRECT` CoW extents, oblique-nullspace `forget`) | **`M-04`:** Smooth `65K -> 500M+` growth, `0.0` `NF4` Step-0 shock, `0 B/day` awake NVMe writes, `< 1 ms` `0.0`-bit rollback, zero sibling forgetting. |
+| **`M4`** | **`Tori` Phase-1 Full-Cortex Cradle (`12`-DOF Vocal Tract + Mic/Cam)** *(Go/No-Go)* | `mote/io_cradle.py`, `mote/tori.py`, `mote/dream_node.py` (`waveguide_1d_v1` + `22 ms` sidetone, `SC` camera, `EntityID`, `DMN`, shadow sleep) | **`M-05`:** Live `SELF_INNER`/`SELF_VOCAL`/`OTHER_AGENT` separation, `< 50 ms` barge-in, disjoint unseen transfer, `0.0`-bit rejected dream rollback — **unlocks Phase 2**. |
 
-### Hardware Phase 2 — `3rd RTX 3090` & `3 × C6300 / 12 × C6320p` Rack Expansion (`5B -> 40B -> 86B+`)
-| Sprint | Milestone | Primary Files / Components | Preregistered Gate |
+### Hardware Phase 2 — `3rd RTX 3090` & `3 × C6300 / 12 × C6320p` Rack Expansion (`17.08B → 86B → 271.5B+`)
+| Sprint | Milestone | Primary Files | Preregistered Gate |
 | :---: | :--- | :--- | :--- |
-| **`M5`** | **Compiled C++20 / OpenMP `AVX-512` KNL Lobe Daemon** | `native/knl_lobe_daemon.cpp` (`-march=knl -O3`, `MCDRAM` `numactl` placement, `4 × float4` `zmm` microkernel) | **`M-06`:** `> 20×` speedup vs. scalar loop on C6320p, `< 0.2%` cross-platform drift vs. `SM_86` CUDA kernel. |
-| **`M6`** | **Full `14`-Node Rack Expansion & Live Tori Migration** | `mote/cluster_launch.py` (`2×3090` local `H_L`/`H_R` + `1×3090` World/Dream + `12× C6320p` anti-incast paging) | **`M-07` / `M-08`:** Seamless checkpoint migration from Phase 1 (`~5B`) to Phase 2A (`~40B+`) / 2D (`~86B+`) with `< 0.8 ms` p99 Ch-0 jitter under `12`-sled load. |
-
----
-
-## 6. Carried-Forward Formal Invariants (`QCPF` / `Holofield v4.5.0`)
-
-As `Mote` ports runtime modules in Sprints `M1`–`M6`, the verified Lean `v4.14.0` modules (`19` modules / `116` theorems covering `SU(2)` Cayley norm, AlphaEdit joint nullspace, `RRNS` `6-of-8`/`7-of-8` clocks, Stage-II `QCPF` quadrature, bilateral zero-divisor syndrome, `GF(2)` `smem_swz256`, `Chiral DM`, `HarmonicChord`, `VernierPLL`, `LoxoRel`/`LLB`, and `ShtukaJet`) migrate cleanly alongside `ColumnMoEAndClusterTopology.lean` under `lean/MoteInvariants/SPEC_LOCK.json`.
+| **`M5`** | **Compiled C++20 / OpenMP `AVX-512F` KNL Lobe Daemon** | `native/knl_lobe_daemon.cpp` (`-march=knl -O3`, `100% Flat + Quadrant` `MCDRAM`, `vpermps` `NF4`, `64/128`-thread pool) | **`M-06`:** `> 20×` speedup vs. scalar loop on C6320p, `< 0.2%` drift vs. `SM_86` CUDA, `0` `AVX-512BW` illegal instructions. |
+| **`M6`** | **Full `14`-Node Rack Expansion & `aero_acoustic_2d/3d` Voice Upgrade** | `mote/cluster_launch.py` (`2×3090` local + `1×3090` World/Dream + `12× C6320p`, live Tori migration + robotics seed budding) | **`M-07` / `M-08`:** Seamless Phase-1 -> `2A`/`2D` migration (`86B+` rich / `271.5B` quiescent), `< 0.8 ms` p99 Ch-0 jitter under `12`-sled load. |

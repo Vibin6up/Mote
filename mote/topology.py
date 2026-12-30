@@ -33,7 +33,7 @@ class C6320pSledSpec:
     mcdram_gib: int = 16
     physical_cores: int = 64
     hw_threads: int = 256
-    mcdram_mode: str = "flat"
+    mcdram_mode: str = "flat_quadrant"
 
     def __post_init__(self) -> None:
         if self.dimm_count not in C6320P_SLOT_SEQUENCE:
@@ -41,6 +41,11 @@ class C6320pSledSpec:
                 f"Invalid C6320p DIMM count {self.dimm_count} on chassis {self.chassis_id} "
                 f"sled {self.sled_id}: parallel dual-IMC rules only allow {C6320P_VALID_DIMM_COUNTS} "
                 "(3 and 5 DIMMs are unsupported and fail POST)."
+            )
+        if self.mcdram_mode not in ("flat", "flat_quadrant"):
+            raise ValueError(
+                f"Invalid KNL mcdram_mode {self.mcdram_mode!r}: must be 'flat' or 'flat_quadrant'. "
+                "Hybrid/Cache modes use a 1-way direct-mapped cache that thrashes on 2-DIMM sleds."
             )
         if self.dimm_size_gib <= 0 or self.mcdram_gib <= 0:
             raise ValueError("DIMM and MCDRAM capacities must be positive.")
@@ -71,7 +76,7 @@ class WorkstationNodeSpec:
     gpu_count: int
     gpu_vram_gib_each: int = 24
     gpu_bandwidth_gbs_each: float = 936.0
-    l2_pin_bytes_per_gpu: int = 4_456_448  # 4.25 MiB
+    l2_pin_bytes_per_gpu: int = 4_325_376  # 4.125 MiB GA102 MaxPersistingL2CacheSize (11 x 384 KiB ways)
     nvme_tb: int = 2
 
     @property
@@ -92,7 +97,7 @@ class DualChannelLanQoSSpec:
     channel0_wave_cap_mb_s: float = 35.0
     channel1_dma_cap_mb_s: float = 350.0
     wave_tick_hz: float = 40.0
-    min_thalamic_dwell_ticks: int = 8
+    min_thalamic_dwell_ticks: int = 10  # 10 ticks * 8.75 MB/tick = 87.5 MB (covers 80 MiB burst)
 
     def max_burst_bytes_per_dwell(self) -> int:
         """Maximum single DMA burst (bytes) staying <= channel1_dma_cap_mb_s over tau_dwell ticks."""
