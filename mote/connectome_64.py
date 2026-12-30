@@ -192,10 +192,12 @@ class WhiteMatterConnectome64:
         self.hemisphere_bias_fp16 = self.raw_u8[_OFF_HEMI_BIAS : _OFF_RESERVED].view(torch.float16).view(64)
         self.reserved_meta = self.raw_u8[_OFF_RESERVED : WHITE_MATTER_TOTAL_BYTES]
 
-        # 8-tick circular conduction delay rings (25..200 ms @ 40 Hz)
-        self.delay_ring_ff = torch.zeros((8, 64, 4), dtype=torch.float32, device=self.device)
-        self.delay_ring_fb = torch.zeros((8, 64, 4), dtype=torch.float32, device=self.device)
+        # 9-slot circular conduction delay rings preserve full 1..8 tick history even after write
+        # (delay==8 reads (last_written_tick - 8) % 9 without colliding with the slot just written!).
+        self.delay_ring_ff = torch.zeros((9, 64, 4), dtype=torch.float32, device=self.device)
+        self.delay_ring_fb = torch.zeros((9, 64, 4), dtype=torch.float32, device=self.device)
         self.tick: int = 0
+        self.last_written_tick: int = 0
         self.structural_mask_bool = torch.zeros((64, 64), dtype=torch.bool, device=self.device)
 
         if preserve_existing:
@@ -211,6 +213,7 @@ class WhiteMatterConnectome64:
         self.delay_ring_ff.zero_()
         self.delay_ring_fb.zero_()
         self.tick = 0
+        self.last_written_tick = 0
 
     def initialize_canonical_tracts(self) -> None:
         """Populate biologically grounded sparse directed tracts covering all 64 areas."""
@@ -383,7 +386,8 @@ class WhiteMatterConnectome64:
     def get_delayed_source_ff(self, src_area: int, delay: int) -> Tensor:
         """Read FF_gamma packet emitted by `src_area` exactly `delay` ticks ago (1..8)."""
         d = max(1, min(8, int(delay)))
-        slot = (self.tick - d) % 8
+        ring_len = int(self.delay_ring_ff.shape[0])
+        slot = (self.tick - d) % ring_len
         return self.delay_ring_ff[slot, int(src_area)].clone()
 
     def step_delay_ring(
@@ -396,7 +400,7 @@ class WhiteMatterConnectome64:
         cavity_mix: float = 0.35,
         zero_mask_areas: Sequence[int] = (),
     ) -> Tuple[Tensor, Tensor]:
-        """Advance the 8-tick conduction ring and compute SLN-routed FF_gamma / FB_beta drives."""
+        """Advance the 8-tick conduction ring (read-before-write for true 1..8 tick delays)."""
         ff_in = l23_ff_64x4.detach().to(device=self.device, dtype=torch.float32).reshape(64, 4)
         fb_in = l5_fb_64x4.detach().to(device=self.device, dtype=torch.float32).reshape(64, 4)
         if zero_mask_areas:
@@ -407,18 +411,20 @@ class WhiteMatterConnectome64:
                     ff_in[int(aid)].zero_()
                     fb_in[int(aid)].zero_()
 
-        write_slot = self.tick % 8
-        self.delay_ring_ff[write_slot].copy_(ff_in)
-        self.delay_ring_fb[write_slot].copy_(fb_in)
-
+        # Read (tick - delay) % ring_len BEFORE overwriting slot (tick % ring_len).
+        ring_len = int(self.delay_ring_ff.shape[0])
         w_eff = self.w_tract_fp16.float() * self.myelin_gain_fp16.float()
         sln = self.sln_fp16.float()
         delays = self.delay_ticks_u8.long().clamp(1, 8)
-        read_slots = (self.tick - delays) % 8  # (64, 64)
+        read_slots = (self.tick - delays) % ring_len  # (64, 64)
         src_idx = torch.arange(64, device=self.device).unsqueeze(0).expand(64, 64)
 
         ff_delayed = self.delay_ring_ff[read_slots, src_idx]  # (64, 64, 4)
         fb_delayed = self.delay_ring_fb[read_slots, src_idx]  # (64, 64, 4)
+
+        write_slot = self.tick % ring_len
+        self.delay_ring_ff[write_slot].copy_(ff_in)
+        self.delay_ring_fb[write_slot].copy_(fb_in)
 
         i_ff = (w_eff * sln).unsqueeze(-1).mul(ff_delayed).sum(dim=1)
         g_l1 = self.matrix_l1_gain_fp16.float().unsqueeze(-1)
@@ -431,20 +437,21 @@ class WhiteMatterConnectome64:
             mix = max(0.0, min(1.0, float(cavity_mix)))
             mask_set = {int(a) for a in zero_mask_areas if 0 <= int(a) < 64}
             if not mask_set:
-                areal_cavities[:, 0, :64, :].mul_(1.0 - mix).add_(i_ff.unsqueeze(1) * mix)
-                areal_cavities[:, 1, :32, :].mul_(1.0 - mix).add_(i_fb.unsqueeze(1) * mix)
+                areal_cavities[0, :, :64, :].mul_(1.0 - mix).add_(i_ff.to(areal_cavities.device).unsqueeze(1) * mix)
+                areal_cavities[1, :, :32, :].mul_(1.0 - mix).add_(i_fb.to(areal_cavities.device).unsqueeze(1) * mix)
             else:
                 keep = torch.ones((64,), dtype=torch.bool, device=areal_cavities.device)
                 for aid in mask_set:
                     keep[aid] = False
                 idx = keep.nonzero(as_tuple=False).squeeze(-1)
-                areal_cavities[idx, 0, :64, :] = (
-                    areal_cavities[idx, 0, :64, :] * (1.0 - mix) + i_ff[idx].to(areal_cavities.device).unsqueeze(1) * mix
+                areal_cavities[0, idx, :64, :] = (
+                    areal_cavities[0, idx, :64, :] * (1.0 - mix) + i_ff[idx].to(areal_cavities.device).unsqueeze(1) * mix
                 )
-                areal_cavities[idx, 1, :32, :] = (
-                    areal_cavities[idx, 1, :32, :] * (1.0 - mix) + i_fb[idx].to(areal_cavities.device).unsqueeze(1) * mix
+                areal_cavities[1, idx, :32, :] = (
+                    areal_cavities[1, idx, :32, :] * (1.0 - mix) + i_fb[idx].to(areal_cavities.device).unsqueeze(1) * mix
                 )
 
+        self.last_written_tick = self.tick
         self.tick += 1
         return i_ff, i_fb
 

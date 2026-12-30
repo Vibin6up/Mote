@@ -232,14 +232,14 @@ class AwakePlasticityOverlay:
             raise IndexError(f"awake_slot out of range: max={int(slots.max().item())} >= {self.max_awake}")
         corr = pre_post_corr[valid].float()
 
-        # Accumulate eligibility cleanly (supports duplicate slots in the same batch)
-        elig_fp32 = self.elig_bf16.float()
-        uniq_slots = torch.unique(slots)
-        elig_fp32[uniq_slots] = elig_decay * elig_fp32[uniq_slots]
-        elig_fp32.index_add_(0, slots, corr)
-        self.elig_bf16[uniq_slots] = elig_fp32[uniq_slots].to(torch.bfloat16)
+        # Gather ONLY unique active slots (eliminates upcasting all max_awake BF16 slots!)
+        uniq_slots, inv = torch.unique(slots, return_inverse=True)
+        elig_sub = self.elig_bf16[uniq_slots].float()
+        elig_sub = elig_decay * elig_sub
+        elig_sub.index_add_(0, inv, corr)
+        self.elig_bf16[uniq_slots] = elig_sub.to(torch.bfloat16)
 
-        new_elig = elig_fp32[slots]
+        new_elig = elig_sub[inv]
         if isinstance(mod_gain, Tensor):
             mg = mod_gain[valid].float().view(-1, 1, 1)
         else:
@@ -250,9 +250,9 @@ class AwakePlasticityOverlay:
             gv = float(gate_vip_sst)
 
         delta_upd = (lr * mg * gv) * new_elig
-        dw_fp32 = self.delta_w_bf16.float()
-        dw_fp32.index_add_(0, slots, delta_upd)
-        self.delta_w_bf16[uniq_slots] = dw_fp32[uniq_slots].to(torch.bfloat16)
+        dw_sub = self.delta_w_bf16[uniq_slots].float()
+        dw_sub.index_add_(0, inv, delta_upd)
+        self.delta_w_bf16[uniq_slots] = dw_sub.to(torch.bfloat16)
 
     def three_factor_step_shift_stretch_gated(
         self,
@@ -304,11 +304,14 @@ class AwakePlasticityOverlay:
         stochastic_round: bool = True,
         generator: Optional[torch.Generator] = None,
     ) -> float:
-        """Fold an awake slot's BF16 fast-weight delta back into NF4 with stochastic rounding."""
+        """Fold an awake slot's BF16 fast-weight delta back into NF4 with zero drift when delta == 0."""
         if not (0 <= awake_slot < self.max_awake):
             raise IndexError(f"awake_slot {awake_slot} out of range [0, {self.max_awake}).")
         delta = self.delta_w_bf16[awake_slot].float()
         delta_norm = float(delta.norm().item())
+        if delta_norm <= 1e-12:
+            self.elig_bf16[awake_slot].zero_()
+            return 0.0
         if nullspace_projector is not None:
             delta = nullspace_projector.to(delta.device, dtype=torch.float32) @ delta
         base = unpack_mote_taps_nf4_u32(
@@ -321,8 +324,18 @@ class AwakePlasticityOverlay:
             stochastic_round=stochastic_round,
             generator=generator,
         )
-        packed_c_s[col_id] = new_packed[0]
-        scales_c_8[col_id] = new_scales[0]
+        # Keep untouched warps bit-identical (zero absmax scale shrink or requantization drift).
+        warp_dirty = delta.view(8, 32, 6).abs().amax(dim=(1, 2)) > 1e-12
+        if not bool(warp_dirty.all().item()):
+            old_p = packed_c_s[col_id].view(8, 32)
+            new_p = new_packed[0].view(8, 32)
+            out_p = torch.where(warp_dirty.unsqueeze(1), new_p, old_p).reshape(256)
+            out_s = torch.where(warp_dirty, new_scales[0], scales_c_8[col_id])
+            packed_c_s[col_id] = out_p
+            scales_c_8[col_id] = out_s
+        else:
+            packed_c_s[col_id] = new_packed[0]
+            scales_c_8[col_id] = new_scales[0]
         self.delta_w_bf16[awake_slot].zero_()
         self.elig_bf16[awake_slot].zero_()
         return delta_norm

@@ -191,9 +191,11 @@ class DIVAVocalController:
         self.dof = int(dof)
         gen = torch.Generator(device="cpu").manual_seed(seed)
         self.w_fwd = torch.randn((self.n_bands, self.dof), generator=gen, dtype=torch.float32) * 0.15
-        self.b_fwd = torch.zeros((self.n_bands,), dtype=torch.float32)
+        # Zero-bias Softplus (beta=4) keeps all 24 cochlear bands smoothly differentiable!
+        self.b_fwd = torch.full((self.n_bands,), -0.25, dtype=torch.float32)
         self.w_inv = torch.randn((self.dof, self.n_bands), generator=gen, dtype=torch.float32) * 0.12
         self.b_inv = torch.zeros((self.dof,), dtype=torch.float32)
+        self._softplus_beta: float = 4.0
 
     def plan_articulators(self, target_cochlear_24: Tensor) -> Tensor:
         t = target_cochlear_24.detach().float().reshape(self.n_bands)
@@ -203,7 +205,7 @@ class DIVAVocalController:
         if not g_spk:
             return torch.zeros((self.n_bands,), dtype=torch.float32)
         u = torch.clamp(u_art.detach().float().reshape(self.dof), -1.0, 1.0)
-        return torch.relu(self.w_fwd @ u + self.b_fwd)
+        return torch.nn.functional.softplus(self.w_fwd @ u + self.b_fwd, beta=self._softplus_beta)
 
     def adapt_from_sidetone(
         self,
@@ -214,13 +216,16 @@ class DIVAVocalController:
         lr_fwd: float = 0.12,
         lr_inv: float = 0.08,
     ) -> float:
-        """Adapt forward efference model and feedback-error inverse map from sidetone return."""
+        """Adapt smooth Softplus forward efference model & Jacobian-transpose inverse map."""
         u = torch.clamp(u_art_delayed.detach().float().reshape(self.dof), -1.0, 1.0)
         obs = observed_cochlear_24.detach().float().reshape(self.n_bands)
-        pred = torch.relu(self.w_fwd @ u + self.b_fwd)
+        z = self.w_fwd @ u + self.b_fwd
+        pred = torch.nn.functional.softplus(z, beta=self._softplus_beta)
+        sig_z = torch.sigmoid(self._softplus_beta * z)
         err_fwd = obs - pred
-        mask = (pred > 0.0).float()
-        grad_in = err_fwd * mask
+        # Damped Gauss-Newton scaling on Softplus slope eliminates slow tail convergence
+        gn_scale = sig_z / (sig_z * sig_z + 0.04)
+        grad_in = err_fwd * gn_scale
         denom = 1.0 + float((u * u).sum().item())
         self.w_fwd += (lr_fwd / denom) * torch.outer(grad_in, u)
         self.b_fwd += (lr_fwd / denom) * grad_in
@@ -228,8 +233,10 @@ class DIVAVocalController:
         if target_cochlear_24 is not None:
             tgt = target_cochlear_24.detach().float().reshape(self.n_bands)
             aud_err = tgt - obs
-            u_err = self.w_fwd.T @ aud_err
-            t_denom = 1.0 + float((tgt * tgt).sum().item())
+            jac = (sig_z.unsqueeze(1) * self.w_fwd) * (1.0 - u * u).unsqueeze(0)
+            u_err = jac.T @ aud_err
+            # Normalize by signal energy + small floor so quiet ERB targets still adapt smoothly
+            t_denom = 0.05 + float((tgt * tgt).sum().item())
             self.w_inv += (lr_inv / t_denom) * torch.outer(u_err, tgt)
             self.b_inv += (lr_inv / t_denom) * u_err
 
@@ -242,11 +249,13 @@ class DIVAVocalController:
         g_spk: bool = True,
         speaker_operational: bool = True,
     ) -> Tensor:
-        """Return (n_bands, dof) sensorimotor Jacobian; zero when silent or actuator faulted."""
+        """Return exact (n_bands, dof) Softplus*tanh sensorimotor Jacobian."""
         if not g_spk or not speaker_operational:
             return torch.zeros((self.n_bands, self.dof), dtype=torch.float32)
         u = torch.clamp(u_art.detach().float().reshape(self.dof), -1.0, 1.0)
-        return self.w_fwd * (1.0 - u * u).unsqueeze(0)
+        z = self.w_fwd @ u + self.b_fwd
+        sig_z = torch.sigmoid(self._softplus_beta * z)
+        return (sig_z.unsqueeze(1) * self.w_fwd) * (1.0 - u * u).unsqueeze(0)
 
 
 class Crus12AdaptiveDelayFilter:
@@ -281,7 +290,8 @@ class Crus12AdaptiveDelayFilter:
         den = 0.05 + float((self.cd_ring * self.cd_ring).sum().item())
         self.tap_weights = torch.clamp(self.tap_weights + self.nlms_lr * (num / den), min=0.0, max=1.5)
         wsum = float(self.tap_weights.sum().item())
-        if wsum > 1.5:
+        if wsum > 1.05:
+            # Passive unity-gain cap (never amplifies sidetone by 1.5x!).
             self.tap_weights = self.tap_weights * (1.0 / wsum)
 
 
@@ -326,14 +336,36 @@ class VirtualSidetoneAndCochlearEars:
         self.delay_samples = int(round(self.spec.virtual_sidetone_delay_ms * 1e-3 * self.sample_rate_hz))
         self._sidetone_fifo = torch.zeros((self.delay_samples,), dtype=torch.float32)
 
-        # Precomputed Hann-windowed log-spaced quadrature filterbank (80 Hz .. 7,600 Hz)
-        freqs = torch.logspace(math.log10(80.0), math.log10(7600.0), self.n_bands, dtype=torch.float32)
-        t = torch.arange(self.frame_samples, dtype=torch.float32) / float(self.sample_rate_hz)
-        hann = torch.hann_window(self.frame_samples, dtype=torch.float32)
-        norm = 2.0 / float(hann.sum().item())
-        angles = 2.0 * math.pi * freqs.unsqueeze(1) * t.unsqueeze(0)
-        self._k_cos = norm * hann.unsqueeze(0) * torch.cos(angles)
-        self._k_sin = norm * hann.unsqueeze(0) * torch.sin(angles)
+        # Precomputed overlapping ERB / constant-Q mel-cochlear power filterbank over rfft bins
+        # (80 Hz .. 7,600 Hz, ZERO spectral blind spots between 600-sample FFT bins!).
+        self._hann = torch.hann_window(self.frame_samples, dtype=torch.float32)
+        self._fft_norm = 2.0 / float(self._hann.sum().item())
+        n_bins = self.frame_samples // 2 + 1
+        bin_hz = torch.linspace(0.0, 0.5 * float(self.sample_rate_hz), n_bins, dtype=torch.float32)
+
+        def _hz_to_erb(f_hz: float) -> float:
+            return 21.4 * math.log10(4.37e-3 * f_hz + 1.0)
+
+        def _erb_to_hz(e_val: float) -> float:
+            return (10.0 ** (e_val / 21.4) - 1.0) / 4.37e-3
+
+        e_edges = torch.linspace(_hz_to_erb(80.0), _hz_to_erb(7600.0), self.n_bands + 2, dtype=torch.float64)
+        hz_edges = torch.tensor([_erb_to_hz(float(ev)) for ev in e_edges.tolist()], dtype=torch.float32)
+        erb_fb = torch.zeros((self.n_bands, n_bins), dtype=torch.float32)
+        for m in range(self.n_bands):
+            f_lo, f_c, f_hi = float(hz_edges[m]), float(hz_edges[m + 1]), float(hz_edges[m + 2])
+            up = ((bin_hz - f_lo) / max(1e-3, f_c - f_lo)).clamp(0.0, 1.0)
+            dn = ((f_hi - bin_hz) / max(1e-3, f_hi - f_c)).clamp(0.0, 1.0)
+            tri = torch.minimum(up, dn)
+            # Ensure every band always captures its nearest FFT bin even in tight low-frequency spacing
+            if float(tri.sum().item()) < 1e-6:
+                nearest = int((bin_hz - f_c).abs().argmin().item())
+                tri[nearest] = 1.0
+            else:
+                # Peak-normalized ERB Parseval energy (zero inter-bin blind spots, strong vowel SNR)
+                tri = tri / tri.amax().clamp_min(1e-6)
+            erb_fb[m] = tri
+        self._erb_fb = erb_fb
 
         self.crus_filter = Crus12AdaptiveDelayFilter(n_taps=self.spec.crus1_2_delay_taps, n_bands=self.n_bands)
         self._prev_env = torch.zeros((self.n_bands,), dtype=torch.float32)
@@ -348,11 +380,12 @@ class VirtualSidetoneAndCochlearEars:
         self._proj_voice = torch.randn((self.embed_dim, self.n_bands * 2), generator=gen, dtype=torch.float32)
 
     def cochlear_envelope(self, pcm: Tensor) -> Tensor:
-        """Compute 24-band log-spaced quadrature envelope for one frame."""
+        """Compute 24-band overlapping ERB constant-Q cochlear envelope (zero blind spots)."""
         x = pcm.detach().float().reshape(self.frame_samples)
-        re = self._k_cos @ x
-        im = self._k_sin @ x
-        return torch.sqrt(re * re + im * im + 1e-12)
+        spec = torch.fft.rfft(x * self._hann, n=self.frame_samples)
+        mag2 = (spec.abs() * self._fft_norm) ** 2
+        band_pow = self._erb_fb @ mag2
+        return torch.sqrt(band_pow + 1e-12)
 
     def process_tick(
         self,
@@ -410,7 +443,7 @@ class VirtualSidetoneAndCochlearEars:
                 question = EpistemicQuestion(
                     why_syndrome="vocal_actuator_fault",
                     what_anchor="virtual_sidetone_loop",
-                    where_area=44,
+                    where_area=26,  # canonical vM1_vocal (was legacy 44=LEC!)
                     sigma_bilat=1.0,
                     tick=int(tick),
                 )
@@ -500,27 +533,21 @@ class SCFoveatedCameraEyes:
         self._proj_jac = torch.randn((24, 48), generator=gen, dtype=torch.float32) * 0.25
 
     def _extract_fovea(self, frame_rgb: Tensor, gaze_xy: Tuple[float, float]) -> Tensor:
-        h, w, _ = frame_rgb.shape
+        """Sub-pixel foveal aperture via grid_sample (non-zero gaze Jacobian even at 256x256!)."""
         chw = frame_rgb.permute(2, 0, 1).unsqueeze(0).float()
-        if h >= self.crop_px and w >= self.crop_px:
-            cy = int(round((0.5 + 0.5 * gaze_xy[1]) * (h - 1)))
-            cx = int(round((0.5 + 0.5 * gaze_xy[0]) * (w - 1)))
-            half = self.crop_px // 2
-            y0 = max(0, min(h - self.crop_px, cy - half))
-            x0 = max(0, min(w - self.crop_px, cx - half))
-            crop = chw[:, :, y0 : y0 + self.crop_px, x0 : x0 + self.crop_px]
-        else:
-            # Pad/zoom centered around gaze using affine crop approximation via slice+resize
-            win_h = max(8, h // 2)
-            win_w = max(8, w // 2)
-            cy = int(round((0.5 + 0.5 * gaze_xy[1]) * (h - 1)))
-            cx = int(round((0.5 + 0.5 * gaze_xy[0]) * (w - 1)))
-            y0 = max(0, min(h - win_h, cy - win_h // 2))
-            x0 = max(0, min(w - win_w, cx - win_w // 2))
-            patch = chw[:, :, y0 : y0 + win_h, x0 : x0 + win_w]
-            crop = torch.nn.functional.interpolate(
-                patch, size=(self.crop_px, self.crop_px), mode="bilinear", align_corners=False
-            )
+        fov_scale = 0.55  # 55% foveal zoom aperture leaves continuous pan margin on all frame sizes
+        cx = max(-(1.0 - fov_scale), min(1.0 - fov_scale, float(gaze_xy[0])))
+        cy = max(-(1.0 - fov_scale), min(1.0 - fov_scale, float(gaze_xy[1])))
+        out_sz = max(32, min(self.crop_px, 256))
+        gy = torch.linspace(cy - fov_scale, cy + fov_scale, out_sz, dtype=torch.float32)
+        gx = torch.linspace(cx - fov_scale, cx + fov_scale, out_sz, dtype=torch.float32)
+        grid = torch.stack(
+            [gx.unsqueeze(0).expand(out_sz, out_sz), gy.unsqueeze(1).expand(out_sz, out_sz)],
+            dim=-1,
+        ).unsqueeze(0)
+        crop = torch.nn.functional.grid_sample(
+            chw, grid, mode="bilinear", padding_mode="border", align_corners=True
+        )
         return crop.squeeze(0).permute(1, 2, 0).contiguous()
 
     def _grid48(self, rgb_hwc: Tensor) -> Tensor:

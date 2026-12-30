@@ -52,7 +52,8 @@ def compute_empowerment_bits(
     sign, logdet = torch.linalg.slogdet(eye + gram)
     if float(sign.item()) <= 0.0:
         return 0.0
-    return max(0.0, 0.5 * float(logdet.item()))
+    # Convert nats -> true Shannon bits (1 / ln 2)
+    return max(0.0, (0.5 / math.log(2.0)) * float(logdet.item()))
 
 
 @dataclass
@@ -80,10 +81,14 @@ class InternalMotivatorState:
     competence_frontier_area: List[float] = field(default_factory=lambda: [1.0] * 64)
     sigma_ema_fast_area: List[float] = field(default_factory=lambda: [0.0] * 64)
     sigma_ema_slow_area: List[float] = field(default_factory=lambda: [0.0] * 64)
+    area_seen_mask: int = 0
     last_area_idx: int = -1
 
-    # PKM-bucket sensory habituation (Ulanovsky SSA)
+    # PKM-bucket sensory habituation (Ulanovsky SSA) with elapsed-time dishabituation timestamps
     bucket_habituation: Dict[int, float] = field(default_factory=dict)
+    bucket_last_time_s: Dict[int, float] = field(default_factory=dict)
+    total_elapsed_s: float = 0.0
+    drive_vel_ema: Dict[str, float] = field(default_factory=dict)
 
     # Astrocyte futility (dt-scaled tau ~= 12 s) & neuromodulators
     futility_astro: float = 0.0
@@ -136,9 +141,11 @@ class InternalMotivatorState:
         safe_dt = max(1e-4, float(dt))
         for name, val in cur.items():
             prev = self.prev_drives.get(name, val)
-            deriv = (val - prev) / safe_dt
+            raw_deriv = (val - prev) / safe_dt
+            sm_deriv = 0.8 * self.drive_vel_ema.get(name, 0.0) + 0.2 * raw_deriv
+            self.drive_vel_ema[name] = sm_deriv
             # Bounded lookahead projection for smooth predictive regulation
-            proj = max(0.0, min(1.0, val + max(-0.25, min(0.25, tau_allo_s * deriv))))
+            proj = max(0.0, min(1.0, val + max(-0.25, min(0.25, tau_allo_s * sm_deriv))))
             acc += self.drive_weights.get(name, 1.0) * (proj ** 4)
         self.prev_drives = cur
         return 2.0 * math.sqrt(acc)
@@ -264,6 +271,15 @@ class ToriMotivationalHomeostat:
         alpha_f = 1.0 - math.exp(-safe_dt / self.tau_lp_fast_s)
         alpha_s = 1.0 - math.exp(-safe_dt / self.tau_lp_slow_s)
         e_norm = max(0.0, min(1.0, float(pred_error)))
+        st.total_elapsed_s += safe_dt
+        # Warm-start area EMAs on first visit (prevents tick-1 2.8-hour curiosity lockout!).
+        if ((st.area_seen_mask >> a) & 1) == 0:
+            st.area_seen_mask |= 1 << a
+            st.err_ema_fast_area[a] = e_norm
+            st.err_ema_slow_area[a] = e_norm
+            st.competence_frontier_area[a] = max(e_norm, 0.15)
+            st.sigma_ema_fast_area[a] = max(0.0, float(sigma_bilat))
+            st.sigma_ema_slow_area[a] = max(0.0, float(sigma_bilat))
         e_f = (1.0 - alpha_f) * st.err_ema_fast_area[a] + alpha_f * e_norm
         e_s = (1.0 - alpha_s) * st.err_ema_slow_area[a] + alpha_s * e_norm
         st.err_ema_fast_area[a] = e_f
@@ -305,14 +321,21 @@ class ToriMotivationalHomeostat:
         st.epistemic_coherence_drive = max(0.0, min(1.0, float(sigma_bilat) * 2.0))
         st.last_area_idx = a
 
-        # 5. PKM-bucket sensory habituation (SSA) + dishabituation
+        # 5. PKM-bucket sensory habituation (SSA) + elapsed-time dishabituation (LRU-capped at 4096)
         orient_gain = 1.0
         if bucket_id is not None:
             bid = int(bucket_id)
             h_prev = st.bucket_habituation.get(bid, 0.0)
-            decay_h = math.exp(-safe_dt / self.tau_hab_s)
+            last_t = st.bucket_last_time_s.get(bid, st.total_elapsed_s)
+            elapsed_b = max(safe_dt, st.total_elapsed_s - last_t)
+            decay_h = math.exp(-elapsed_b / self.tau_hab_s)
             h_new = min(1.0, h_prev * decay_h + safe_dt * 0.15)
             st.bucket_habituation[bid] = h_new
+            st.bucket_last_time_s[bid] = st.total_elapsed_s
+            if len(st.bucket_habituation) > 4_096:
+                oldest = min(st.bucket_last_time_s, key=st.bucket_last_time_s.get)  # type: ignore[arg-type]
+                st.bucket_habituation.pop(oldest, None)
+                st.bucket_last_time_s.pop(oldest, None)
             surprise_sig = 1.0 / (1.0 + math.exp(-(e_norm - 0.5) * 6.0))
             orient_gain = max(0.2, min(1.2, (1.0 - 0.8 * h_new) + 0.8 * surprise_sig))
 
@@ -323,7 +346,7 @@ class ToriMotivationalHomeostat:
             st.unanswered_solicitations = 0
             st.social_cooldown_s = max(0.0, st.social_cooldown_s - safe_dt)
             if social_interaction > 0.0 or human_speaking:
-                passive = 0.15 * safe_dt * 40.0 if human_speaking else 0.0
+                passive = 0.04 * safe_dt if human_speaking else 0.0  # ~25 s natural social satiety
                 st.social_affiliation_drive = max(
                     0.0, st.social_affiliation_drive - 0.4 * social_interaction - passive
                 )
@@ -358,7 +381,9 @@ class ToriMotivationalHomeostat:
             st.norepinephrine_ne = min(1.0, st.norepinephrine_ne + 0.20)
 
         # 8. Overwhelm shield: boost PV/SST divisive damping under high sensory*NE*sigma load
-        overwhelm_load = min(1.0, max(0.0, stim_energy) * st.norepinephrine_ne * min(1.0, sigma_bilat * 2.0))
+        # Phasic prediction-error surprise boosts NE arousal so overwhelm protection is reachable live
+        ne_eff = min(1.0, st.norepinephrine_ne + 0.35 * min(1.5, e_norm))
+        overwhelm_load = min(1.0, max(0.0, stim_energy) * ne_eff * min(1.0, sigma_bilat * 2.0))
         pv_boost = (
             min(2.0, (overwhelm_load - self.overwhelm_threshold) * 4.0)
             if overwhelm_load > self.overwhelm_threshold
@@ -393,7 +418,8 @@ class ToriMotivationalHomeostat:
             # Charge lazy skips/collapses for unresolved compatible futures
             debt_rpe = -self.kappa_debt * debt_v
             st.energy_hunger = min(1.0, st.energy_hunger + 0.02 * debt_v * safe_dt * 40.0)
-        elif candidate_probs is not None and st.epistemic_debt_v > debt_v:
+        elif candidate_probs is not None:
+            # Symmetric potential shaping prevents free-energy pumping across alternating states
             debt_rpe = 0.5 * self.kappa_debt * (st.epistemic_debt_v - debt_v)
         st.epistemic_debt_v = debt_v
         rpe = (prev_d - cur_d) + lp_reward + self.alpha_emp * emp_bits + epist_res_rpe + debt_rpe

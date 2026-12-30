@@ -1,0 +1,220 @@
+# Copyright 2026 Michael Rainwater
+# Licensed under the Apache License, Version 2.0
+"""CLI boot entrypoint for Mote (`python3 -m mote hr-daemon` / `python3 -m mote awake`)."""
+
+from __future__ import annotations
+
+import argparse
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import List, Optional
+
+import torch
+
+from mote.brain_checkpoint import BrainCheckpointManager
+from mote.column_spec import MOTE_ACTIVE_BYTES, SensoryVocalCradleSpec, ToriSeedConfig, VocalTractPlantSpec
+from mote.dream_node import ShadowDreamVerifierNode
+from mote.live_devices import PipeWireDuplexAudioAdapter, V4L2CameraAdapter
+from mote.observatory import ToriBrainObservatory
+from mote.phase1_cluster import (
+    Phase1BilateralClusterRunner,
+    Phase1ClusterConfig,
+    RightHemisphereCompanionService,
+)
+from mote.tori import ToriMind
+
+
+def compute_dynamic_pool_motes(
+    *,
+    device: str,
+    reserve_gib: float = 3.5,
+    min_motes: int = 256,
+    max_motes: int = 2_621_440,
+) -> int:
+    """Size hot VRAM Mote column pool dynamically from `torch.cuda.mem_get_info()`."""
+    if not device.startswith("cuda") or not torch.cuda.is_available():
+        return int(min_motes)
+    dev_idx = int(device.split(":")[1]) if ":" in device else 0
+    free_b, _ = torch.cuda.mem_get_info(dev_idx)
+    usable_b = max(0, int(free_b) - int(float(reserve_gib) * (1024 ** 3)))
+    motes = usable_b // MOTE_ACTIVE_BYTES
+    return int(max(min_motes, min(max_motes, motes)))
+
+
+def _resolve_device(arg: str) -> str:
+    if arg == "auto":
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    return str(arg)
+
+
+def _cmd_hr_daemon(args: argparse.Namespace) -> int:
+    dev = _resolve_device(args.device)
+    n_motes = (
+        compute_dynamic_pool_motes(device=dev, reserve_gib=args.vram_reserve_gib)
+        if args.motes == "auto"
+        else max(64, int(args.motes))
+    )
+    cfg = Phase1ClusterConfig(
+        ch0_host_hr=args.bind_ch0,
+        ch1_host_hr=args.bind_ch1,
+        ch0_port=int(args.port0),
+        ch1_port=int(args.port1),
+        link_gbps=float(args.link_gbps),
+    )
+    svc = RightHemisphereCompanionService(cfg, pool_capacity_motes=n_motes, device=dev, persistent_daemon=True)
+    p0, p1 = svc.start_background()
+    print(f"[mote hr-daemon] listening ch0={args.bind_ch0}:{p0} ch1={args.bind_ch1}:{p1} device={dev} motes={n_motes}")
+
+    stop = False
+
+    def _on_sig(_signum: int, _frame: object) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+    try:
+        while not stop:
+            time.sleep(0.25)
+    finally:
+        svc.stop()
+        print(f"[mote hr-daemon] stopped cleanly (ticks_served={svc.ticks_served} sessions={svc.sessions_served})")
+    return 0
+
+
+def _cmd_awake(args: argparse.Namespace) -> int:
+    dev = _resolve_device(args.device)
+    n_motes = (
+        compute_dynamic_pool_motes(device=dev, reserve_gib=args.vram_reserve_gib)
+        if args.motes == "auto"
+        else max(256, int(args.motes))
+    )
+    cfg = ToriSeedConfig(
+        cradle=SensoryVocalCradleSpec(
+            vocal_plant=VocalTractPlantSpec(active_backend="kelly_lochbaum_1d_v2")
+        )
+    )
+    ckpt_dir = Path(args.ckpt_dir) if args.ckpt_dir else None
+    tori = ToriMind(cfg=cfg, pool_capacity_motes=n_motes, device=dev, store_dir=ckpt_dir)
+    tori.assign_canonical_64_areas()
+
+    ckpt_mgr: Optional[BrainCheckpointManager] = None
+    if ckpt_dir is not None:
+        ckpt_mgr = BrainCheckpointManager(ckpt_dir)
+        try:
+            info = ckpt_mgr.load_latest_checkpoint(tori)
+            print(f"[mote awake] resumed checkpoint epoch={info['epoch']} wall_gap_s={info['wall_gap_s']:.1f}")
+        except FileNotFoundError:
+            print("[mote awake] starting fresh neonatal seed (no prior checkpoint)")
+
+    hr_cfg = Phase1ClusterConfig(
+        ch0_host_hr=args.hr_ch0,
+        ch1_host_hr=args.hr_ch1,
+        ch0_port=int(args.port0),
+        ch1_port=int(args.port1),
+        link_gbps=float(args.link_gbps),
+    )
+    runner = Phase1BilateralClusterRunner(tori, hr_cfg)
+    connected = runner.connect_or_fallback()
+    if connected:
+        runner.sync_fano_frame()
+        print(f"[mote awake] connected to H_R companion ({runner.fabric.host}:{hr_cfg.ch0_port})")
+    else:
+        print("[mote awake] single-PC fallback active (H_R companion unreachable)")
+
+    audio = PipeWireDuplexAudioAdapter(mode=args.audio, enable_software_aec=True)
+    cam = V4L2CameraAdapter(mode=args.camera, device_path=args.camera_device)
+    obs = ToriBrainObservatory()
+    dream = ShadowDreamVerifierNode()
+    period_s = 1.0 / max(1.0, float(args.hz))
+    max_ticks = int(args.ticks)
+    stop = False
+
+    def _on_sig(_signum: int, _frame: object) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+    last_summary = None
+    try:
+        t_idx = 0
+        while not stop and (max_ticks <= 0 or t_idx < max_ticks):
+            t0 = time.monotonic()
+            t_idx += 1
+            mic_pcm = audio.read_mic_frame()
+            rgb, _ = cam.read_frame(tick=t_idx)
+            last_summary = runner.step_cluster_tick(
+                aec_mic_pcm=mic_pcm,
+                camera_rgb=rgb if float(rgb.abs().sum().item()) > 0.0 else None,
+                dt=period_s,
+            )
+            audio.write_speaker_frame(last_summary.report.speaker_pcm)
+
+            if last_summary.report.bilateral.neuromod.recommended_mode == "REST_CONSOLIDATE":
+                dream.run_sleep_cycle(tori, replay_episodes=[], blind_probes=[])
+
+            if args.report_every > 0 and (t_idx % int(args.report_every)) == 0:
+                snap = obs.capture_snapshot(tori, last_report=last_summary.report, cluster_runner=runner)
+                print(obs.render_ascii_dashboard(snap))
+
+            elapsed = time.monotonic() - t0
+            if elapsed < period_s:
+                time.sleep(period_s - elapsed)
+    finally:
+        if ckpt_mgr is not None:
+            sb = ckpt_mgr.save_checkpoint(tori, allow_sleep_transition=True)
+            print(f"[mote awake] saved 0600 checkpoint epoch={sb['epoch']} root={sb['merkle_root'][:12]}")
+        audio.close()
+        cam.close()
+        runner.close()
+        tori.close()
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python3 -m mote", description="Mote/Tori Phase-1 runtime CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_hr = sub.add_parser("hr-daemon", help="Run PC #2 H_R companion daemon (fixed ports 29500/29501)")
+    p_hr.add_argument("--bind-ch0", default="0.0.0.0")
+    p_hr.add_argument("--bind-ch1", default="0.0.0.0")
+    p_hr.add_argument("--port0", type=int, default=29_500)
+    p_hr.add_argument("--port1", type=int, default=29_501)
+    p_hr.add_argument("--link-gbps", type=float, default=5.0)
+    p_hr.add_argument("--device", default="auto")
+    p_hr.add_argument("--vram-reserve-gib", type=float, default=3.5)
+    p_hr.add_argument("--motes", default="auto")
+    p_hr.set_defaults(func=_cmd_hr_daemon)
+
+    p_aw = sub.add_parser("awake", help="Run PC #1 Tori awake 40 Hz executive loop")
+    p_aw.add_argument("--hr-ch0", default="10.10.10.2")
+    p_aw.add_argument("--hr-ch1", default="192.168.4.49")
+    p_aw.add_argument("--port0", type=int, default=29_500)
+    p_aw.add_argument("--port1", type=int, default=29_501)
+    p_aw.add_argument("--link-gbps", type=float, default=5.0)
+    p_aw.add_argument("--device", default="auto")
+    p_aw.add_argument("--vram-reserve-gib", type=float, default=3.5)
+    p_aw.add_argument("--motes", default="auto")
+    p_aw.add_argument("--audio", choices=("synthetic", "pipewire"), default="synthetic")
+    p_aw.add_argument("--camera", choices=("synthetic", "v4l2"), default="synthetic")
+    p_aw.add_argument("--camera-device", default="/dev/video0")
+    p_aw.add_argument("--ckpt-dir", default="")
+    p_aw.add_argument("--ticks", type=int, default=0, help="0 runs continuously until SIGINT/SIGTERM")
+    p_aw.add_argument("--hz", type=float, default=40.0)
+    p_aw.add_argument("--report-every", type=int, default=40)
+    p_aw.set_defaults(func=_cmd_awake)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

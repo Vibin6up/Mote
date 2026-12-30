@@ -114,28 +114,30 @@ def compute_area_function_16(u_art_12: Tensor) -> Tuple[List[float], float]:
         elif k <= 10:
             a = oral_base
             if tb_hl > -0.2:
-                bump = tb_strength * 3.8 * math.exp(-((k - tb_center) / 2.2) ** 2)
-                a -= bump
+                # Multiplicative vowel shaping floored at 0.45 cm^2 (never self-occludes /i/ or /u/!).
+                t_scale = math.exp(-tb_strength * 1.45 * math.exp(-((k - tb_center) / 2.0) ** 2))
+                a = max(0.45, a * t_scale)
             else:
                 # Open front/low oral cavity widens front tract for /a/
                 a += 1.6 * (-tb_hl) * (0.4 + 0.6 * ((k - 4) / 6.0))
         elif k <= 13:
             a = oral_base + 0.4 * max(0.0, jaw)
-            # Alveolar constriction driven by tongue tip
+            # Alveolar / postalveolar constriction driven by tongue tip (/t/ at k=12, /sh/ at k=11)
             if tt_c > 0.15:
-                # Full stop above ~0.9, narrow fricative slit around 0.55..0.80
                 if tt_c >= 0.88:
-                    target = 0.02 + 0.02 * (1.0 - tt_c) / 0.12
+                    target = 0.02 + 0.015 * (1.0 - tt_c) / 0.12
+                    center_k = 12.0
                     blend = 1.0
                 else:
-                    target = 0.16 + 0.55 * max(0.0, 0.88 - tt_c)
-                    blend = min(1.0, (tt_c - 0.15) / 0.45)
-                shape = math.exp(-((k - 12.2) / 1.15) ** 2)
+                    target = 0.16 + 0.50 * max(0.0, 0.88 - tt_c)
+                    center_k = 11.0 if tt_c < 0.63 else 12.0
+                    blend = min(1.0, (tt_c - 0.15) / 0.40)
+                shape = math.exp(-((k - center_k) / 1.15) ** 2)
                 a = a * (1.0 - blend * shape) + target * (blend * shape)
         else:
             # Labial orifice: aperture controls stop vs fricative vs open vowel; rounding shrinks slightly
             if lip_ap <= -0.82:
-                target_lip = 0.02 + 0.025 * max(0.0, (lip_ap + 1.0) / 0.18)
+                target_lip = 0.02 + 0.02 * max(0.0, (lip_ap + 1.0) / 0.18)
                 a = target_lip
             elif lip_ap < -0.25:
                 frac = (lip_ap + 0.82) / 0.57
@@ -223,15 +225,15 @@ class KellyLochbaumVocalWaveguide12DOF:
 
     @staticmethod
     def _glottal_lf_sample(phase: float) -> float:
-        """Asymmetric Rosenberg/LF-like glottal flow derivative pulse over phase in [0, 1)."""
+        """Zero-DC asymmetric Rosenberg/LF-like glottal flow derivative pulse over [0, 1)."""
         oq = 0.62
         tp = 0.42
         if phase < tp:
             return math.sin(math.pi * phase / (2.0 * tp)) * 0.65
         if phase < oq:
-            # Steep closing phase excites upper harmonics cleanly
+            # Exact area balance: int_0^tp 0.65*sin(pi*t/(2*tp)) dt == int_tp^oq 1.365*sin(...) dt
             frac = (phase - tp) / (oq - tp)
-            return -1.05 * math.sin(math.pi * frac)
+            return -1.365 * math.sin(math.pi * frac)
         return 0.0
 
     def synthesize_frame(
@@ -241,14 +243,18 @@ class KellyLochbaumVocalWaveguide12DOF:
         g_spk: bool = True,
         lombard_boost: float = 0.0,
     ) -> Tensor:
-        """Render a continuous-phase 24 kHz frame (`frame_samples`, float32). Silent if `not g_spk`."""
+        """Render a continuous-phase 24 kHz causal 1-delay Householder Kelly-Lochbaum frame."""
+        u_tgt = torch.clamp(u_art.detach().float().reshape(12), -1.0, 1.0)
         if not g_spk:
-            # Smoothly decay residual pressure when silent
+            # Passive coarticulation relaxation & pressure decay while silent (no snap clicks!)
+            if self._initialized:
+                self.coart.step(u_tgt, self.tick_dt)
             self._p_oral *= 0.25
             self._burst_amp *= 0.2
+            self._b_oral = [x * 0.2 for x in self._b_oral]
+            self._b_nasal = [x * 0.2 for x in self._b_nasal]
             return torch.zeros((self.frame_samples,), dtype=torch.float32)
 
-        u_tgt = torch.clamp(u_art.detach().float().reshape(12), -1.0, 1.0)
         if not self._initialized:
             self.coart.reset(u_tgt)
             self._initialized = True
@@ -260,14 +266,13 @@ class KellyLochbaumVocalWaveguide12DOF:
         noise_vec = torch.randn((n_samp,), generator=self._noise_gen, dtype=torch.float32).tolist()
         out = [0.0] * n_samp
 
-        f_o = self._f_oral
         b_o = self._b_oral
-        f_n = self._f_nasal
         b_n = self._b_nasal
         nasal_a = self._nasal_areas
         wall = self.WALL_LOSS
         r_g = 0.85
         r_n = -0.80
+        t_n = math.sqrt(max(0.0, 1.0 - r_n * r_n))
 
         phase = self._glottal_phase
         p_oral = self._p_oral
@@ -295,7 +300,7 @@ class KellyLochbaumVocalWaveguide12DOF:
             min_a = min(areas)
             k_min = areas.index(min_a)
 
-            # Precompute orthogonal 2-port reflection/transmission coefficients
+            # Symmetric Householder 2-port coefficients (matches 3-port velum limit at w2 -> 0!)
             rk = [0.0] * (self.N_ORAL - 1)
             tk = [0.0] * (self.N_ORAL - 1)
             for k in range(self.N_ORAL - 1):
@@ -314,18 +319,20 @@ class KellyLochbaumVocalWaveguide12DOF:
                 nrk[k] = r
                 ntk[k] = math.sqrt(max(0.0, 1.0 - r * r))
 
-            # 3-port velum Householder vector w = sqrt(A_i / sum(A))
+            # Continuous 3-port Householder velum junction S = 2 w w^T - I (exact 2-port limit when vc==0)
             va = areas[self.VELUM_ORAL_IDX]
             vb = areas[self.VELUM_ORAL_IDX + 1]
             vc = na0_eff
-            vsum = va + vb + vc
-            inv_s = 1.0 / max(1e-8, vsum)
+            inv_s = 1.0 / max(1e-8, va + vb + vc)
             w0 = math.sqrt(va * inv_s)
             w1 = math.sqrt(vb * inv_s)
             w2 = math.sqrt(vc * inv_s)
 
-            # Lip reflection modulated gently by labial opening
-            r_l = -0.82 - 0.14 * max(0.0, 1.0 - min(1.0, areas[15] / 1.5))
+            # Closed lips (+0.995 rigid reflection, muted transmission) -> open lips (-0.85 acoustic rad)
+            frac_open = max(0.0, (areas[15] - 0.045) / (areas[15] + 0.12))
+            r_l = max(-0.85, min(0.995, 0.995 - 1.845 * frac_open))
+            t_l = math.sqrt(max(0.0, 1.0 - r_l * r_l))
+
             # Plosive occlusion vs velum venting (nasals NEVER charge plosive pressure!)
             is_occluded = (min_a < 0.065) and (a_velum < 0.12)
             if is_occluded:
@@ -333,7 +340,6 @@ class KellyLochbaumVocalWaveguide12DOF:
                 p_oral = p_oral + alpha_p * (p_sub - p_oral)
             else:
                 if prev_min_a < 0.095 and min_a >= 0.095 and p_oral > 0.12:
-                    # Trigger plosive release burst right at constriction site k_min
                     burst_amp = max(burst_amp, min(1.2, 1.35 * p_oral))
                     burst_pos = max(1, min(self.N_ORAL - 2, k_min))
                     p_oral *= 0.25
@@ -341,20 +347,18 @@ class KellyLochbaumVocalWaveguide12DOF:
                     p_oral *= math.exp(-dt_sb / 0.015)
             prev_min_a = min_a
 
-            # Reynolds fricative jet intensity in narrow unoccluded slit
+            # Reynolds fricative jet intensity, shunted cleanly when velum opens (zero /n/ hiss!)
             fric_gain = 0.0
-            if 0.05 <= min_a <= 0.40 and p_sub > 0.12:
-                # Peak near min_a ~= 0.18 cm^2
-                fric_gain = p_sub * 0.42 * math.exp(-((min_a - 0.18) / 0.14) ** 2)
+            velum_shunt = (min_a * min_a + 1e-4) / (min_a * min_a + na0_eff * na0_eff + 1e-4)
+            if 0.05 <= min_a <= 0.40 and p_sub > 0.12 and velum_shunt > 0.25:
+                fric_gain = p_sub * 0.45 * velum_shunt * math.exp(-((min_a - 0.18) / 0.14) ** 2)
                 fric_pos = max(1, min(self.N_ORAL - 1, k_min + 1))
-                # Alveolar /s/ (k_min >= 12) shifts sibilant noise brighter than /sh/ or velar
                 fric_hp = 0.90 if k_min >= 12 else 0.45
             else:
                 fric_pos = 13
                 fric_hp = 0.6
 
-            # Nasal side-branch damping attenuation factor
-            nasal_open = 1.0 if a_velum > 0.02 else 0.0
+            transglottal = max(0.0, p_sub - 0.85 * p_oral)
 
             for _ in range(block_n):
                 ns = noise_vec[s_idx]
@@ -363,81 +367,67 @@ class KellyLochbaumVocalWaveguide12DOF:
                 if phase >= 1.0:
                     phase -= 1.0
 
-                src = p_sub * (voicing * gl + breath * ns * 0.22)
-                # Glottal inlet
-                f_new_0 = src + r_g * b_o[0]
-
-                # 2-port and 3-port internal scattering
-                nf_o = [0.0] * self.N_ORAL
+                # Causal 1-delay-per-section staggered Householder sweep (zero checkerboard decoupling!)
+                src = transglottal * (voicing * gl + breath * ns * 0.22)
+                f_cur = (src + r_g * b_o[0]) * wall
                 nb_o = [0.0] * self.N_ORAL
-                nf_n = [0.0] * self.N_NASAL
                 nb_n = [0.0] * self.N_NASAL
-
-                nf_o[0] = f_new_0 * wall
-                nb_o[self.N_ORAL - 1] = (r_l * f_o[self.N_ORAL - 1]) * wall
+                f_nas_in = 0.0
 
                 for k in range(self.N_ORAL - 1):
-                    fk = f_o[k]
                     bk1 = b_o[k + 1]
-                    if k == self.VELUM_ORAL_IDX and nasal_open > 0.0:
-                        # Passive orthogonal 3-port Householder junction S = 2 w w^T - I
+                    if k == self.VELUM_ORAL_IDX:
                         bn0 = b_n[0]
-                        p_dot = 2.0 * (w0 * fk + w1 * bk1 + w2 * bn0)
-                        nb_o[k] = (p_dot * w0 - fk) * wall
-                        nf_o[k + 1] = (p_dot * w1 - bk1) * wall
-                        nf_n[0] = (p_dot * w2 - bn0) * wall
+                        p_dot = 2.0 * (w0 * f_cur + w1 * bk1 + w2 * bn0)
+                        nb_o[k] = (p_dot * w0 - f_cur) * wall
+                        f_cur = (p_dot * w1 - bk1) * wall
+                        f_nas_in = (p_dot * w2 - bn0) * wall
                     else:
                         r = rk[k]
                         t = tk[k]
-                        nf_o[k + 1] = (t * fk + r * bk1) * wall
-                        nb_o[k] = (-r * fk + t * bk1) * wall
+                        nb_o[k] = (r * f_cur + t * bk1) * wall
+                        f_cur = (t * f_cur - r * bk1) * wall
 
-                # 4-tube nasal side-branch propagation
-                if nasal_open > 0.0:
-                    nb_n[self.N_NASAL - 1] = (r_n * f_n[self.N_NASAL - 1]) * wall
+                    if fric_gain > 0.0 and (k + 1) == fric_pos:
+                        hp_ns = ns - fric_hp * prev_ns
+                        prev_ns = ns
+                        if fric_hp < 0.6:
+                            prev_flp = 0.55 * prev_flp + 0.45 * hp_ns
+                            f_cur += fric_gain * prev_flp
+                        else:
+                            f_cur += fric_gain * hp_ns
+                    if burst_amp > 1e-4 and (k + 1) == burst_pos:
+                        f_cur += burst_amp * (0.65 * (ns - 0.5 * prev_ns) + 0.35)
+                        burst_amp *= 0.965
+
+                nb_o[self.N_ORAL - 1] = (r_l * f_cur) * wall
+                y_lip = t_l * f_cur
+
+                # 4-tube nasal branch (continuous coupling via w2; silent when velum closed)
+                if na0_eff > 1e-6:
+                    fn_cur = f_nas_in
                     for k in range(self.N_NASAL - 1):
                         r = nrk[k]
                         t = ntk[k]
-                        fk = f_n[k]
-                        bk1 = b_n[k + 1]
-                        nf_n[k + 1] = (t * fk + r * bk1) * wall
-                        nb_n[k] = (-r * fk + t * bk1) * wall
+                        bn1 = b_n[k + 1]
+                        nb_n[k] = (r * fn_cur + t * bn1) * wall
+                        fn_cur = (t * fn_cur - r * bn1) * wall
+                    nb_n[self.N_NASAL - 1] = (r_n * fn_cur) * wall
+                    y_nos = t_n * fn_cur
+                else:
+                    y_nos = 0.0
 
-                # Inject turbulent fricative jet noise downstream of constriction
-                if fric_gain > 0.0:
-                    hp_ns = ns - fric_hp * prev_ns
-                    prev_ns = ns
-                    # Slight low-pass smoothing for /sh/ vs bright /s/
-                    if fric_hp < 0.6:
-                        prev_flp = 0.55 * prev_flp + 0.45 * hp_ns
-                        jet = fric_gain * prev_flp
-                    else:
-                        jet = fric_gain * hp_ns
-                    nf_o[fric_pos] += jet
-
-                # Inject plosive transient burst at release
-                if burst_amp > 1e-4:
-                    burst_sig = burst_amp * (0.65 * (ns - 0.5 * prev_ns) + 0.35)
-                    nf_o[burst_pos] += burst_sig
-                    burst_amp *= 0.965
-
-                f_o = nf_o
                 b_o = nb_o
-                f_n = nf_n
                 b_n = nb_n
 
                 # Radiated pressure sum from lips + nostrils + mild radiation high-pass
-                y_lip = (1.0 + r_l) * f_o[self.N_ORAL - 1]
-                y_nos = (1.0 + r_n) * f_n[self.N_NASAL - 1] if nasal_open > 0.0 else 0.0
                 y = y_lip + 1.35 * y_nos
                 y_rad = y - 0.72 * prev_rad
                 prev_rad = y
                 out[s_idx] = 0.68 * math.tanh(y_rad * 1.15)
                 s_idx += 1
 
-        self._f_oral = f_o
         self._b_oral = b_o
-        self._f_nasal = f_n
         self._b_nasal = b_n
         self._glottal_phase = phase
         self._p_oral = p_oral

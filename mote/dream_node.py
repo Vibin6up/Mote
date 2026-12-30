@@ -142,6 +142,10 @@ class SleepCycleReport:
     downscale_factor: float
 
 
+# Dedicated high page_id namespace for dream summary extents (NEVER collides with cold Mote page_id=0!).
+DREAM_SUMMARY_PAGE_ID: int = 1 << 30
+
+
 class ShadowDreamVerifierNode:
     """NREM / phasic-REM shadow consolidator promoting strictly via blind external verification."""
 
@@ -154,6 +158,8 @@ class ShadowDreamVerifierNode:
         cloned._keys = {k: v.clone() for k, v in src._keys.items()}
         cloned._values = {k: v.clone() for k, v in src._values.items()}
         cloned._entities = dict(src._entities)
+        cloned._g_kk = src._g_kk.clone()
+        cloned._g_vk = src._g_vk.clone()
         cloned._matrix = src._matrix.clone()
         return cloned
 
@@ -180,29 +186,27 @@ class ShadowDreamVerifierNode:
 
         gen = torch.Generator(device=tori.device).manual_seed(seed)
 
-        # 3. NREM consolidation: fold non-zero awake BF16 deltas into shadow NF4 w/ stochastic rounding
-        dw_norms = tori.overlay.delta_w_bf16.float().flatten(1).norm(dim=-1)
+        # 3. Vectorized NREM consolidation: ONLY touches awake/dirty slots (zero O(n_motes) .item() loops!)
         awake_slots_t = tori.pool.col_awake_slots
+        valid_cids = ((awake_slots_t >= 0) & (awake_slots_t < tori.overlay.max_awake)).nonzero(as_tuple=False).reshape(-1)
         consolidated_slots = 0
-        for cid in range(tori.pool.n_motes):
-            slot = int(awake_slots_t[cid].item())
-            if slot < 0 or slot >= tori.overlay.max_awake:
-                continue
-            if float(dw_norms[slot].item()) <= 1e-7:
-                continue
-            base = unpack_mote_taps_nf4_u32(shadow_taps[cid : cid + 1], shadow_scales[cid : cid + 1])[0]
-            delta = tori.overlay.delta_w_bf16[slot].float()
-            merged = (base + delta).unsqueeze(0)
-            p_new, s_new = pack_mote_taps_nf4_u32(merged, stochastic_round=True, generator=gen)
-            shadow_taps[cid] = p_new[0]
-            shadow_scales[cid] = s_new[0]
-            consolidated_slots += 1
-
-        # Gentle Turrigiano NREM synaptic downscaling clamped strictly above FP16_MIN_NORMAL
-        shadow_scales = (
-            torch.clamp(shadow_scales.float() * self.downscale_factor, min=FP16_MIN_NORMAL)
-            .to(torch.float16)
-        )
+        if int(valid_cids.numel()) > 0:
+            v_slots = awake_slots_t[valid_cids].long()
+            dw_norms = tori.overlay.delta_w_bf16[v_slots].float().flatten(1).norm(dim=-1)
+            dirty_mask = dw_norms > 1e-7
+            dirty_cids = valid_cids[dirty_mask]
+            dirty_slots = v_slots[dirty_mask]
+            if int(dirty_cids.numel()) > 0:
+                base = unpack_mote_taps_nf4_u32(shadow_taps[dirty_cids], shadow_scales[dirty_cids])
+                delta = tori.overlay.delta_w_bf16[dirty_slots].float()
+                p_new, s_new = pack_mote_taps_nf4_u32(base + delta, stochastic_round=True, generator=gen)
+                shadow_taps[dirty_cids] = p_new
+                shadow_scales[dirty_cids] = s_new
+                consolidated_slots = int(dirty_cids.numel())
+            # Gentle Turrigiano NREM downscaling strictly on active/awake columns (preserves quiescent columns!).
+            shadow_scales[valid_cids] = torch.clamp(
+                shadow_scales[valid_cids].float() * self.downscale_factor, min=FP16_MIN_NORMAL
+            ).to(torch.float16)
 
         # Replay strictly VERIFIED episodes into shadow Holon
         replayed_ok = 0
@@ -255,7 +259,7 @@ class ShadowDreamVerifierNode:
                 shadow_scales[: min(64, shadow_scales.shape[0])].detach().cpu().numpy().tobytes()
                 + shadow_holon._matrix[:8, :8].detach().cpu().numpy().tobytes()
             )
-            tori.store.stage_dirty_extent(page_id=0, raw_payload=header_bytes)
+            tori.store.stage_dirty_extent(page_id=DREAM_SUMMARY_PAGE_ID, raw_payload=header_bytes)
 
             # 5. Independent blind external evaluation
             eval_res = eval_harness.evaluate(

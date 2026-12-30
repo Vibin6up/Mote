@@ -256,6 +256,7 @@ class GyrencephalicGrowthController:
         col_awake_slots: Optional[Tensor] = None,
         overlay: Optional[AwakePlasticityOverlay] = None,
         router: Optional[ProductKeyThalamicRouter] = None,
+        pkm_specializer: Optional[object] = None,
         sentinel_ids: Optional[List[int]] = None,
         max_splits_per_tick: int = 8,
     ) -> GrowthTickReport:
@@ -356,8 +357,25 @@ class GyrencephalicGrowthController:
             omega_pool[child_id].copy_(torch.clamp(p_om * (1.0 + detune), min=lo, max=hi))
 
             if router is not None:
-                gen_k = torch.Generator().manual_seed(10_000 + child_id)
-                router.register_column(child_id, torch.randn(126, generator=gen_k), vram_resident=True)
+                from mote.connectome_64 import CANONICAL_64_AREAS
+
+                parent_area = int(col_area_ids[pid].item()) & 63
+                parent_sub = router._col_subsystem.get(pid, CANONICAL_64_AREAS[parent_area].subsystem)
+                if pkm_specializer is not None and hasattr(pkm_specializer, "on_mitotic_bud") and pid in getattr(pkm_specializer, "keys_126", {}):
+                    pkm_specializer.on_mitotic_bud(pid, child_id, router, subsystem=parent_sub)
+                else:
+                    gen_k = torch.Generator().manual_seed(10_000 + child_id)
+                    router.register_column(child_id, torch.randn(126, generator=gen_k), subsystem=parent_sub, vram_resident=True)
+            if col_awake_slots is not None and overlay is not None:
+                c_slot = -1
+                if self._free_awake_slots:
+                    c_slot = self._free_awake_slots.pop()
+                elif child_id < overlay.max_awake:
+                    c_slot = child_id
+                if 0 <= c_slot < overlay.max_awake:
+                    col_awake_slots[child_id] = c_slot
+                    overlay.delta_w_bf16[c_slot].zero_()
+                    overlay.elig_bf16[c_slot].zero_()
 
             parent.generation += 1
             parent.age_ticks = 0
@@ -405,11 +423,12 @@ class GyrencephalicGrowthController:
         return float((sum_w - parent_w).abs().max().item())
 
     def damped_activity_baseline(self, k_taps: int = 16) -> float:
-        """Compute Euler-binomial tail-damped baseline over recent activity history."""
+        """Compute Euler-binomial tail-damped baseline (newest sample receives highest weight)."""
         if not self._activity_hist:
             return 0.0
         k = min(max(1, int(k_taps)), len(self._activity_hist))
-        w = euler_binomial_tail_weights(k, dtype=torch.float64)
+        # Flip so index -1 (newest sample) receives the largest weight ~1.0 and oldest decays toward 0.
+        w = euler_binomial_tail_weights(k, dtype=torch.float64).flip(0)
         tail = torch.tensor(self._activity_hist[-k:], dtype=torch.float64)
         return float((tail * w).sum().item() / w.sum().clamp_min(1e-12).item())
 

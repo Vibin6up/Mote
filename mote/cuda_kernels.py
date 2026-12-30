@@ -75,21 +75,48 @@ _CACHED_LIB: Optional[ctypes.CDLL] = None
 _CACHED_REPORT: Optional[KernelResourceReport] = None
 
 
+def _find_prebuilt_so(arch: str, expected_so: Path) -> Optional[Path]:
+    """Locate a prebuilt CUDA .so matching the current source hash (or fallback when nvcc absent)."""
+    env_lib = os.environ.get("MOTE_CUDA_LIB")
+    if env_lib:
+        p = Path(env_lib)
+        if p.is_file():
+            return p
+    if expected_so.is_file():
+        return expected_so
+    if shutil.which("nvcc") is None:
+        src_prebuilt = _CU_PATH.parent / f"libmote_{arch}.so"
+        if src_prebuilt.is_file():
+            return src_prebuilt
+        sm_named = _CU_PATH.parent / f"mote_column_moe_{arch}.so"
+        if sm_named.is_file():
+            return sm_named
+        matches = sorted(_BUILD_DIR.glob(f"libmote_{arch}_*.so"))
+        if matches:
+            return matches[-1]
+    return None
+
+
 def build_and_load_sm86_lib(force_rebuild: bool = False) -> tuple[ctypes.CDLL, KernelResourceReport]:
-    """Atomically compile mote_column_moe.cu for the active GPU arch & bind strict 64-bit ABIs."""
+    """Load prebuilt SM_86 .so when present (no nvcc needed), or compile mote_column_moe.cu."""
     global _CACHED_LIB, _CACHED_REPORT
     if _CACHED_LIB is not None and _CACHED_REPORT is not None and not force_rebuild:
         return _CACHED_LIB, _CACHED_REPORT
 
-    _BUILD_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(_BUILD_DIR.parent, 0o700)
-    os.chmod(_BUILD_DIR, 0o700)
     arch = _target_arch()
     src_hash = hashlib.sha256(_CU_PATH.read_bytes()).hexdigest()[:12]
     so_path = _BUILD_DIR / f"libmote_{arch}_{src_hash}.so"
     log_path = _BUILD_DIR / f"libmote_{arch}_{src_hash}.ptxas.log"
 
-    if force_rebuild or not so_path.is_file() or not log_path.is_file():
+    prebuilt = None if force_rebuild else _find_prebuilt_so(arch, so_path)
+    if prebuilt is not None and (prebuilt != so_path or log_path.is_file() or shutil.which("nvcc") is None):
+        chosen_so = prebuilt
+        cand_log = chosen_so.with_suffix(".ptxas.log")
+        ptxas_log = cand_log.read_text(encoding="utf-8") if cand_log.is_file() else ""
+    elif force_rebuild or not so_path.is_file() or not log_path.is_file():
+        _BUILD_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(_BUILD_DIR.parent, 0o700)
+        os.chmod(_BUILD_DIR, 0o700)
         nvcc = _find_nvcc()
         tmp_so = _BUILD_DIR / f".tmp_{os.getpid()}_{so_path.name}"
         tmp_log = _BUILD_DIR / f".tmp_{os.getpid()}_{log_path.name}"
@@ -116,11 +143,13 @@ def build_and_load_sm86_lib(force_rebuild: bool = False) -> tuple[ctypes.CDLL, K
         tmp_log.write_text(ptxas_log, encoding="utf-8")
         os.replace(tmp_so, so_path)
         os.replace(tmp_log, log_path)
+        chosen_so = so_path
     else:
+        chosen_so = so_path
         ptxas_log = log_path.read_text(encoding="utf-8")
 
     stats = parse_ptxas_spills(ptxas_log)
-    lib = ctypes.CDLL(str(so_path))
+    lib = ctypes.CDLL(str(chosen_so))
 
     lib.mote_query_max_persisting_l2.argtypes = [ctypes.c_int]
     lib.mote_query_max_persisting_l2.restype = ctypes.c_int
@@ -159,6 +188,8 @@ def build_and_load_sm86_lib(force_rebuild: bool = False) -> tuple[ctypes.CDLL, K
         ctypes.c_int,     # max_awake
         ctypes.c_int,     # K_active
         ctypes.c_int,     # steps
+        ctypes.c_int,     # ff_stride
+        ctypes.c_int,     # fb_stride
         ctypes.c_float,   # dt
         ctypes.c_float,   # gamma
         ctypes.c_float,   # lambda_anc
@@ -174,7 +205,7 @@ def build_and_load_sm86_lib(force_rebuild: bool = False) -> tuple[ctypes.CDLL, K
     lib.launch_mote_laminar_sparse_step.restype = ctypes.c_int
 
     report = KernelResourceReport(
-        so_path=str(so_path),
+        so_path=str(chosen_so),
         ptxas_log=ptxas_log,
         arch=arch,
         **stats,
@@ -242,6 +273,8 @@ def launch_laminar_sparse_step(
     n_motes: int,
     max_awake: int,
     steps: int = 1,
+    ff_stride: int = 64,
+    fb_stride: int = 32,
     dt: float = 0.025,
     gamma: float = 0.8,
     lambda_anc: float = 0.35,
@@ -281,6 +314,8 @@ def launch_laminar_sparse_step(
             int(max_awake),
             k_active,
             int(steps),
+            int(ff_stride),
+            int(fb_stride),
             ctypes.c_float(dt),
             ctypes.c_float(gamma),
             ctypes.c_float(lambda_anc),

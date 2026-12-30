@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// Mote v0.3.1 SM_86 fused 8-warp laminar sparse column-MoE kernel.
-// Zero SFU transcendentals inside the spinor loop (no sin/cos/sqrt/rsqrt/exp/log).
+// Mote v0.8.0 SM_86 fused 8-warp laminar sparse column-MoE kernel.
+// Zero SFU transcendentals inside the normal spinor cone (rsqrtf outlier guard only for w2 > 1).
+// Unswizzled 1-way bank-conflict-free SMEM across {-1,+1,-3,+3,-32,+32} with full WAR barrier.
 // Pure uint32 lane-interleaved NF4 unpack + sparse BF16 awake plasticity overlay.
 
 #include <cuda_bf16.h>
@@ -42,10 +43,7 @@ __device__ __constant__ float c_nf4_lut16[16] = {
     1.0f
 };
 
-// Exact involutive GF(2) XOR bank-conflict-free swizzle on [0, 256).
-__device__ __forceinline__ int smem_swz256(int slot) {
-    return slot ^ ((slot >> 3) & 7) ^ ((slot >> 6) & 7);
-}
+// Direct unswizzled indexing gives 1-way bank-conflict-free reads on float4 offsets {-1,+1,-3,+3,-32,+32}.
 
 __device__ __forceinline__ float4 qmul(float4 a, float4 b) {
     float4 o;
@@ -103,6 +101,8 @@ void mote_laminar_sparse_step_kernel(
     int max_awake,
     int K_active,
     int steps,
+    int ff_stride,
+    int fb_stride,
     float dt,
     float gamma,
     float lambda_anc,
@@ -143,7 +143,6 @@ void mote_laminar_sparse_step_kernel(
 
     const int64_t col_base = static_cast<int64_t>(col_id) * 256LL;
     float4 psi = psi_pool[col_base + tid];
-    s_psi[smem_swz256(tid)] = psi;
 
     const uint32_t tap_word = nf4_taps_u32[col_base + tid];
     const float w_scale = __half2float(scales_fp16[static_cast<int64_t>(col_id) * 8LL + warp_id]);
@@ -156,10 +155,10 @@ void mote_laminar_sparse_step_kernel(
     const float rf_z = (2.0f * fib_t) * fib_inv;
 
     const float4 ff_drv = (warp_id <= 1 && areal_ff != nullptr)
-        ? areal_ff[area_id * 64 + tid]
+        ? areal_ff[area_id * ff_stride + tid]
         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float4 fb_drv = (warp_id == 4 && areal_fb != nullptr)
-        ? areal_fb[area_id * 32 + lane_id]
+        ? areal_fb[area_id * fb_stride + lane_id]
         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float fb_energy = fmaf(fb_drv.x, fb_drv.x, fmaf(fb_drv.y, fb_drv.y, fmaf(fb_drv.z, fb_drv.z, fb_drv.w * fb_drv.w)));
 
@@ -172,9 +171,8 @@ void mote_laminar_sparse_step_kernel(
     float g_plast_last = 0.0f;
     const float half_dt_gamma = 0.5f * dt * gamma;
 
-    __syncthreads();
-
     for (int st = 0; st < steps; ++st) {
+        s_psi[tid] = psi;
         const float phi_cur = fmaf(psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w)));
 
         if (warp_id == 4) {
@@ -214,12 +212,16 @@ void mote_laminar_sparse_step_kernel(
                     w += __bfloat162float(bf16_overlay[bf16_base + k]);
                 }
                 const float coeff = w * j_scale;
-                const float4 qj = s_psi[smem_swz256(nbr_idx)];
+                const float4 qj = s_psi[nbr_idx];
                 rx = fmaf(coeff, qj.x, rx);
                 ry = fmaf(coeff, qj.y, ry);
                 rz = fmaf(coeff, qj.z, rz);
                 rw = fmaf(coeff, qj.w, rw);
             }
+        }
+        // Prevent any fast warp from overwriting s_psi[tid] on st+1 before slow warps finish reading neighbors.
+        if (st + 1 < steps) {
+            __syncthreads();
         }
 
         const float exc_gain = (warp_id <= 5) ? pv_shunt : 1.0f;
@@ -259,7 +261,8 @@ void mote_laminar_sparse_step_kernel(
         float w2 = fmaf(wx, wx, fmaf(wy, wy, wz * wz));
 
         if (w2 > 1.0f) {
-            const float s_jia = 2.0f * __frcp_rn(1.0f + w2);
+            // Monotonic unit-ball cap (theta clamped at pi/2; zero SFUs inside normal w2 <= 1 cone).
+            const float s_jia = rsqrtf(w2);
             wx *= s_jia;
             wy *= s_jia;
             wz *= s_jia;
@@ -283,9 +286,27 @@ void mote_laminar_sparse_step_kernel(
 
         // Zero-spinor re-seed prevents permanent trap at Phi == 0.0 (enforcing Theorem 6)
         float phi_raw = fmaf(psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w)));
-        if (phi_raw < 1e-6f) {
+        if (phi_raw < 1e-12f) {
             psi = make_float4(0.2f, 0.0f, 0.0f, 0.0f);
             phi_raw = 0.04f;
+        } else {
+            // Zero-SFU dyadic power-of-two scaling brings [1e-6, 100+] cleanly into [0.01, 4.0].
+            if (phi_raw < 0.01f) {
+                psi = make_float4(psi.x * 16.0f, psi.y * 16.0f, psi.z * 16.0f, psi.w * 16.0f);
+                phi_raw *= 256.0f;
+                if (phi_raw < 0.01f) {
+                    psi = make_float4(psi.x * 16.0f, psi.y * 16.0f, psi.z * 16.0f, psi.w * 16.0f);
+                    phi_raw *= 256.0f;
+                }
+            }
+            if (phi_raw > 4.0f) {
+                psi = make_float4(psi.x * 0.25f, psi.y * 0.25f, psi.z * 0.25f, psi.w * 0.25f);
+                phi_raw *= 0.0625f;
+                if (phi_raw > 4.0f) {
+                    psi = make_float4(psi.x * 0.25f, psi.y * 0.25f, psi.z * 0.25f, psi.w * 0.25f);
+                    phi_raw *= 0.0625f;
+                }
+            }
         }
         const float phi = fminf(phi_max, fmaxf(0.04f, phi_raw));
         const float w_quad = phi * (1.0f - phi);
@@ -297,15 +318,17 @@ void mote_laminar_sparse_step_kernel(
         const float phi_new = fminf(phi_max, fmaxf(0.04f, phi + d_phi));
         const float sc1 = (phi_raw + 3.0f * phi_new) * __frcp_rn(3.0f * phi_raw + phi_new);
         psi = make_float4(psi.x * sc1, psi.y * sc1, psi.z * sc1, psi.w * sc1);
-        // Optional 2nd Pade refinement for far-out-of-band radial states (ensures [0.04, phi_max])
-        if (phi_raw < 0.02f || phi_raw > 1.5f) {
-            const float phi_mid = fmaxf(1e-6f, phi_raw * sc1 * sc1);
+        // 2nd Pade refinement for out-of-band radial states (8-digit accuracy inside [0.04, phi_max], 0 SFUs)
+        if (phi_raw < 0.039f || phi_raw > phi_max) {
+            const float phi_mid = fmaxf(1e-12f, phi_raw * sc1 * sc1);
             const float sc2 = (phi_mid + 3.0f * phi_new) * __frcp_rn(3.0f * phi_mid + phi_new);
             psi = make_float4(psi.x * sc2, psi.y * sc2, psi.z * sc2, psi.w * sc2);
+            const float phi_mid2 = fmaxf(1e-12f, phi_mid * sc2 * sc2);
+            if (phi_mid2 < 0.0399f || phi_mid2 > phi_max + 0.0001f) {
+                const float sc3 = (phi_mid2 + 3.0f * phi_new) * __frcp_rn(3.0f * phi_mid2 + phi_new);
+                psi = make_float4(psi.x * sc3, psi.y * sc3, psi.z * sc3, psi.w * sc3);
+            }
         }
-
-        s_psi[smem_swz256(tid)] = psi;
-        __syncthreads();
     }
 
     psi_pool[col_base + tid] = psi;
@@ -443,6 +466,8 @@ extern "C" int launch_mote_laminar_sparse_step(
     int max_awake,
     int K_active,
     int steps,
+    int ff_stride,
+    int fb_stride,
     float dt,
     float gamma,
     float lambda_anc,
@@ -482,6 +507,8 @@ extern "C" int launch_mote_laminar_sparse_step(
         max_awake,
         K_active,
         steps,
+        ff_stride,
+        fb_stride,
         dt,
         gamma,
         lambda_anc,

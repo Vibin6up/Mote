@@ -151,7 +151,12 @@ class ProductKeyThalamicRouter:
         self._col_bucket: Dict[int, int] = {}
         self._col_subsystem: Dict[int, str] = {}
         self._vram_resident: Set[int] = set()
+        self._vram_resident_list: List[int] = []
         self._sub_resident: Dict[str, Set[int]] = {name: set() for name, _ in quotas}
+        self._sub_resident_list: Dict[str, List[int]] = {name: [] for name, _ in quotas}
+        self._rr_global_cursor: int = 0
+        self._rr_sub_cursor: Dict[str, int] = {name: 0 for name, _ in quotas}
+        self._last_top_probs: Optional[Tensor] = None
 
     @property
     def addressable_cells(self) -> int:
@@ -179,67 +184,116 @@ class ProductKeyThalamicRouter:
                 if not lst:
                     self._postings.pop(old_b, None)
             old_sub = self._col_subsystem.get(cid)
-            if old_sub in self._sub_resident:
+            if old_sub in self._sub_resident and cid in self._sub_resident[old_sub]:
                 self._sub_resident[old_sub].discard(cid)
+                sub_l = self._sub_resident_list.get(old_sub)
+                if sub_l and cid in sub_l:
+                    sub_l.remove(cid)
 
-        q = key_126.detach().to(device=self.device, dtype=torch.float16).reshape(3, 42)
-        c0 = int(torch.matmul(self.codebooks[0].float(), q[0].float()).argmax().item())
-        c1 = int(torch.matmul(self.codebooks[1].float(), q[1].float()).argmax().item())
-        c2 = int(torch.matmul(self.codebooks[2].float(), q[2].float()).argmax().item())
-        bucket = (c0 << 20) | (c1 << 10) | c2
+        q = key_126.detach().to(device=self.device, dtype=torch.float32).reshape(3, 42, 1)
+        scores = torch.bmm(self.codebooks.float(), q).squeeze(-1)  # (3, 1024)
+        c0, c1, c2 = scores.argmax(dim=-1).cpu().tolist()
+        bucket = (int(c0) << 20) | (int(c1) << 10) | int(c2)
         self._postings.setdefault(bucket, []).append(cid)
         self._col_bucket[cid] = bucket
         self._col_subsystem[cid] = subsystem
         self._sub_resident.setdefault(subsystem, set())
+        self._sub_resident_list.setdefault(subsystem, [])
+        self._rr_sub_cursor.setdefault(subsystem, 0)
         if vram_resident:
-            self._vram_resident.add(cid)
-            self._sub_resident[subsystem].add(cid)
+            if cid not in self._vram_resident:
+                self._vram_resident.add(cid)
+                self._vram_resident_list.append(cid)
+            if cid not in self._sub_resident[subsystem]:
+                self._sub_resident[subsystem].add(cid)
+                self._sub_resident_list[subsystem].append(cid)
         else:
-            self._vram_resident.discard(cid)
-            self._sub_resident[subsystem].discard(cid)
+            self.set_residency(cid, False)
         return bucket
+
+    def update_column_subsystem(self, col_id: int, new_subsystem: str) -> None:
+        """Re-assign a column's TRN floor-quota subsystem without losing bucket postings."""
+        cid = int(col_id)
+        old_sub = self._col_subsystem.get(cid)
+        if old_sub == new_subsystem:
+            return
+        is_res = cid in self._vram_resident
+        if old_sub is not None and old_sub in self._sub_resident:
+            self._sub_resident[old_sub].discard(cid)
+            sub_l = self._sub_resident_list.get(old_sub)
+            if sub_l and cid in sub_l:
+                sub_l.remove(cid)
+        self._col_subsystem[cid] = new_subsystem
+        self._sub_resident.setdefault(new_subsystem, set())
+        self._sub_resident_list.setdefault(new_subsystem, [])
+        self._rr_sub_cursor.setdefault(new_subsystem, 0)
+        if is_res and cid not in self._sub_resident[new_subsystem]:
+            self._sub_resident[new_subsystem].add(cid)
+            self._sub_resident_list[new_subsystem].append(cid)
+
+    def rebuild_resident_lists(self) -> None:
+        """Rebuild ordered round-robin resident lists after checkpoint restore."""
+        self._vram_resident_list = sorted(self._vram_resident)
+        self._sub_resident_list = {name: [] for name, _ in self.quotas}
+        for cid in self._vram_resident_list:
+            sub = self._col_subsystem.get(cid, "open_association_dmn")
+            self._sub_resident_list.setdefault(sub, []).append(cid)
+            self._rr_sub_cursor.setdefault(sub, 0)
 
     def set_residency(self, col_id: int, vram_resident: bool) -> None:
         cid = int(col_id)
         sub = self._col_subsystem.get(cid)
         if vram_resident:
-            self._vram_resident.add(cid)
+            if cid not in self._vram_resident:
+                self._vram_resident.add(cid)
+                self._vram_resident_list.append(cid)
             if sub is not None:
-                self._sub_resident.setdefault(sub, set()).add(cid)
+                self._sub_resident.setdefault(sub, set())
+                self._sub_resident_list.setdefault(sub, [])
+                if cid not in self._sub_resident[sub]:
+                    self._sub_resident[sub].add(cid)
+                    self._sub_resident_list[sub].append(cid)
         else:
-            self._vram_resident.discard(cid)
+            if cid in self._vram_resident:
+                self._vram_resident.discard(cid)
+                if cid in self._vram_resident_list:
+                    self._vram_resident_list.remove(cid)
             if sub is not None and sub in self._sub_resident:
                 self._sub_resident[sub].discard(cid)
+                sub_l = self._sub_resident_list.get(sub)
+                if sub_l and cid in sub_l:
+                    sub_l.remove(cid)
 
-    def route_query(
+    def _compute_beam_buckets_and_scores(
         self,
         query_126: Tensor,
+        beam: int,
+    ) -> Tuple[List[int], Tensor]:
+        """Single batched bmm + single CPU transfer (zero per-element .item() syncs)."""
+        q = query_126.detach().to(device=self.device, dtype=torch.float32).reshape(3, 42, 1)
+        scores = torch.bmm(self.codebooks.float(), q).squeeze(-1)  # (3, 1024)
+        b_eff = min(int(beam), int(scores.shape[1]))
+        vals, idxs = torch.topk(scores, b_eff, dim=-1)  # (3, B)
+        tot = vals[0][:, None, None] + vals[1][None, :, None] + vals[2][None, None, :]
+        buckets_3d = (
+            (idxs[0][:, None, None] << 20)
+            | (idxs[1][None, :, None] << 10)
+            | idxs[2][None, None, :]
+        )
+        k_top = min(b_eff * b_eff, tot.numel())
+        top_vals, flat_idx = torch.topk(tot.reshape(-1), k_top)
+        b_sel = buckets_3d.reshape(-1)[flat_idx].detach().cpu().tolist()
+        return [int(b) for b in b_sel], top_vals[: min(8, top_vals.numel())].detach().cpu().float()
+
+    def _route_from_beam(
+        self,
+        b_list: List[int],
         *,
-        k_active: int = 256,
-        beam: int = 8,
+        k_active: int,
     ) -> RoutingDecision:
-        """Guarantee reserved TRN floor quotas first, then fill open slots up to k_active."""
-        q = query_126.detach().to(device=self.device, dtype=torch.float16).reshape(3, 42)
-        s0 = torch.matmul(self.codebooks[0].float(), q[0].float())
-        s1 = torch.matmul(self.codebooks[1].float(), q[1].float())
-        s2 = torch.matmul(self.codebooks[2].float(), q[2].float())
-
-        v0, i0 = torch.topk(s0, beam)
-        v1, i1 = torch.topk(s1, beam)
-        v2, i2 = torch.topk(s2, beam)
-
-        tot = v0[:, None, None] + v1[None, :, None] + v2[None, None, :]
-        _, flat_idx = torch.topk(tot.reshape(-1), min(beam * beam, tot.numel()))
-        b_list: List[int] = []
         candidates: List[int] = []
         seen: Set[int] = set()
-        for fidx in flat_idx.tolist():
-            a = fidx // (beam * beam)
-            rem = fidx % (beam * beam)
-            b = rem // beam
-            c = rem % beam
-            bucket = (int(i0[a].item()) << 20) | (int(i1[b].item()) << 10) | int(i2[c].item())
-            b_list.append(bucket)
+        for bucket in b_list:
             for cid in self._postings.get(bucket, ()):
                 if cid not in seen:
                     seen.add(cid)
@@ -276,30 +330,42 @@ class ProductKeyThalamicRouter:
             else:
                 _add_miss(cid)
 
-        # Pass 2: Satisfy any remaining reserved floor quotas from per-subsystem resident sets (O(1) per slot)
+        # Pass 2: Fair round-robin backfill for remaining reserved floor quotas
         for sub, target in floor_targets.items():
             if quota_counts.get(sub, 0) >= target or len(vram_hits) >= k_active:
                 continue
-            for cid in self._sub_resident.get(sub, ()):
-                if quota_counts.get(sub, 0) >= target or len(vram_hits) >= k_active:
-                    break
+            rlist = self._sub_resident_list.get(sub, [])
+            if not rlist:
+                continue
+            n_r = len(rlist)
+            cur = self._rr_sub_cursor.get(sub, 0) % n_r
+            scanned = 0
+            while scanned < n_r and quota_counts.get(sub, 0) < target and len(vram_hits) < k_active:
+                cid = rlist[(cur + scanned) % n_r]
+                scanned += 1
                 if cid not in picked:
                     _add_hit(cid, sub)
+            self._rr_sub_cursor[sub] = (cur + scanned) % n_r
 
-        # Pass 3: Open fill from remaining beam candidates (never wastes threadblocks on hard ceilings!)
+        # Pass 3: Open fill from remaining beam candidates
         for cid in candidates:
             if len(vram_hits) >= k_active:
                 break
             if cid in self._vram_resident and cid not in picked:
                 _add_hit(cid, self._col_subsystem.get(cid, "open_association_dmn"))
 
-        # Pass 4: Final backfill from any resident column if still under k_active
-        if len(vram_hits) < k_active:
-            for cid in self._vram_resident:
-                if len(vram_hits) >= k_active:
-                    break
+        # Pass 4: Fair global round-robin backfill across ALL VRAM-resident columns (zero starvation!)
+        if len(vram_hits) < k_active and self._vram_resident_list:
+            glist = self._vram_resident_list
+            n_g = len(glist)
+            cur_g = self._rr_global_cursor % n_g
+            scanned_g = 0
+            while scanned_g < n_g and len(vram_hits) < k_active:
+                cid = glist[(cur_g + scanned_g) % n_g]
+                scanned_g += 1
                 if cid not in picked:
                     _add_hit(cid, self._col_subsystem.get(cid, "open_association_dmn"))
+            self._rr_global_cursor = (cur_g + scanned_g) % n_g
 
         return RoutingDecision(
             vram_hit_ids=torch.tensor(vram_hits, dtype=torch.int32, device=self.device),
@@ -307,6 +373,17 @@ class ProductKeyThalamicRouter:
             selected_bucket_ids=torch.tensor(b_list, dtype=torch.int64, device=self.device),
             quota_counts=quota_counts,
         )
+
+    def route_query(
+        self,
+        query_126: Tensor,
+        *,
+        k_active: int = 256,
+        beam: int = 8,
+    ) -> RoutingDecision:
+        """Guarantee reserved TRN floor quotas first, then fill open slots up to k_active."""
+        b_list, _ = self._compute_beam_buckets_and_scores(query_126, beam)
+        return self._route_from_beam(b_list, k_active=k_active)
 
     def route_query_with_debt(
         self,
@@ -316,19 +393,15 @@ class ProductKeyThalamicRouter:
         beam: int = 8,
         temp: float = 0.5,
     ) -> Tuple[RoutingDecision, float]:
-        """Route a query and return (RoutingDecision, Astra future-obligation debt V)."""
-        q = query_126.detach().to(device=self.device, dtype=torch.float16).reshape(3, 42)
-        s0 = torch.matmul(self.codebooks[0].float(), q[0].float())
-        s1 = torch.matmul(self.codebooks[1].float(), q[1].float())
-        s2 = torch.matmul(self.codebooks[2].float(), q[2].float())
-        v0, _ = torch.topk(s0, min(beam, s0.numel()))
-        v1, _ = torch.topk(s1, min(beam, s1.numel()))
-        v2, _ = torch.topk(s2, min(beam, s2.numel()))
-        tot = (v0[:, None, None] + v1[None, :, None] + v2[None, None, :]).reshape(-1)
-        top_scores, _ = torch.topk(tot, min(8, tot.numel()))
-        probs = torch.softmax(top_scores / max(1e-4, float(temp)), dim=0)
+        """Single-matmul routing + zero-SFU squared-margin Born Astra epistemic debt V."""
+        b_list, top_scores = self._compute_beam_buckets_and_scores(query_126, beam)
+        # Zero-SFU algebraic Born distribution (replaces exp softmax SFU)
+        s_shift = (top_scores - top_scores.min()) / max(1e-4, float(temp))
+        weights = (s_shift + 1e-3) * (s_shift + 1e-3)
+        probs = weights / weights.sum().clamp_min(1e-12)
+        self._last_top_probs = probs
         debt_v = compute_astra_future_obligation_debt(probs)
-        return self.route_query(query_126, k_active=k_active, beam=beam), debt_v
+        return self._route_from_beam(b_list, k_active=k_active), debt_v
 
 
 def deflate_mote_to_quiescent_2560b(

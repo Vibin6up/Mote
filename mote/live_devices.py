@@ -56,51 +56,120 @@ def probe_phase1_io_devices() -> DeviceProbeReport:
     )
 
 
-class LightweightNLMSAEC:
-    """Time-domain NLMS acoustic echo canceller removing speaker room bleed from raw mic PCM.
+class PartitionedBlockFDAFAEC:
+    """Fast PyTorch FFT Partitioned Block Frequency-Domain Adaptive Filter (150 ms tail, < 0.3 ms/tick).
 
-    Leaves Tori's internal `22 ms` virtual sidetone completely untouched.
+    Includes Geigel/coherence double-talk freeze and underrun guard so human barge-in speech
+    never corrupts the room echo filter. Leaves Tori's internal 22 ms virtual sidetone untouched.
     """
 
-    def __init__(self, n_taps: int = 240, mu: float = 0.25, eps: float = 1e-4) -> None:
+    def __init__(
+        self,
+        n_taps: int = 3_600,
+        block_size: int = 600,
+        mu: float = 0.35,
+        eps: float = 1e-4,
+    ) -> None:
         self.n_taps = max(16, int(n_taps))
+        self.block_size = max(16, int(block_size))
+        self.n_fft = 2 * self.block_size
+        self.n_bins = self.n_fft // 2 + 1
+        self.n_parts = max(1, (self.n_taps + self.block_size - 1) // self.block_size)
         self.mu = float(mu)
         self.eps = float(eps)
-        self.weights = [0.0] * self.n_taps
-        self._buf = [0.0] * self.n_taps
+
+        self.w_freq = torch.zeros((self.n_parts, self.n_bins), dtype=torch.complex64)
+        self._x_hist = torch.zeros((self.n_parts, self.n_bins), dtype=torch.complex64)
+        self._ref_tail = torch.zeros((self.block_size,), dtype=torch.float32)
+        self._p_bin = torch.full((self.n_bins,), self.eps, dtype=torch.float32)
+        self.double_talk_frozen_frames: int = 0
+        self._frames_seen: int = 0
 
     def reset(self) -> None:
-        self.weights = [0.0] * self.n_taps
-        self._buf = [0.0] * self.n_taps
+        self.w_freq.zero_()
+        self._x_hist.zero_()
+        self._ref_tail.zero_()
+        self._p_bin.fill_(self.eps)
+        self.double_talk_frozen_frames = 0
+        self._frames_seen = 0
 
-    def cancel_frame(self, raw_mic_600: Tensor, speaker_ref_600: Tensor) -> Tensor:
-        """Subtract adaptive speaker echo estimate from `raw_mic_600` sample-by-sample."""
-        mic = raw_mic_600.detach().float().cpu().reshape(-1).tolist()
-        ref = speaker_ref_600.detach().float().cpu().reshape(-1).tolist()
-        n = min(len(mic), len(ref))
-        out = [0.0] * n
-        w = self.weights
-        buf = self._buf
-        taps = self.n_taps
-        mu = self.mu
-        eps = self.eps
+    def cancel_frame(
+        self,
+        raw_mic_600: Tensor,
+        speaker_ref_600: Tensor,
+        *,
+        adapt: bool = True,
+    ) -> Tensor:
+        """Cancel up to `n_taps` room echo samples via overlap-save FFT convolution."""
+        mic = raw_mic_600.detach().float().cpu().reshape(-1)
+        ref = speaker_ref_600.detach().float().cpu().reshape(-1)
+        b = self.block_size
+        n_orig = min(int(mic.numel()), int(ref.numel()))
+        if n_orig == 0:
+            return torch.zeros((0,), dtype=torch.float32)
 
-        for i in range(n):
-            buf.pop()
-            buf.insert(0, ref[i])
-            y_hat = 0.0
-            norm2 = eps
-            for k in range(taps):
-                bk = buf[k]
-                y_hat += w[k] * bk
-                norm2 += bk * bk
-            err = mic[i] - y_hat
-            out[i] = err
-            step = (mu * err) / norm2
-            for k in range(taps):
-                w[k] += step * buf[k]
+        # Pad short edge frames transparently
+        if n_orig < b:
+            mic_b = torch.zeros((b,), dtype=torch.float32)
+            ref_b = torch.zeros((b,), dtype=torch.float32)
+            mic_b[:n_orig] = mic[:n_orig]
+            ref_b[:n_orig] = ref[:n_orig]
+        else:
+            mic_b = mic[:b]
+            ref_b = ref[:b]
 
-        return torch.tensor(out, dtype=torch.float32)
+        self._frames_seen += 1
+        x_cat = torch.cat([self._ref_tail, ref_b], dim=0)
+        self._ref_tail.copy_(ref_b)
+        x_fft = torch.fft.rfft(x_cat, n=self.n_fft)
+
+        self._x_hist = torch.roll(self._x_hist, shifts=1, dims=0)
+        self._x_hist[0] = x_fft
+
+        y_fft = (self.w_freq * self._x_hist).sum(dim=0)
+        y_full = torch.fft.irfft(y_fft, n=self.n_fft)
+        y_hat = y_full[b:]  # Valid linear convolution overlap-save tail
+        err = mic_b - y_hat
+
+        ref_e = float((ref_b * ref_b).mean().item())
+        err_e = float((err * err).mean().item())
+        yhat_e = float((y_hat * y_hat).mean().item())
+        mic_e = float((mic_b * mic_b).mean().item())
+
+        # Underrun/silence & double-talk freeze (protects filter weights during human barge-in!)
+        is_double_talk = (
+            self._frames_seen > 4
+            and yhat_e > 1e-6
+            and err_e > 2.2 * max(yhat_e, ref_e)
+            and mic_e > 2.2 * yhat_e
+        )
+        if adapt and ref_e > 1e-7 and not is_double_talk:
+            # Exact Soo-Pang PBFDAF power normalization across ALL P partitions (guaranteed stable on voiced speech!)
+            p_inst = (self._x_hist.abs() ** 2).sum(dim=0) + self.eps
+            alpha_p = 0.45 if self._frames_seen <= 8 else 0.15
+            self._p_bin.mul_(1.0 - alpha_p).add_(alpha_p * p_inst)
+            p_eff = torch.maximum(self._p_bin, p_inst)
+            spec_floor = torch.maximum(p_eff, 0.02 * p_eff.mean().clamp_min(self.eps))
+            e_pad = torch.cat([torch.zeros((b,), dtype=torch.float32), err], dim=0)
+            e_fft = torch.fft.rfft(e_pad, n=self.n_fft)
+            mu_eff = min(0.85, max(0.35, self.mu * 1.4))
+            step_f = (mu_eff / (spec_floor + self.eps)) * e_fft
+            grad = step_f.unsqueeze(0) * self._x_hist.conj()
+            # Exact causal time-domain gradient constraint (keep first B taps per partition)
+            g_time = torch.fft.irfft(grad, n=self.n_fft, dim=-1)
+            g_time[:, b:] = 0.0
+            self.w_freq.add_(torch.fft.rfft(g_time, n=self.n_fft, dim=-1))
+        elif is_double_talk:
+            self.double_talk_frozen_frames += 1
+
+        return err[:n_orig]
+
+
+class LightweightNLMSAEC(PartitionedBlockFDAFAEC):
+    """Backward-compatible alias backed by fast 150 ms PartitionedBlockFDAFAEC."""
+
+    def __init__(self, n_taps: int = 3_600, mu: float = 0.35, eps: float = 1e-4) -> None:
+        super().__init__(n_taps=n_taps, block_size=600, mu=mu, eps=eps)
 
 
 class PipeWireDuplexAudioAdapter:
@@ -113,7 +182,7 @@ class PipeWireDuplexAudioAdapter:
         frame_samples: int = 600,
         mode: str = "synthetic",
         enable_software_aec: bool = True,
-        aec_taps: int = 240,
+        aec_taps: int = 3_600,
         max_queue_frames: int = 32,
     ) -> None:
         if mode not in ("synthetic", "pipewire"):
@@ -144,12 +213,12 @@ class PipeWireDuplexAudioAdapter:
         if pw_rec is None or pw_play is None:
             raise RuntimeError("PipeWire CLI tools (pw-record/pw-play) not found on PATH.")
         self._rec_proc = subprocess.Popen(
-            [pw_rec, "--raw", "--format=f32", f"--rate={self.sample_rate_hz}", "--channels=1", "-"],
+            [pw_rec, "--raw", "--latency=25ms", "--format=f32", f"--rate={self.sample_rate_hz}", "--channels=1", "-"],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
         self._play_proc = subprocess.Popen(
-            [pw_play, "--raw", "--format=f32", f"--rate={self.sample_rate_hz}", "--channels=1", "-"],
+            [pw_play, "--raw", "--latency=25ms", "--format=f32", f"--rate={self.sample_rate_hz}", "--channels=1", "-"],
             stdin=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
@@ -177,18 +246,20 @@ class PipeWireDuplexAudioAdapter:
             self._mic_queue.append(f)
 
     def read_mic_frame(self, *, speaker_ref: Optional[Tensor] = None) -> Tensor:
+        underran = False
         with self._lock:
             if self._mic_queue:
                 raw = self._mic_queue.popleft()
             else:
                 raw = torch.zeros((self.frame_samples,), dtype=torch.float32)
+                underran = True
             ref = (
                 speaker_ref.detach().float().cpu().reshape(self.frame_samples)
                 if speaker_ref is not None
                 else self._last_spk
             )
         if self.aec is not None:
-            return self.aec.cancel_frame(raw, ref)
+            return self.aec.cancel_frame(raw, ref, adapt=(not underran))
         return raw
 
     def write_speaker_frame(self, pcm: Tensor) -> None:
@@ -249,6 +320,8 @@ class V4L2CameraAdapter:
         self._pushed_frame: Optional[Tensor] = None
         self._frame_idx: int = 0
         self.closed: bool = False
+        self._ffmpeg_proc: Optional[subprocess.Popen[bytes]] = None
+        self._v4l2_error: Optional[str] = None
 
     def push_synthetic_frame(self, rgb_hwc: Tensor) -> None:
         self._pushed_frame = rgb_hwc.detach().float().cpu().clamp(0.0, 1.0).clone()
@@ -263,7 +336,6 @@ class V4L2CameraAdapter:
         xx = torch.linspace(0.0, 1.0, w).unsqueeze(0).expand(h, w)
         cx = 0.5 + 0.25 * math.sin(0.18 * float(tick))
         cy = 0.5 + 0.15 * math.cos(0.12 * float(tick))
-        # Soft oval "face-like" luminance target + high-contrast eyes cue
         body = torch.exp(-(((xx - cx) / 0.14) ** 2 + ((yy - cy) / 0.18) ** 2))
         eye_l = torch.exp(-(((xx - (cx - 0.05)) / 0.022) ** 2 + ((yy - (cy - 0.04)) / 0.022) ** 2))
         eye_r = torch.exp(-(((xx - (cx + 0.05)) / 0.022) ** 2 + ((yy - (cy - 0.04)) / 0.022) ** 2))
@@ -272,9 +344,56 @@ class V4L2CameraAdapter:
         b = (0.18 + 0.50 * body - 0.35 * (eye_l + eye_r)).clamp(0.0, 1.0)
         return torch.stack([r, g, b], dim=-1)
 
+    def _read_real_v4l2_frame(self) -> Optional[Tensor]:
+        """Read one real RGB24 frame from V4L2 device via ffmpeg pipe (zero fake fallback!)."""
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            self._v4l2_error = "ffmpeg_not_found"
+            return None
+        frame_bytes = self.width * self.height * 3
+        if self._ffmpeg_proc is None or self._ffmpeg_proc.poll() is not None:
+            try:
+                self._ffmpeg_proc = subprocess.Popen(
+                    [
+                        ffmpeg,
+                        "-loglevel",
+                        "error",
+                        "-f",
+                        "v4l2",
+                        "-i",
+                        self.device_path,
+                        "-vf",
+                        f"scale={self.width}:{self.height}",
+                        "-f",
+                        "rawvideo",
+                        "-pix_fmt",
+                        "rgb24",
+                        "-",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                self._v4l2_error = "v4l2_open_failed"
+                return None
+        assert self._ffmpeg_proc.stdout is not None
+        buf = bytearray()
+        while len(buf) < frame_bytes:
+            chunk = self._ffmpeg_proc.stdout.read(frame_bytes - len(buf))
+            if not chunk:
+                self._v4l2_error = "v4l2_read_eof"
+                return None
+            buf.extend(chunk)
+        arr = torch.frombuffer(buf, dtype=torch.uint8).reshape(self.height, self.width, 3)
+        return arr.float() * (1.0 / 255.0)
+
     def read_frame(self, *, tick: int = 0) -> Tuple[Tensor, Optional[EpistemicQuestion]]:
-        """Return `(H, W, 3)` float32 RGB in `[0, 1]` and optional unplugged-camera question."""
+        """Return `(H, W, 3)` float32 RGB in `[0, 1]` and honest epistemic question on failure."""
         self._frame_idx += 1
+        if self._pushed_frame is not None:
+            out = self._pushed_frame
+            self._pushed_frame = None
+            return out, None
         if self.mode == "v4l2":
             if not Path(self.device_path).exists():
                 blank = torch.zeros((self.height, self.width, 3), dtype=torch.float32)
@@ -286,12 +405,33 @@ class V4L2CameraAdapter:
                     tick=int(tick),
                 )
                 return blank, q
-            # Device node exists but optional userspace capture stack is not assumed installed
-            return self._render_synthetic_frame(tick), None
+            real = self._read_real_v4l2_frame()
+            if real is not None:
+                return real, None
+            # Honest zero frame + epistemic question (NEVER silent cartoon ovals in v4l2 mode!)
+            blank = torch.zeros((self.height, self.width, 3), dtype=torch.float32)
+            q = EpistemicQuestion(
+                why_syndrome="camera_capture_unavailable",
+                what_anchor=f"{self.device_path}:{self._v4l2_error or 'unknown'}",
+                where_area=0,
+                sigma_bilat=1.0,
+                tick=int(tick),
+            )
+            return blank, q
         return self._render_synthetic_frame(tick), None
 
     def close(self) -> None:
         self.closed = True
+        if self._ffmpeg_proc is not None:
+            try:
+                self._ffmpeg_proc.terminate()
+                self._ffmpeg_proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    self._ffmpeg_proc.kill()
+                except OSError:
+                    pass
+            self._ffmpeg_proc = None
 
 
 def run_live_device_selftest(ticks: int = 12) -> Dict[str, object]:

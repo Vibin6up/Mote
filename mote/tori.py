@@ -25,7 +25,13 @@ from mote.bilateral import (
 from mote.callosum import EpistemicQuestion
 from mote.column_engine import AreaPhasePortraitSwitch, SparseMoteColumnPool, Tier0ControlPlane
 from mote.column_spec import BRAIN_SUBSYSTEM_ARCHITECTURE, ToriSeedConfig
-from mote.connectome_64 import CANONICAL_64_AREAS, WhiteMatterConnectome64
+from mote.connectome_64 import AREA_INDEX_BY_NAME, CANONICAL_64_AREAS, WhiteMatterConnectome64
+from mote.cortical_plasticity import (
+    CorticalPredictiveDictionarySuite,
+    InterArealTractPlasticity,
+    PostMitosisPKMSpecializer,
+    compute_signal_shift_stretch,
+)
 from mote.growth import GyrencephalicGrowthController
 from mote.holon_store import CoWMerkleCartridgeStore, EntityHolonRegistry, ObliqueNullspaceHolon
 from mote.io_cradle import (
@@ -41,10 +47,16 @@ from mote.io_cradle import (
 from mote.nf4 import AwakePlasticityOverlay
 from mote.pkm_router import ProductKeyThalamicRouter
 
-VOCAL_AREA_ID = 44  # Broca / DIVA cortical area controlled by STN vocal brake
-A1_AREA_ID = 41
-V1_AREA_ID = 17
-DMN_AREA_ID = 10
+# Canonical `connectome_64.py` area indices (eliminating all legacy M4 Brodmann collisions!).
+V1_AREA_ID = AREA_INDEX_BY_NAME["V1_foveal"]       # 0
+V1_PERIPH_AREA_ID = AREA_INDEX_BY_NAME["V1_periph"]  # 1
+A1_AREA_ID = AREA_INDEX_BY_NAME["A1"]              # 12
+VOCAL_AREA_ID = AREA_INDEX_BY_NAME["BA44_Broca"]   # 23
+VM1_VOCAL_AREA_ID = AREA_INDEX_BY_NAME["vM1_vocal"]  # 26
+DMN_AREA_ID = AREA_INDEX_BY_NAME["PCC_dmn"]        # 39
+HPC_CA1_AREA_ID = AREA_INDEX_BY_NAME["CA1_btsp"]   # 48
+STRIATUM_D1_AREA_ID = AREA_INDEX_BY_NAME["Striatum_D1"]  # 50
+MOTOR_SEED_ID = AREA_INDEX_BY_NAME["M1_S1_body_seed"]    # 28
 
 
 def _to_slot_spinor_512x4(item: Tensor) -> Tensor:
@@ -165,30 +177,31 @@ class GODIVACompetitiveQueue:
 class PagingSafeBTSPRing:
     """128-tick (3.2 s @ 40 Hz) eligibility ring backed directly by pinned L2 `btsp_ring` (128 KiB).
 
-    Packs `(col_id[20], tap_sign_mask[6], mag_u6[6])` into each `int32` slot so delayed
-    third-factor instructive signals credit eligible Motes even after hibernation/page-out.
+    Uses int64 slots `(128, 128)` exact = 131,072 B, packing full 40-bit `col_id` (up to 1.09T
+    Motes — fixes 20-bit truncation past 1,048,575!), 6-bit `tap_sign_mask`, and 8-bit `mag_u8`.
     """
+
+    MAX_ENTRIES_PER_TICK: int = 128
 
     def __init__(self, tier0_ring_128x1024: Tensor) -> None:
         if tuple(tier0_ring_128x1024.shape) != (128, 1024):
             raise ValueError(f"Expected (128, 1024) Tier-0 BTSP ring, got {tuple(tier0_ring_128x1024.shape)}.")
         self.ring_u8 = tier0_ring_128x1024
-        self.ring_i32 = tier0_ring_128x1024.view(torch.int32).view(128, 256)
-        self.ring_i32.fill_(-1)
+        self.ring_i64 = tier0_ring_128x1024.view(torch.int64).view(128, 128)
+        self.ring_i64.fill_(-1)
 
     @staticmethod
-    def _pack_entry(col_id: int, tap_sign_mask: int, mag_u6: int) -> int:
-        val = (int(col_id) & 0xFFFFF) | ((int(tap_sign_mask) & 0x3F) << 20) | ((int(mag_u6) & 0x3F) << 26)
-        # Store as signed int32 safely
-        return val - 0x100000000 if val >= 0x80000000 else val
+    def _pack_entry(col_id: int, tap_sign_mask: int, mag_u8: int) -> int:
+        # Bit 63 stays 0 for all valid entries so -1 is a collision-free empty sentinel.
+        return (int(col_id) & 0xFFFFFFFFFF) | ((int(tap_sign_mask) & 0x3F) << 40) | ((int(mag_u8) & 0xFF) << 46)
 
     @staticmethod
-    def _unpack_entry(raw_i32: int) -> Tuple[int, int, int]:
-        u = int(raw_i32) & 0xFFFFFFFF
-        col_id = u & 0xFFFFF
-        sign_mask = (u >> 20) & 0x3F
-        mag_u6 = (u >> 26) & 0x3F
-        return col_id, sign_mask, mag_u6
+    def _unpack_entry(raw_i64: int) -> Tuple[int, int, int]:
+        u = int(raw_i64)
+        col_id = u & 0xFFFFFFFFFF
+        sign_mask = (u >> 40) & 0x3F
+        mag_u8 = (u >> 46) & 0xFF
+        return col_id, sign_mask, mag_u8
 
     def record_tick(
         self,
@@ -198,18 +211,32 @@ class PagingSafeBTSPRing:
         mags: Optional[Tensor] = None,
     ) -> None:
         row = int(tick) % 128
-        self.ring_i32[row].fill_(-1)
-        k = min(256, int(active_ids.numel()))
-        ids_cpu = active_ids.detach().cpu().tolist()
+        self.ring_i64[row].fill_(-1)
+        n = int(active_ids.numel())
+        if n == 0:
+            return
+        ids_cpu = active_ids.detach().cpu().reshape(-1)
+        mags_cpu = mags.detach().float().cpu().reshape(-1) if mags is not None else None
+        signs_cpu = tap_signs_mask.detach().cpu().reshape(-1) if tap_signs_mask is not None else None
+        if n > self.MAX_ENTRIES_PER_TICK:
+            if mags_cpu is not None:
+                sel = torch.topk(mags_cpu, self.MAX_ENTRIES_PER_TICK).indices.tolist()
+            else:
+                sel = list(range(self.MAX_ENTRIES_PER_TICK))
+        else:
+            sel = list(range(n))
+
         packed = []
-        for idx in range(k):
-            cid = int(ids_cpu[idx])
-            sm = int(tap_signs_mask[idx].item()) & 0x3F if tap_signs_mask is not None else 0x3F
-            mag_f = float(mags[idx].item()) if mags is not None else 0.5
-            mag_q = max(1, min(63, int(round(max(0.0, min(1.0, mag_f)) * 63.0))))
+        for idx in sel:
+            cid = int(ids_cpu[idx].item())
+            sm = int(signs_cpu[idx].item()) & 0x3F if signs_cpu is not None else 0x3F
+            mag_f = float(mags_cpu[idx].item()) if mags_cpu is not None else 0.5
+            mag_q = max(1, min(255, int(round(max(0.0, min(1.0, mag_f)) * 255.0))))
             packed.append(self._pack_entry(cid, sm, mag_q))
         if packed:
-            self.ring_i32[row, :k].copy_(torch.tensor(packed, dtype=torch.int32, device=self.ring_i32.device))
+            self.ring_i64[row, : len(packed)].copy_(
+                torch.tensor(packed, dtype=torch.int64, device=self.ring_i64.device)
+            )
 
     def apply_delayed_btsp(
         self,
@@ -226,7 +253,7 @@ class PagingSafeBTSPRing:
         if delay_ticks < 0 or delay_ticks >= 128:
             raise ValueError(f"delay_ticks must lie in [0, 127], got {delay_ticks}.")
         row = (int(current_tick) - int(delay_ticks)) % 128
-        entries = self.ring_i32[row].detach().cpu().tolist()
+        entries = self.ring_i64[row].detach().cpu().tolist()
 
         credited: List[int] = []
         awake_slots: List[int] = []
@@ -235,12 +262,11 @@ class PagingSafeBTSPRing:
         for raw in entries:
             if raw == -1:
                 continue
-            cid, sign_mask, mag_u6 = self._unpack_entry(raw)
+            cid, sign_mask, mag_u8 = self._unpack_entry(raw)
             if cid >= pool.n_motes:
                 continue
             rec = growth.records.get(cid)
             if rec is not None and not rec.is_awake:
-                # Re-hydrate hibernated column seamlessly before applying delayed BTSP credit!
                 growth.wake_mote(
                     cid,
                     psi_pool=pool.psi_pool,
@@ -253,11 +279,12 @@ class PagingSafeBTSPRing:
                     router=router,
                 )
             slot = int(pool.col_awake_slots[cid].item())
+            if slot < 0 or slot >= overlay.max_awake:
+                slot = pool.acquire_awake_slot(cid)
             if slot < 0:
-                slot = cid % overlay.max_awake
-                pool.col_awake_slots[cid] = slot
+                continue
 
-            mag = float(mag_u6) / 63.0
+            mag = float(mag_u8) / 255.0
             corr = torch.empty((256, 6), dtype=torch.float32)
             for k in range(6):
                 sgn = 1.0 if ((sign_mask >> k) & 1) else -1.0
@@ -283,7 +310,7 @@ class PagingSafeBTSPRing:
         dt = max(0.0, float(delta_wall_s))
         decay = math.exp(-dt / max(1e-6, tau_btsp_s))
         if dt >= tau_btsp_s:
-            self.ring_i32.fill_(-1)
+            self.ring_i64.fill_(-1)
         if overlay is not None:
             overlay.elig_bf16.copy_((overlay.elig_bf16.float() * decay).to(torch.bfloat16))
         return decay
@@ -533,43 +560,58 @@ class ToriMind:
         self.lexicon = OmegaLexicalGrounder()
         self.clock = RRNSAutobiographicalClock()
         self.connectome = WhiteMatterConnectome64(self.control_plane.white_matter_raw)
+        self.tract_plasticity = InterArealTractPlasticity(self.connectome)
+        self.dictionaries = CorticalPredictiveDictionarySuite()
+        self.pkm_specializer = PostMitosisPKMSpecializer()
+        self.pager: Optional[object] = None
 
         self.hypothesis_buffer: Dict[str, PendingHypothesis] = {}
         self.tick: int = 0
         self._last_visual_jac = torch.zeros((24, 2), dtype=torch.float32)
         self._last_vocal_cmd = torch.zeros((12,), dtype=torch.float32)
+        self._prev_vocal_cmd = torch.zeros((12,), dtype=torch.float32)
+        self._prev_g_spk: bool = False
         self._last_lombard_boost: float = 0.0
+        self._prev_l23_64: Optional[Tensor] = None
+        self._prev_pred_err: float = 0.0
+        self._next_k_budget: int = 256
         self._init_neonatal_subsystems()
+
+    def attach_slab_pager(self, pager: object) -> None:
+        """Attach an optional MultiTierSlabPager for live miss prefetch inside step_awake_tick."""
+        self.pager = pager
 
     def _init_neonatal_subsystems(self) -> None:
         n_seed = self.cfg.initial_motes
         self.growth.register_neonatal_seed(n_seed)
         gen = torch.Generator(device="cpu").manual_seed(404)
-        # Assign exact TRN floor quotas: 32 hearing, 48 vision, 24 vocal/cerebellar, 152 association/DMN
+        # Canonical 0..63 areas matching exact TRN floor quotas: 32 hearing, 48 vision, 24 vocal, 152 assoc/DMN
         assignments = (
             [("a1_mgn_hearing", A1_AREA_ID, 0)] * 32
-            + [("v1_it_sc_vision", V1_AREA_ID, 0)] * 48
-            + [("diva_crus_vocal", VOCAL_AREA_ID, 2)] * 24
+            + [("v1_it_sc_vision", V1_AREA_ID if i < 32 else V1_PERIPH_AREA_ID, 0) for i in range(48)]
+            + [("diva_crus_vocal", VOCAL_AREA_ID if i < 12 else VM1_VOCAL_AREA_ID, 2) for i in range(24)]
             + [("open_association_dmn", DMN_AREA_ID, 0)] * 80
-            + [("open_association_dmn", 28, 1)] * 36  # allocortex HPC DG/CA3/CA1
-            + [("open_association_dmn", 38, 3)] * 20  # striatal OpAL D1/D2
-            + [("open_association_dmn", 4, 0)] * 16   # sensorimotor/spinocerebellar seed
+            + [("open_association_dmn", HPC_CA1_AREA_ID, 1)] * 36
+            + [("open_association_dmn", STRIATUM_D1_AREA_ID, 3)] * 20
+            + [("open_association_dmn", MOTOR_SEED_ID, 0)] * 16
         )
         for cid in range(min(n_seed, len(assignments))):
             sub, area_id, arch = assignments[cid]
             self.pool.col_area_ids[cid] = area_id
             self.pool.col_archetypes[cid] = arch
-            self.pool.col_awake_slots[cid] = cid
+            self.pool.acquire_awake_slot(cid)
             key_126 = torch.randn((126,), generator=gen, dtype=torch.float32)
             self.router.register_column(cid, key_126, subsystem=sub, vram_resident=True)
+            self.pkm_specializer.register_seed_key(cid, key_126)
 
     def assign_canonical_64_areas(self) -> int:
-        """Assign initial Mote columns across all 64 canonical anatomical areas (`0..63`)."""
+        """Assign initial Motes across all 64 canonical areas (0..63) AND resync PKM TRN subsystems."""
         n_seed = min(self.cfg.initial_motes, self.pool.n_motes)
         for cid in range(n_seed):
             spec = CANONICAL_64_AREAS[cid % 64]
             self.pool.col_area_ids[cid] = spec.area_idx
             self.pool.col_archetypes[cid] = spec.archetype
+            self.router.update_column_subsystem(cid, spec.subsystem)
         return n_seed
 
     def subsystem_status(self) -> Dict[str, bool]:
@@ -592,6 +634,9 @@ class ToriMind:
         vocal_cmd_12: Optional[Tensor] = None,
         speaker_hw_operational: bool = True,
         internal_thought_vec: Optional[Tensor] = None,
+        env_temp_c: Optional[float] = None,
+        external_hr_chord_16: Optional[Tensor] = None,
+        cortical_inner_steps: int = 3,
         dt: float = 0.025,
     ) -> ToriAwakeTickReport:
         self.tick += 1
@@ -621,11 +666,22 @@ class ToriMind:
         if aud.question is not None:
             questions.append(aud.question)
 
+        # Online 22 ms sidetone DIVA adaptation on real SELF_VOCAL ticks
+        if self._prev_g_spk and aud.source_tag == SourceTag.SELF_VOCAL:
+            self.diva.adapt_from_sidetone(self._prev_vocal_cmd, aud.cochlear_env_24)
+            sidetone_vec = torch.cat([self._prev_vocal_cmd, aud.cochlear_env_24], dim=0).unsqueeze(0)
+            self.dictionaries.step_vocal_sidetone(
+                sidetone_vec,
+                ach=self.bilateral.homeostat.state.epistemic_coherence_drive + 0.5,
+                pnn_maturity=float(self.connectome.pnn_maturity_fp16[VM1_VOCAL_AREA_ID].item()),
+            )
+        self._prev_vocal_cmd = self._last_vocal_cmd.clone()
+        self._prev_g_spk = g_spk
+
         if aud.barge_in_stn_brake:
             self.bilateral.opal.set_stn_brake(VOCAL_AREA_ID, 1.0)
             self.godiva.stn_abort_queue()
         elif not want_to_speak:
-            # Release brake cleanly once speaker yields turn
             self.bilateral.opal.set_stn_brake(VOCAL_AREA_ID, 0.0)
 
         vis: Optional[VisualTickOutput] = None
@@ -633,43 +689,56 @@ class ToriMind:
             vis = self.eyes.observe(camera_rgb, pointing_hint_xy=pointing_hint_xy)
             self._last_visual_jac = vis.gaze_jacobian_24x2
         else:
-            # Quiet room / eyes closed: zero visual cavity drive (V1 == 0.0 for DMN reflection)
-            self.control_plane.areal_cavities[V1_AREA_ID].zero_()
+            # Quiet room / eyes closed: zero ONLY canonical V1 (0=V1_foveal, 1=V1_periph), never SMG(17)!
+            self.control_plane.areal_cavities[:, V1_AREA_ID].zero_()
+            self.control_plane.areal_cavities[:, V1_PERIPH_AREA_ID].zero_()
 
-        # Write sensory streams into dual-band FF_gamma areal cavities
-        ff_view = self.control_plane.areal_cavities[:, 0, :64, :]
-        fb_view = self.control_plane.areal_cavities[:, 1, :32, :]
-        ff_view[A1_AREA_ID, :32].copy_(aud.spinors_hl_32x4.to(self.device))
-        ff_view[A1_AREA_ID, 32:64].copy_(aud.spinors_hr_32x4.to(self.device))
+        # Contiguous pinned Tier-0 L2 views: areal_cavities[0] = FF, areal_cavities[1] = FB (0 DRAM copy!)
+        ff_band = self.control_plane.areal_cavities[0]
+        fb_band = self.control_plane.areal_cavities[1]
+        ff_band[A1_AREA_ID, :32].copy_(aud.spinors_hl_32x4.to(self.device))
+        ff_band[A1_AREA_ID, 32:64].copy_(aud.spinors_hr_32x4.to(self.device))
         if vis is not None:
-            ff_view[V1_AREA_ID, :32].copy_(vis.spinors_ventral_32x4.to(self.device))
-            ff_view[V1_AREA_ID, 32:48].copy_(vis.spinors_dorsal_16x4.to(self.device))
+            ff_band[V1_AREA_ID, :32].copy_(vis.spinors_ventral_32x4.to(self.device))
+            ff_band[V1_PERIPH_AREA_ID, :16].copy_(vis.spinors_dorsal_16x4.to(self.device))
 
-        # Route 256 active Motes via PKM Thalamic Router with reserved TRN floor quotas
+        # Route active Motes honoring homeostat k_active_budget & TRN floor quotas
         query_seed = torch.cat([aud.cochlear_env_24, aud.attenuated_cochlear_24], dim=0)
         q126 = query_seed.repeat(3)[:126]
         if vis is not None:
             q126 = q126 + 0.5 * vis.face_object_vec_128[:126]
-        k_req = min(256, self.growth.awake_count)
+        k_req = min(self._next_k_budget, 256, max(1, self.growth.awake_count))
         routing, routing_debt = self.router.route_query_with_debt(q126, k_active=max(1, k_req))
+        if self.pager is not None and int(routing.prefetch_miss_ids.numel()) > 0:
+            self.pager.prefetch_to_vram(routing.prefetch_miss_ids, self.tick, overlay=self.overlay)  # type: ignore[attr-defined]
         active_ids = routing.vram_hit_ids
 
+        d_left_base, _ = self.bilateral.hemispheric_d_base(0.5)
         step_sum = self.pool.step_sparse(
             active_ids,
-            areal_ff=ff_view.contiguous(),
-            areal_fb=fb_view.contiguous(),
-            steps=1,
+            areal_ff=ff_band,
+            areal_fb=fb_band,
+            steps=max(1, int(cortical_inner_steps)),
             dt=dt,
+            j_scale=0.15 * self.growth.exc_gain,
+            d_base=d_left_base,
             use_cuda_kernel=self.use_cuda,
             clone_outputs=True,
         )
         self.btsp_ring.record_tick(self.tick, active_ids, mags=step_sum.phi_mean)
 
-        # Advance 64-area SLN-routed 8-tick FF_gamma / FB_beta delay ring
-        # Keep visual cavities (0, 1, 17) strictly zeroed when camera_rgb is None (QUIET_ROOM).
+        # Live AHP mask pulsing (engages refractory recirculation >= 0.88, releases <= 0.55)
+        act_long = active_ids.long()
+        phi_act = step_sum.phi_mean.to(self.device)
+        ahp_cur = self.pool.col_ahp_mask[act_long]
+        ahp_next = torch.where(phi_act >= 0.88, torch.ones_like(ahp_cur), ahp_cur)
+        ahp_next = torch.where(phi_act <= 0.55, torch.zeros_like(ahp_next), ahp_next)
+        self.pool.col_ahp_mask[act_long] = ahp_next
+
+        # Advance 64-area SLN-routed 8-tick FF_gamma / FB_beta delay ring (canonical V1 = 0, 1)
         l23_64 = torch.zeros((64, 4), dtype=torch.float32, device=self.device)
         l5_64 = torch.zeros((64, 4), dtype=torch.float32, device=self.device)
-        active_areas = self.pool.col_area_ids[active_ids.long()].long().clamp(0, 63)
+        active_areas = self.pool.col_area_ids[act_long].long().clamp(0, 63)
         l23_64.index_add_(0, active_areas, step_sum.l23_err.to(self.device))
         l5_64.index_add_(0, active_areas, step_sum.l5_out.to(self.device))
         counts = torch.zeros((64, 1), dtype=torch.float32, device=self.device)
@@ -677,7 +746,7 @@ class ToriMind:
         inv_c = torch.where(counts > 0, 1.0 / counts.clamp_min(1.0), torch.zeros_like(counts))
         l23_64 = l23_64 * inv_c
         l5_64 = l5_64 * inv_c
-        mask_visual = (0, 1, V1_AREA_ID) if vis is None else ()
+        mask_visual = (V1_AREA_ID, V1_PERIPH_AREA_ID) if vis is None else ()
         self.connectome.step_delay_ring(
             l23_64,
             l5_64,
@@ -686,9 +755,8 @@ class ToriMind:
             zero_mask_areas=mask_visual,
         )
         if vis is None:
-            self.control_plane.areal_cavities[V1_AREA_ID].zero_()
-            self.control_plane.areal_cavities[0].zero_()
-            self.control_plane.areal_cavities[1].zero_()
+            self.control_plane.areal_cavities[:, V1_AREA_ID].zero_()
+            self.control_plane.areal_cavities[:, V1_PERIPH_AREA_ID].zero_()
 
         # Build joint (48, 14) empowerment Jacobian for motivation telemetry
         voc_jac = self.diva.acoustic_jacobian(
@@ -696,24 +764,109 @@ class ToriMind:
         )
         joint_jac = self.motor_bus.build_joint_jacobian(voc_jac, self._last_visual_jac)
 
-        # Bilateral H_L / H_R step + 3-party [H_L, H_R, Thalamus] associator magnitude
+        # Bilateral H_L / H_R step (uses real PC #2 external_hr_chord_16 when connected!)
         n_half = max(1, step_sum.l5_out.shape[0] // 2)
         hl_l5 = step_sum.l5_out[:n_half]
         hr_l5 = step_sum.l5_out[n_half:]
         hl_oct = torch.cat([hl_l5.mean(dim=0), hl_l5.std(dim=0, unbiased=False)], dim=-1).detach().cpu().to(torch.float64)
-        hr_oct = torch.cat([hr_l5.mean(dim=0), hr_l5.std(dim=0, unbiased=False)], dim=-1).detach().cpu().to(torch.float64)
+        if external_hr_chord_16 is not None:
+            hr_oct = external_hr_chord_16[:8].detach().cpu().to(torch.float64)
+        else:
+            hr_oct = torch.cat([hr_l5.mean(dim=0), hr_l5.std(dim=0, unbiased=False)], dim=-1).detach().cpu().to(torch.float64)
         th_oct = q126[:8].detach().cpu().to(torch.float64)
         gnw_norm = float(associator_gnw_ignition(hl_oct, hr_oct, th_oct)["associator_norm"].item())
+
+        cur_pred_err = float(aud.cochlear_env_24.norm().item()) if aud.source_tag == SourceTag.OTHER_AGENT else float(l23_64.norm().item() / 8.0)
+        made_progress = (cur_pred_err <= self._prev_pred_err + 0.05) or (aud.source_tag == SourceTag.SELF_VOCAL)
+        self._prev_pred_err = cur_pred_err
+        stim_e = float(aud.cochlear_env_24.norm().item()) + (float(vis.face_object_vec_128.norm().item()) if vis is not None else 0.0)
+        bucket_id = int(routing.selected_bucket_ids[0].item()) if int(routing.selected_bucket_ids.numel()) > 0 else 0
+        bf16_util = self.overlay.saturation_fraction()
+
         bilat = self.bilateral.step(
             hl_l5,
             hr_l5,
             dt=dt,
             area_idx=DMN_AREA_ID if aud.source_tag == SourceTag.QUIET_ROOM else A1_AREA_ID,
-            pred_error=float(aud.cochlear_env_24.norm().item()) if aud.source_tag == SourceTag.OTHER_AGENT else 0.05,
+            bucket_id=bucket_id,
+            pred_error=cur_pred_err,
+            stim_energy=max(1e-4, stim_e),
+            action_made_progress=made_progress,
+            awake_bf16_utilization=bf16_util,
+            atp_burn_rate=float(active_ids.numel()) / 256.0,
+            env_temp_c=env_temp_c,
+            unconsolidated_load=bf16_util,
+            social_interaction=1.0 if aud.source_tag == SourceTag.OTHER_AGENT else 0.0,
             human_speaking=(aud.source_tag == SourceTag.OTHER_AGENT),
+            entity_verified=(len(self.entities.entities) > 0),
+            vocal_gaze_jacobian=joint_jac,
+            candidate_probs=self.router._last_top_probs,
+            external_hr_chord_16=external_hr_chord_16,
         )
+        self._next_k_budget = int(bilat.neuromod.k_active_budget)
+        if bilat.ahp_reset_fired and bilat.neuromod.loop_break_area_idx >= 0:
+            lb_area = bilat.neuromod.loop_break_area_idx
+            self.pool.col_ahp_mask[self.pool.col_area_ids == lb_area] = 1
         if bilat.question is not None:
             questions.append(bilat.question)
+
+        # Live backprop-free plasticity, PNN cascade, sensory dictionaries & mitotic lifecycle
+        p_sig, b_sig = compute_signal_shift_stretch(l23_64, self._prev_l23_64)
+        self._prev_l23_64 = l23_64.detach().clone()
+        act_slots = self.pool.col_awake_slots[act_long]
+        pnn_act = self.connectome.pnn_maturity_fp16[active_areas].float()
+        g_gate = (step_sum.g_plast.to(self.device) * (1.0 - pnn_act)).clamp(0.0, 1.0)
+        corr_stub = step_sum.l23_err.to(self.device).unsqueeze(1).repeat(1, 256, 2)[..., :6]
+        self.overlay.three_factor_step_shift_stretch_gated(
+            act_slots,
+            corr_stub,
+            mod_gain=bilat.neuromod.dopamine_da * bilat.neuromod.acetylcholine_ach,
+            stretch_p=p_sig,
+            shift_b=b_sig,
+            gate_vip_sst=g_gate,
+            lr=0.02,
+        )
+        self.tract_plasticity.step_tract_plasticity(
+            l23_64,
+            ach=bilat.neuromod.acetylcholine_ach,
+            da=bilat.neuromod.dopamine_da,
+            stretch_p=p_sig,
+            shift_b=b_sig,
+        )
+        self.connectome.step_pnn_critical_periods(l23_64.norm(dim=-1), dt=dt)
+        if aud.source_tag != SourceTag.QUIET_ROOM:
+            aud_48 = torch.cat([aud.cochlear_env_24, aud.attenuated_cochlear_24], dim=0).unsqueeze(0)
+            self.dictionaries.step_auditory(
+                aud_48,
+                ach=bilat.neuromod.acetylcholine_ach,
+                pnn_maturity=float(self.connectome.pnn_maturity_fp16[A1_AREA_ID].item()),
+            )
+        if vis is not None:
+            vis_48 = self.eyes._grid48(vis.fovea_rgb).unsqueeze(0)
+            self.dictionaries.step_visual(
+                vis_48,
+                ach=bilat.neuromod.acetylcholine_ach,
+                pnn_maturity=float(self.connectome.pnn_maturity_fp16[V1_AREA_ID].item()),
+            )
+        if (self.tick % 4) == 0:
+            ids_list = act_long.detach().cpu().tolist()
+            phi_list = phi_act.detach().cpu().tolist()
+            self.growth.step_lifecycle(
+                active_ids=ids_list,
+                pred_errors={cid: cur_pred_err for cid in ids_list},
+                phi_means={cid: float(pm) for cid, pm in zip(ids_list, phi_list)},
+                psi_pool=self.pool.psi_pool,
+                nf4_taps_u32=self.pool.nf4_taps_u32,
+                scales_fp16=self.pool.scales_fp16,
+                w_out_scale_fp16=self.pool.w_out_scale_fp16,
+                omega_pool=self.pool.omega_pool,
+                col_area_ids=self.pool.col_area_ids,
+                col_archetypes=self.pool.col_archetypes,
+                col_awake_slots=self.pool.col_awake_slots,
+                overlay=self.overlay,
+                router=self.router,
+                pkm_specializer=self.pkm_specializer,
+            )
 
         # Update proper-time autobiographical clock (dtau_ext vs dtau_int)
         external_active = (aud.source_tag in (SourceTag.OTHER_AGENT, SourceTag.SELF_VOCAL)) or (vis is not None)
@@ -737,10 +890,6 @@ class ToriMind:
             )
             dmn_hid = hid
 
-        # Compute empowerment directly for tick telemetry
-        from mote.motivation import compute_empowerment_bits
-
-        emp = compute_empowerment_bits(joint_jac)
         return ToriAwakeTickReport(
             tick=self.tick,
             source_tag=aud.source_tag,
@@ -750,7 +899,7 @@ class ToriMind:
             visual=vis,
             bilateral=bilat,
             active_motes=int(active_ids.numel()),
-            empowerment_bits=emp,
+            empowerment_bits=bilat.neuromod.empowerment_bits,
             barge_in_fired=aud.barge_in_stn_brake,
             questions=questions,
             dmn_hypothesis_id=dmn_hid,

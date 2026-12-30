@@ -15,7 +15,7 @@ Implements:
 
 from __future__ import annotations
 
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -25,11 +25,46 @@ from mote.nf4 import affine_shift_stretch_commutator
 from mote.pkm_router import ProductKeyThalamicRouter
 
 
+def compute_signal_shift_stretch(
+    curr: Tensor,
+    prev: Optional[Tensor],
+    *,
+    eps: float = 1e-4,
+) -> Tuple[float, float]:
+    """Derive affine (stretch_p, shift_b) from real signal variance ratio & mean shift.
+
+    Returns `(1.0, 0.0)` on constant, stationary, or zero-history inputs so the
+    shift-stretch commutator blocks plasticity on static noise without dummy constants.
+    """
+    c = curr.detach().float()
+    if c.dim() >= 2 and int(c.shape[0]) >= 2 and prev is None:
+        mid = int(c.shape[0]) // 2
+        p = c[:mid]
+        c = c[mid:]
+    elif c.dim() >= 2 and int(c.shape[0]) >= 2:
+        # Multi-sample batch: compare temporal halves directly (0 on constant/identical batches).
+        mid = int(c.shape[0]) // 2
+        p = c[:mid]
+        c = c[mid:]
+    elif prev is None:
+        return 1.0, 0.0
+    else:
+        p = prev.detach().float()
+    std_c = float(c.std(unbiased=False).item())
+    std_p = float(p.std(unbiased=False).item())
+    stretch_p = (std_c + eps) / (std_p + eps)
+    c_mean = c.mean(dim=0) if c.dim() >= 2 else c.mean()
+    p_mean = p.mean(dim=0) if p.dim() >= 2 else p.mean()
+    shift_b = float((c_mean - p_mean).norm().item())
+    return float(stretch_p), float(shift_b)
+
+
 class InterArealTractPlasticity:
     """Scope-2 inter-areal tract plasticity & OMP-1 myelination directly on 34,816 B connectome."""
 
     def __init__(self, connectome: WhiteMatterConnectome64) -> None:
         self.connectome = connectome
+        self._prev_psi: Optional[Tensor] = None
 
     def step_tract_plasticity(
         self,
@@ -37,8 +72,8 @@ class InterArealTractPlasticity:
         *,
         ach: float,
         da: float,
-        stretch_p: float = 1.5,
-        shift_b: float = 0.5,
+        stretch_p: Optional[float] = None,
+        shift_b: Optional[float] = None,
         lr_tract: float = 0.04,
         myelin_rate: float = 0.08,
         myelin_min: float = 0.5,
@@ -54,12 +89,18 @@ class InterArealTractPlasticity:
           2. Per-area Hensch `(1 - pnn_b)` maturity (0 mutation when `pnn_b == 1.0`).
         """
         dev = self.connectome.device
-        comm = affine_shift_stretch_commutator(
-            torch.zeros((1,), dtype=torch.float32, device=dev),
-            float(stretch_p),
-            float(shift_b),
-        )
-        comm_mag = float(comm.abs().item())
+        psi_b = psi_curr_64x4.detach().to(device=dev, dtype=torch.float32).reshape(64, 4)
+        if stretch_p is None or shift_b is None:
+            p_auto, b_auto = compute_signal_shift_stretch(psi_b, self._prev_psi)
+            p_eff = p_auto if stretch_p is None else float(stretch_p)
+            b_eff = b_auto if shift_b is None else float(shift_b)
+        else:
+            p_eff = float(stretch_p)
+            b_eff = float(shift_b)
+        self._prev_psi = psi_b.clone()
+
+        comm = affine_shift_stretch_commutator(psi_b, p_eff, b_eff)
+        comm_mag = float(comm.abs().mean().item())
         if comm_mag <= max(1e-8, float(comm_threshold)):
             return {
                 "applied": False,
@@ -68,9 +109,10 @@ class InterArealTractPlasticity:
                 "delays_trimmed": 0,
             }
 
-        psi_b = psi_curr_64x4.detach().to(device=dev, dtype=torch.float32).reshape(64, 4)
         delays = self.connectome.delay_ticks_u8.long().clamp(1, 8)
-        read_slots = (self.connectome.tick - delays) % 8
+        ring_len = int(self.connectome.delay_ring_ff.shape[0])
+        ref_tick = self.connectome.last_written_tick if self.connectome.tick > 0 else 0
+        read_slots = (ref_tick - delays) % ring_len
         src_idx = torch.arange(64, device=dev).unsqueeze(0).expand(64, 64)
         psi_a_delayed = self.connectome.delay_ring_ff[read_slots, src_idx]  # (64, 64, 4)
 
@@ -225,6 +267,7 @@ class LocalPredictiveCodingDictionary:
         gen = torch.Generator(device="cpu").manual_seed(seed)
         atoms = torch.randn((self.d_in, self.n_atoms), generator=gen, dtype=torch.float32)
         self.atoms = atoms / atoms.norm(dim=0, keepdim=True).clamp_min(1e-6)
+        self._prev_x: Optional[Tensor] = None
 
     def infer_sparse_code(self, x: Tensor) -> Tuple[Tensor, Tensor]:
         """Infer sparse latent code `z` via Lipschitz-stable local ISTA iterations; return `(z, recon_error)`."""
@@ -251,15 +294,24 @@ class LocalPredictiveCodingDictionary:
         lr: float = 0.08,
         ach: float = 1.0,
         pnn_maturity: float = 0.0,
-        stretch_p: float = 1.5,
-        shift_b: float = 0.5,
+        stretch_p: Optional[float] = None,
+        shift_b: Optional[float] = None,
         comm_threshold: float = 1e-4,
     ) -> Dict[str, float | bool]:
         """Apply local Hebbian/Oja dictionary update on prediction error (zero backprop)."""
         z, err = self.infer_sparse_code(x)
         err_before = float(err.pow(2).sum(dim=-1).mean().item())
+        x_f = x.detach().float().cpu().reshape(-1, self.d_in)
+        if stretch_p is None or shift_b is None:
+            p_auto, b_auto = compute_signal_shift_stretch(x_f, self._prev_x)
+            p_eff = p_auto if stretch_p is None else float(stretch_p)
+            b_eff = b_auto if shift_b is None else float(shift_b)
+        else:
+            p_eff = float(stretch_p)
+            b_eff = float(shift_b)
+        self._prev_x = x_f.mean(dim=0, keepdim=True).clone()
         comm_mag = float(
-            affine_shift_stretch_commutator(torch.zeros((1,)), float(stretch_p), float(shift_b)).abs().item()
+            affine_shift_stretch_commutator(x_f, p_eff, b_eff).abs().mean().item()
         )
         gate = max(0.0, float(ach)) * max(0.0, 1.0 - float(pnn_maturity))
         if gate <= 0.0 or comm_mag <= max(1e-8, float(comm_threshold)):

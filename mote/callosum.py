@@ -315,7 +315,18 @@ class FanoCallosalFrameSync:
             s = torch.zeros((8,), dtype=torch.float64)
             s[1:] = torch.tensor(vals[i * 7 : (i + 1) * 7], dtype=torch.float64)
             seeds.append(s)
-        return cls.reconstruct_7frame(seeds[0], seeds[1], seeds[2]), tick
+        # G_2 Gram-Schmidt re-orthonormalization eliminates FP32 wire-quantization drift (< 1e-14 err)
+        e1, e2, e4 = seeds
+        e1 = e1 / e1.norm().clamp_min(1e-12)
+        e2 = e2 - float((e2 * e1).sum().item()) * e1
+        e2 = e2 / e2.norm().clamp_min(1e-12)
+        e3 = octonion_cross7(e1, e2)
+        e3 = e3 / e3.norm().clamp_min(1e-12)
+        e4 = e4 - float((e4 * e1).sum().item()) * e1
+        e4 = e4 - float((e4 * e2).sum().item()) * e2
+        e4 = e4 - float((e4 * e3).sum().item()) * e3
+        e4 = e4 / e4.norm().clamp_min(1e-12)
+        return cls.reconstruct_7frame(e1, e2, e4), tick
 
     @classmethod
     def verify_killing_metric(

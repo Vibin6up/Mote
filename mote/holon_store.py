@@ -192,13 +192,23 @@ class CoWMerkleCartridgeStore:
         ).encode("utf-8")
         _write_all_fsync_0600(self._superblock_path(sb_slot), sb_data)
 
-        # Clean up superseded shadow extents replaced during the same epoch
-        referenced = set(self._shadow_page_files.values())
-        for fname in list(self._shadow_created_files):
-            if fname not in referenced and fname not in live_files_set:
-                fpath = self.extents_dir / fname
-                if fpath.is_file():
+        # Clean up retired extent files no longer referenced by either superblock slot
+        keep_files = set(self._shadow_page_files.values()) | live_files_set
+        for slot in (0, 1):
+            sp = self._superblock_path(slot)
+            if slot == sb_slot or not sp.is_file():
+                continue
+            try:
+                other_sb = json.loads(sp.read_text(encoding="utf-8"))
+                keep_files.update(str(v) for v in other_sb.get("pages", {}).values())
+            except (OSError, ValueError, KeyError):
+                continue
+        for fpath in self.extents_dir.iterdir():
+            if fpath.is_file() and fpath.name not in keep_files:
+                try:
                     fpath.unlink()
+                except OSError:
+                    pass
 
         self.epoch = new_epoch
         self.live_page_files = dict(self._shadow_page_files)
@@ -222,7 +232,7 @@ class CoWMerkleCartridgeStore:
 
 
 class ObliqueNullspaceHolon:
-    """Solis-style orthogonal nullspace associative memory with ridge guard & surgical forget()."""
+    """Solis-style orthogonal nullspace associative memory via O(D^3) Woodbury push-through."""
 
     def __init__(self, dim: int = 128, ridge: float = 1e-4) -> None:
         self.dim = int(dim)
@@ -230,7 +240,21 @@ class ObliqueNullspaceHolon:
         self._keys: Dict[str, Tensor] = {}
         self._values: Dict[str, Tensor] = {}
         self._entities: Dict[str, str] = {}
+        self._g_kk = torch.zeros((self.dim, self.dim), dtype=torch.float64)
+        self._g_vk = torch.zeros((self.dim, self.dim), dtype=torch.float64)
+        self._eye_d = torch.eye(self.dim, dtype=torch.float64)
         self._matrix = torch.zeros((self.dim, self.dim), dtype=torch.float32)
+
+    def _solve_from_stats(self) -> None:
+        if not self._keys:
+            self._g_kk.zero_()
+            self._g_vk.zero_()
+            self._matrix.zero_()
+            return
+        lhs = self._g_kk + self.ridge * self._eye_d
+        # Solve (K K^T + lambda I_D) W^T = K V^T -> W = (V K^T)(K K^T + lambda I_D)^-1
+        w64 = torch.linalg.solve(lhs, self._g_vk.T).T
+        self._matrix = w64.to(dtype=torch.float32)
 
     def write_verified_episode(
         self,
@@ -249,27 +273,35 @@ class ObliqueNullspaceHolon:
             raise ValueError("Cannot store episode with zero-norm key.")
         k = raw_k / k_norm
         v = value.detach().float().reshape(self.dim)
+        if episode_id in self._keys:
+            old_k = self._keys[episode_id].to(dtype=torch.float64)
+            old_v = self._values[episode_id].to(dtype=torch.float64)
+            self._g_kk.sub_(torch.outer(old_k, old_k))
+            self._g_vk.sub_(torch.outer(old_v, old_k))
         self._keys[episode_id] = k
         self._values[episode_id] = v
+        k64 = k.to(dtype=torch.float64)
+        v64 = v.to(dtype=torch.float64)
+        self._g_kk.add_(torch.outer(k64, k64))
+        self._g_vk.add_(torch.outer(v64, k64))
         if entity_id is not None:
             self._entities[episode_id] = entity_id
         else:
-            # Clear stale entity ownership when overwriting an episode_id
             self._entities.pop(episode_id, None)
-        self._rebuild_exact()
+        self._solve_from_stats()
 
     def _rebuild_exact(self) -> None:
         if not self._keys:
+            self._g_kk.zero_()
+            self._g_vk.zero_()
             self._matrix.zero_()
             return
         ids = list(self._keys.keys())
-        k_mat = torch.stack([self._keys[i] for i in ids], dim=1)  # (D, M)
-        v_mat = torch.stack([self._values[i] for i in ids], dim=1)  # (D, M)
-        gram = k_mat.T @ k_mat
-        if self.ridge > 0.0:
-            gram = gram + self.ridge * torch.eye(gram.shape[0], dtype=gram.dtype)
-        gram_inv = torch.linalg.pinv(gram, rcond=1e-5)
-        self._matrix = v_mat @ gram_inv @ k_mat.T
+        k_mat = torch.stack([self._keys[i] for i in ids], dim=1).to(dtype=torch.float64)  # (D, M)
+        v_mat = torch.stack([self._values[i] for i in ids], dim=1).to(dtype=torch.float64)  # (D, M)
+        self._g_kk = k_mat @ k_mat.T
+        self._g_vk = v_mat @ k_mat.T
+        self._solve_from_stats()
 
     def retrieve(self, key: Tensor) -> Tensor:
         raw_k = key.detach().float().reshape(self.dim)
@@ -289,8 +321,13 @@ class ObliqueNullspaceHolon:
 
     def forget_entity(self, entity_id: str) -> int:
         targets = [eid for eid, owner in self._entities.items() if owner == entity_id]
+        if not targets:
+            return 0
         for eid in targets:
-            self.forget_episode(eid)
+            self._keys.pop(eid, None)
+            self._values.pop(eid, None)
+            self._entities.pop(eid, None)
+        self._rebuild_exact()
         return len(targets)
 
 

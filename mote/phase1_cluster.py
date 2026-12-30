@@ -15,15 +15,17 @@ from __future__ import annotations
 import struct
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 import torch
 from torch import Tensor
 
-from mote.bilateral import bilateral_16d_syndrome, chebyshev_harmonic_chord_16d
+from mote.bilateral import bilateral_16d_syndrome, chebyshev_harmonic_chord_16d, su2_orthant_bitmask
 from mote.callosum import CallosumSeqLock, CallosumSnapshot, EpistemicQuestion, FanoCallosalFrameSync
 from mote.column_engine import SparseMoteColumnPool
+from mote.connectome_64 import CANONICAL_64_AREAS
 from mote.dream_node import ShadowDreamVerifierNode
 from mote.fabric import DualSocketWhiteMatterFabric
 from mote.slab_pager import detect_host_simd_isa
@@ -127,13 +129,23 @@ class RightHemisphereCompanionService:
         cfg: Optional[Phase1ClusterConfig] = None,
         *,
         pool_capacity_motes: int = 256,
-        device: str = "cpu",
+        device: Optional[str] = None,
+        persistent_daemon: bool = False,
     ) -> None:
         self.cfg = cfg or Phase1ClusterConfig.for_loopback_test()
         self.d_right: float = 0.0
         self.simd_isa: str = detect_host_simd_isa()
-        self.device = torch.device(device)
+        dev_str = ("cuda:0" if torch.cuda.is_available() else "cpu") if device is None else str(device)
+        self.device = torch.device(dev_str)
+        self.use_cuda_kernel = (self.device.type == "cuda") and torch.cuda.is_available()
+        self.persistent_daemon = bool(persistent_daemon)
         self.pool = SparseMoteColumnPool(n_motes=pool_capacity_motes, device=self.device)
+        # Assign right-hemisphere-biased canonical areas across H_R pool
+        r_areas = [a for a in CANONICAL_64_AREAS if a.lateralization in ("R", "B")]
+        for cid in range(self.pool.n_motes):
+            sp = r_areas[cid % len(r_areas)]
+            self.pool.col_area_ids[cid] = sp.area_idx
+            self.pool.col_archetypes[cid] = sp.archetype
         self.fano_sync = FanoCallosalFrameSync()
         self.seqlock = CallosumSeqLock(pin_memory=False)
         self.dream_node = ShadowDreamVerifierNode()
@@ -148,88 +160,125 @@ class RightHemisphereCompanionService:
         self._stop_evt = threading.Event()
         self._thread_ch0: Optional[threading.Thread] = None
         self._thread_ch1: Optional[threading.Thread] = None
-        self.received_ch1_blobs: List[bytes] = []
+        self.received_ch1_blobs: Deque[bytes] = deque(maxlen=64)
         self.ticks_served: int = 0
         self.fano_syncs_served: int = 0
+        self.sessions_served: int = 0
         self.last_fano_frame: Optional[Tensor] = None
-        self._latest_hr_16 = torch.zeros((16,), dtype=torch.float32)
-        self._latest_hr_16[0] = 0.70710678
+        self._latest_hr_16 = chebyshev_harmonic_chord_16d(
+            torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+        )[0]
+        self._latest_orthant_mask: int = su2_orthant_bitmask(self.pool.psi_pool[: min(16, self.pool.n_motes), :16])
 
     def start_background(self) -> Tuple[int, int]:
-        self.port0, self.port1 = self.fabric.listen_ephemeral()
+        # Bind configured production ports (29500/29501) or ephemeral (0/0) for loopback tests
+        self.port0, self.port1 = self.fabric.listen(self.cfg.ch0_port, self.cfg.ch1_port)
         self._stop_evt.clear()
         self._thread_ch0 = threading.Thread(target=self._accept_and_serve, daemon=True)
         self._thread_ch0.start()
         return self.port0, self.port1
 
     def _accept_and_serve(self) -> None:
-        try:
-            self.fabric.accept_pair()
-        except OSError:
-            return
-        self._thread_ch1 = threading.Thread(target=self._serve_ch1_loop, daemon=True)
-        self._thread_ch1.start()
         while not self._stop_evt.is_set():
             try:
-                payload = self.fabric.recv_wave_ch0()
-            except (ConnectionError, OSError, ValueError):
-                break
-            if len(payload) < 4:
+                self.fabric.accept_pair()
+            except OSError:
+                if self._stop_evt.is_set():
+                    break
                 continue
-            cmd = _CMD_HDR.unpack_from(payload, 0)[0]
-            if cmd == _CMD_PING:
-                self.fabric.send_wave_ch0(_CMD_HDR.pack(_CMD_PING))
-            elif cmd == _CMD_FANO_SYNC:
-                pkt = payload[4:]
-                frame, tick = self.fano_sync.unpack_seed_packet(pkt)
-                self.last_fano_frame = frame
-                u_p = frame[0] + 0.5 * frame[2] - 0.3 * frame[5]
-                v_p = 0.4 * frame[1] + frame[3] + 0.7 * frame[6]
-                chk = self.fano_sync.verify_killing_metric(u_p, v_p, frame_7x8=frame)
-                self.fano_syncs_served += 1
-                self.fabric.send_wave_ch0(
-                    _FANO_ACK.pack(
-                        _CMD_FANO_SYNC,
-                        int(tick) & 0xFFFFFFFF,
-                        float(chk["ortho_err"]),
-                        float(chk["lagrange_err"]),
-                    )
-                )
-            elif cmd == _CMD_STEP_CHORD:
-                vals = _CHORD_REQ.unpack(payload)
-                tick = int(vals[1])
-                hl_16 = torch.tensor(vals[2:18], dtype=torch.float32)
-                # Reply immediately on Ch0 with H_R's latest chord/snapshot (zero compute stall on wire RTT),
-                # then advance H_R's pool slice for the next tick.
-                hr_16 = self._latest_hr_16
-                sigma, _, _ = bilateral_16d_syndrome(hl_16, hr_16)
-                ch_vec = 0.5 * (hl_16[:4] + hr_16[:4])
-                cn = float(ch_vec.norm().item())
-                cu = tuple(float(x / cn) for x in ch_vec.tolist()) if cn > 1e-8 else (1.0, 0.0, 0.0, 0.0)
-                snap = self.seqlock.publish(
-                    su2_chord=cu,
-                    sigma_bilat=sigma,
-                    orthant_mask=0x00FF,
-                    helmholtz_consonance=0.9,
-                    helmholtz_dissonance=0.1,
-                    motivator_urgency=0.1,
-                    tick=tick,
-                )
-                self.ticks_served += 1
-                self.fabric.send_wave_ch0(_pack_chord_response(hr_16, snap))
-                active = torch.arange(min(16, self.pool.n_motes), dtype=torch.int32, device=self.device)
-                hr_step = self.pool.step_sparse(active, steps=1, use_cuda_kernel=False)
-                self._latest_hr_16 = chebyshev_harmonic_chord_16d(hr_step.l5_out).mean(dim=0).cpu()
-            elif cmd == _CMD_SHUTDOWN:
-                self.fabric.send_wave_ch0(_CMD_HDR.pack(_CMD_SHUTDOWN))
-                break
+            self.sessions_served += 1
+            session_stop = threading.Event()
 
-    def _serve_ch1_loop(self) -> None:
-        while not self._stop_evt.is_set():
+            def _ch1_loop() -> None:
+                while not self._stop_evt.is_set() and not session_stop.is_set():
+                    try:
+                        blob = self.fabric.recv_dma_ch1()
+                        self.received_ch1_blobs.append(blob)
+                    except (ConnectionError, OSError, ValueError):
+                        break
+
+            self._thread_ch1 = threading.Thread(target=_ch1_loop, daemon=True)
+            self._thread_ch1.start()
+            explicit_shutdown = False
             try:
-                blob = self.fabric.recv_dma_ch1()
-                self.received_ch1_blobs.append(blob)
-            except (ConnectionError, OSError, ValueError):
+                while not self._stop_evt.is_set():
+                    try:
+                        payload = self.fabric.recv_wave_ch0()
+                    except (ConnectionError, OSError, ValueError):
+                        break
+                    if len(payload) < 4:
+                        continue
+                    cmd = _CMD_HDR.unpack_from(payload, 0)[0]
+                    if cmd == _CMD_PING:
+                        self.fabric.send_wave_ch0(_CMD_HDR.pack(_CMD_PING))
+                    elif cmd == _CMD_FANO_SYNC:
+                        pkt = payload[4:]
+                        frame, tick = self.fano_sync.unpack_seed_packet(pkt)
+                        self.last_fano_frame = frame
+                        u_p = frame[0] + 0.5 * frame[2] - 0.3 * frame[5]
+                        v_p = 0.4 * frame[1] + frame[3] + 0.7 * frame[6]
+                        chk = self.fano_sync.verify_killing_metric(u_p, v_p, frame_7x8=frame)
+                        self.fano_syncs_served += 1
+                        self.fabric.send_wave_ch0(
+                            _FANO_ACK.pack(
+                                _CMD_FANO_SYNC,
+                                int(tick) & 0xFFFFFFFF,
+                                float(chk["ortho_err"]),
+                                float(chk["lagrange_err"]),
+                            )
+                        )
+                    elif cmd == _CMD_STEP_CHORD:
+                        vals = _CHORD_REQ.unpack(payload)
+                        tick = int(vals[1])
+                        hl_16 = torch.tensor(vals[2:18], dtype=torch.float32)
+                        hr_16 = self._latest_hr_16
+                        sigma, _, _ = bilateral_16d_syndrome(hl_16, hr_16)
+                        cos_lr = float((hl_16 * hr_16).sum().item()) / max(
+                            1e-8, float(hl_16.norm().item() * hr_16.norm().item())
+                        )
+                        e_cons = 0.5 * (1.0 + max(-1.0, min(1.0, cos_lr)))
+                        e_diss = 1.0 - e_cons
+                        ch_vec = 0.5 * (hl_16[:4] + hr_16[:4])
+                        cn = float(ch_vec.norm().item())
+                        cu = tuple(float(x / cn) for x in ch_vec.tolist()) if cn > 1e-8 else (1.0, 0.0, 0.0, 0.0)
+                        snap = self.seqlock.publish(
+                            su2_chord=cu,
+                            sigma_bilat=sigma,
+                            orthant_mask=self._latest_orthant_mask,
+                            helmholtz_consonance=e_cons,
+                            helmholtz_dissonance=e_diss,
+                            motivator_urgency=min(1.0, sigma),
+                            tick=tick,
+                        )
+                        self.ticks_served += 1
+                        self.fabric.send_wave_ch0(_pack_chord_response(hr_16, snap))
+                        # Feed incoming H_L callosal chord into H_R's Claustrum/association cavity (43)
+                        hl_4x4 = hl_16.view(4, 4).to(self.device)
+                        self.pool.control_plane.areal_cavities[0, 43, :4].copy_(hl_4x4)
+                        active = torch.arange(min(16, self.pool.n_motes), dtype=torch.int32, device=self.device)
+                        hr_step = self.pool.step_sparse(
+                            active,
+                            areal_ff=self.pool.control_plane.areal_cavities[0],
+                            areal_fb=self.pool.control_plane.areal_cavities[1],
+                            steps=3,
+                            d_base=0.5 + self.d_right,
+                            use_cuda_kernel=self.use_cuda_kernel,
+                        )
+                        hr_l5_cpu = hr_step.l5_out.detach().cpu()
+                        self._latest_hr_16 = chebyshev_harmonic_chord_16d(hr_l5_cpu).mean(dim=0)
+                        self._latest_orthant_mask = su2_orthant_bitmask(hr_l5_cpu)
+                    elif cmd == _CMD_SHUTDOWN:
+                        self.fabric.send_wave_ch0(_CMD_HDR.pack(_CMD_SHUTDOWN))
+                        explicit_shutdown = True
+                        break
+            finally:
+                session_stop.set()
+                self.fabric._drop_ch0()
+                self.fabric._drop_ch1()
+                if self._thread_ch1 is not None and self._thread_ch1.is_alive():
+                    self._thread_ch1.join(timeout=1.0)
+                self._thread_ch1 = None
+            if explicit_shutdown and not self.persistent_daemon:
                 break
 
     def stop(self) -> None:
@@ -278,29 +327,39 @@ class Phase1BilateralClusterRunner:
         self.ch0_rtts_ms: List[float] = []
         self.torn_reads: int = 0
         self.simd_isa: str = detect_host_simd_isa()
+        self.last_remote_hr_16: Optional[Tensor] = None
 
     def connect_or_fallback(self, port0: Optional[int] = None, port1: Optional[int] = None) -> bool:
-        """Connect to H_R companion over Wire A/B or gracefully fall back to single-PC mode."""
+        """Connect over Wire A (ch0_host_hr), falling back to Wire B (ch1_host_hr) then single-PC."""
         p0 = self.cfg.ch0_port if port0 is None else int(port0)
         p1 = self.cfg.ch1_port if port1 is None else int(port1)
-        try:
-            self.fabric.connect_pair(p0, p1, timeout=self.cfg.connect_timeout_s)
-            self.connected = True
-            self.fallback_single_pc = False
-            return True
-        except OSError:
-            self.connected = False
-            self.fallback_single_pc = True
-            self.startup_questions.append(
-                EpistemicQuestion(
-                    why_syndrome="companion_node_fallback",
-                    what_anchor="ch0_wire_a",
-                    where_area=0,
-                    sigma_bilat=1.0,
-                    tick=self.tori.tick,
-                )
+        candidates = [(self.cfg.ch0_host_hr, self.cfg.ch1_host_hr)]
+        if self.cfg.ch1_host_hr != self.cfg.ch0_host_hr:
+            candidates.append((self.cfg.ch1_host_hr, self.cfg.ch1_host_hr))
+
+        for h0, h1 in candidates:
+            try:
+                self.fabric.host = h0
+                self.fabric.ch1_host = h1
+                self.fabric.connect_pair(p0, p1, timeout=self.cfg.connect_timeout_s)
+                self.connected = True
+                self.fallback_single_pc = False
+                return True
+            except OSError:
+                continue
+
+        self.connected = False
+        self.fallback_single_pc = True
+        self.startup_questions.append(
+            EpistemicQuestion(
+                why_syndrome="companion_node_fallback",
+                what_anchor="ch0_wire_a",
+                where_area=43,  # canonical Claustrum_GNW
+                sigma_bilat=1.0,
+                tick=self.tori.tick,
             )
-            return False
+        )
+        return False
 
     def sync_fano_frame(self) -> Dict[str, object]:
         """Transmit 96 B 3->7 Fano callosal frame seed packet over Ch0 and verify H_R ack."""
@@ -314,9 +373,17 @@ class Phase1BilateralClusterRunner:
             self.fallback_single_pc = True
             self.connected = False
             return {"synced": False, "question": q}
-        ack = self.fabric.recv_wave_ch0()
-        rtt_ms = (time.perf_counter() - t0) * 1000.0
-        cmd, rx_tick, ortho_err, lag_err = _FANO_ACK.unpack(ack)
+        try:
+            ack = self.fabric.recv_wave_ch0()
+            rtt_ms = (time.perf_counter() - t0) * 1000.0
+            cmd, rx_tick, ortho_err, lag_err = _FANO_ACK.unpack(ack)
+        except (ConnectionError, OSError, ValueError, struct.error):
+            self.fallback_single_pc = True
+            self.connected = False
+            return {
+                "synced": False,
+                "question": EpistemicQuestion("remote_lobe_offline", "fano_sync_ack", 43, 1.0, self.tori.tick),
+            }
         return {
             "synced": cmd == _CMD_FANO_SYNC,
             "packet_bytes": len(pkt),
@@ -327,8 +394,11 @@ class Phase1BilateralClusterRunner:
         }
 
     def step_cluster_tick(self, **awake_kwargs: object) -> ClusterTickSummary:
-        """Advance ToriMind (H_L) and exchange 16D harmonic chords with H_R over Channel 0."""
-        rep = self.tori.step_awake_tick(**awake_kwargs)  # type: ignore[arg-type]
+        """Advance ToriMind (H_L) fed with the REAL PC #2 H_R 16D chord over Channel 0."""
+        kw = dict(awake_kwargs)
+        if self.connected and not self.fallback_single_pc and self.last_remote_hr_16 is not None:
+            kw.setdefault("external_hr_chord_16", self.last_remote_hr_16)
+        rep = self.tori.step_awake_tick(**kw)  # type: ignore[arg-type]
         questions = list(rep.questions)
         if not self.connected or self.fallback_single_pc:
             return ClusterTickSummary(
@@ -352,6 +422,7 @@ class Phase1BilateralClusterRunner:
         if q_err is not None:
             self.connected = False
             self.fallback_single_pc = True
+            self.last_remote_hr_16 = None
             questions.append(q_err)
             return ClusterTickSummary(
                 tick=rep.tick,
@@ -366,10 +437,13 @@ class Phase1BilateralClusterRunner:
         try:
             resp = self.fabric.recv_wave_ch0()
             rtt_ms = (time.perf_counter() - t0) * 1000.0
-            _, snap = _unpack_chord_response(resp)
+            hr_16, snap = _unpack_chord_response(resp)
             valid = snap.is_valid()
             if not valid:
                 self.torn_reads += 1
+            else:
+                # Retain real remote H_R chord so ToriMind & Observatory never run a fake local split!
+                self.last_remote_hr_16 = hr_16.clone()
             self.ch0_rtts_ms.append(rtt_ms)
             return ClusterTickSummary(
                 tick=rep.tick,
@@ -384,10 +458,11 @@ class Phase1BilateralClusterRunner:
         except (ConnectionError, OSError, ValueError):
             self.connected = False
             self.fallback_single_pc = True
+            self.last_remote_hr_16 = None
             q_drop = EpistemicQuestion(
                 why_syndrome="remote_lobe_offline",
                 what_anchor="ch0_wave_bus",
-                where_area=0,
+                where_area=43,
                 sigma_bilat=1.0,
                 tick=rep.tick,
             )

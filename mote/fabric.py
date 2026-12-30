@@ -16,6 +16,9 @@ from mote.callosum import EpistemicQuestion
 
 _HDR_STRUCT = struct.Struct("!BBHIII")  # magic, chan, flags, seq, payload_len, crc32
 _RANK1_TRACT_STRUCT = struct.Struct("<BBHffI")  # 16 B: src_u8, dst_u8, tract_u16, proj_f32, gain_f32, tick_u32
+_CH1_META_STRUCT = struct.Struct("<iIII")  # 16 B: col_id, tick, total_bytes, msg_id
+_FLAG_CH1_START = 0x01
+_FLAG_CH1_EOF = 0x02
 _MAGIC = 0x4D  # 'M'
 MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB hard allocation guard against corrupt length headers
 CH1_CHUNK_BYTES = 64 * 1024         # 64 KiB paced chunks prevent switch-buffer incast bursts
@@ -155,6 +158,14 @@ class FabricStats:
 
 def _tune_wave_socket(sock: socket.socket) -> None:
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for opt_name, opt_val in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 3), ("TCP_KEEPCNT", 3)):
+        opt = getattr(socket, opt_name, None)
+        if opt is not None:
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, opt, opt_val)
+            except OSError:
+                pass
     try:
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)  # DSCP EF
     except OSError:
@@ -183,55 +194,89 @@ class DualSocketWhiteMatterFabric:
         self._c1: Optional[socket.socket] = None
         self._seq0 = 0
         self._seq1 = 0
+        self._msg_id1 = 0
         self._lock0 = threading.Lock()
         self._lock1 = threading.Lock()
 
     def _drop_ch0(self) -> None:
-        if self._c0 is not None:
+        sock = self._c0
+        self._c0 = None
+        if sock is not None:
             try:
-                self._c0.close()
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            self._c0 = None
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def _drop_ch1(self) -> None:
-        if self._c1 is not None:
+        sock = self._c1
+        self._c1 = None
+        if sock is not None:
             try:
-                self._c1.close()
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            self._c1 = None
+            try:
+                sock.close()
+            except OSError:
+                pass
 
-    def listen_ephemeral(self) -> Tuple[int, int]:
+    def listen(self, port0: int = 0, port1: int = 0) -> Tuple[int, int]:
+        """Bind Channel-0 and Channel-1 sockets to fixed production ports (or 0 for ephemeral)."""
         s0 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s0.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s0.bind((self.host, 0))
-        s0.listen(2)
+        s0.bind((self.host, int(port0)))
+        s0.listen(4)
 
         s1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s1.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s1.bind((self.ch1_host, 0))
-        s1.listen(2)
+        s1.bind((self.ch1_host, int(port1)))
+        s1.listen(4)
 
         self._srv0, self._srv1 = s0, s1
         return s0.getsockname()[1], s1.getsockname()[1]
 
-    def accept_pair(self) -> None:
+    def listen_ephemeral(self) -> Tuple[int, int]:
+        return self.listen(0, 0)
+
+    def accept_pair(self, *, io_timeout: Optional[float] = 5.0, ch1_accept_timeout: float = 5.0) -> None:
         assert self._srv0 is not None and self._srv1 is not None
         c0, _ = self._srv0.accept()
         try:
             _tune_wave_socket(c0)
-            c1, _ = self._srv1.accept()
+            c0.settimeout(io_timeout)
+            prev_to = self._srv1.gettimeout()
+            self._srv1.settimeout(ch1_accept_timeout)
+            try:
+                c1, _ = self._srv1.accept()
+            finally:
+                self._srv1.settimeout(prev_to)
+            c1.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            c1.settimeout(max(5.0, io_timeout) if io_timeout is not None else None)
         except OSError:
             c0.close()
             raise
         self._c0, self._c1 = c0, c1
 
-    def connect_pair(self, port0: int, port1: int, timeout: float = 2.0) -> None:
+    def connect_pair(
+        self,
+        port0: int,
+        port1: int,
+        timeout: float = 2.0,
+        *,
+        io_timeout: Optional[float] = 5.0,
+    ) -> None:
         c0 = socket.create_connection((self.host, port0), timeout=timeout)
         try:
             _tune_wave_socket(c0)
+            # Clear aggressive connect timeout immediately after handshake
+            c0.settimeout(io_timeout)
             c1 = socket.create_connection((self.ch1_host, port1), timeout=timeout)
+            c1.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            c1.settimeout(max(5.0, io_timeout) if io_timeout is not None else None)
         except OSError:
             c0.close()
             raise
@@ -289,22 +334,41 @@ class DualSocketWhiteMatterFabric:
         return unpack_rank1_tract_projection(self.recv_wave_ch0())
 
     def send_dma_ch1(self, payload: bytes, col_id: int = -1, tick: int = 0) -> Optional[EpistemicQuestion]:
-        """Chunk-pace bulk DMA in <= 64 KiB slices including header overhead."""
+        """Chunk-pace bulk DMA with START/EOF framing & 16 B length header (supports 0 B .. 16 MiB)."""
         if self._c1 is None:
             self.stats.disconnect_questions += 1
             return EpistemicQuestion("remote_lobe_offline", "ch1_dma_bus", 0, 1.0, 0)
+        total = len(payload)
+        if total > MAX_FRAME_BYTES:
+            raise ValueError(f"DMA payload {total} exceeds MAX_FRAME_BYTES={MAX_FRAME_BYTES}.")
         with self._lock1:
             if self._c1 is None:
                 self.stats.disconnect_questions += 1
                 return EpistemicQuestion("remote_lobe_offline", "ch1_dma_bus", 0, 1.0, 0)
-            for off in range(0, len(payload), CH1_CHUNK_BYTES):
-                chunk = payload[off : off + CH1_CHUNK_BYTES]
+            self._msg_id1 = (self._msg_id1 + 1) & 0xFFFFFFFF
+            meta = _CH1_META_STRUCT.pack(int(col_id), int(tick) & 0xFFFFFFFF, total, self._msg_id1)
+            max_first = CH1_CHUNK_BYTES - _CH1_META_STRUCT.size
+            if total == 0:
+                slices = [(meta, _FLAG_CH1_START | _FLAG_CH1_EOF)]
+            else:
+                slices = []
+                first_end = min(total, max_first)
+                fl0 = _FLAG_CH1_START | (_FLAG_CH1_EOF if first_end == total else 0)
+                slices.append((meta + payload[:first_end], fl0))
+                off = first_end
+                while off < total:
+                    end = min(total, off + CH1_CHUNK_BYTES)
+                    fl = _FLAG_CH1_EOF if end == total else 0
+                    slices.append((payload[off:end], fl))
+                    off = end
+
+            for body, flags in slices:
                 self._seq1 += 1
-                frame = pack_frame(1, self._seq1, chunk)
+                frame = pack_frame(1, self._seq1, body, flags=flags)
                 self.pacer.consume(len(frame))
                 try:
                     self._c1.sendall(frame)
-                    self.stats.ch1_bytes_sent += len(chunk)
+                    self.stats.ch1_bytes_sent += len(body)
                 except OSError:
                     self._drop_ch1()
                     self.stats.disconnect_questions += 1
@@ -314,18 +378,41 @@ class DualSocketWhiteMatterFabric:
         return None
 
     def recv_dma_ch1(self) -> bytes:
+        """Receive & reassemble a complete START..EOF Channel-1 DMA payload (handles > 64 KiB)."""
         sock = self._c1
         if sock is None:
             raise ConnectionError("Channel 1 disconnected.")
-        try:
-            ch, _, _, payload = recv_frame(sock)
-        except OSError:
-            self._drop_ch1()
-            raise
-        if ch != 1:
-            raise ValueError(f"Expected channel 1 frame, got {ch}")
-        self.stats.ch1_bytes_recv += len(payload)
-        return payload
+        buf = bytearray()
+        expected_total: Optional[int] = None
+        while True:
+            try:
+                ch, flags, _, chunk = recv_frame(sock)
+            except OSError:
+                self._drop_ch1()
+                raise
+            if ch != 1:
+                raise ValueError(f"Expected channel 1 frame, got {ch}")
+            # Legacy single-chunk frame compatibility when no framing bits are set
+            if flags == 0 and expected_total is None:
+                self.stats.ch1_bytes_recv += len(chunk)
+                return chunk
+            if (flags & _FLAG_CH1_START) != 0:
+                if len(chunk) < _CH1_META_STRUCT.size:
+                    raise ValueError("Truncated Ch1 START metadata header.")
+                _, _, total_bytes, _ = _CH1_META_STRUCT.unpack_from(chunk, 0)
+                if total_bytes > MAX_FRAME_BYTES:
+                    raise ValueError(f"Ch1 total_bytes {total_bytes} exceeds MAX_FRAME_BYTES={MAX_FRAME_BYTES}.")
+                expected_total = int(total_bytes)
+                buf.extend(chunk[_CH1_META_STRUCT.size :])
+            else:
+                buf.extend(chunk)
+            self.stats.ch1_bytes_recv += len(chunk)
+            if expected_total is not None and len(buf) > expected_total:
+                raise ValueError("Ch1 reassembled payload exceeded declared total_bytes.")
+            if (flags & _FLAG_CH1_EOF) != 0:
+                if expected_total is not None and len(buf) != expected_total:
+                    raise ValueError(f"Ch1 payload truncated: got {len(buf)} B, expected {expected_total} B.")
+                return bytes(buf)
 
     def close(self) -> None:
         self._drop_ch0()

@@ -90,8 +90,8 @@ class ToriBrainObservatory:
         # Snapshot Tier-0 white-matter and cavity energies without mutating brain state
         conn = tori.connectome
         cav = tori.control_plane.areal_cavities.detach().float().cpu()
-        ff_e = (cav[:, 0, :64, :] ** 2).sum(dim=-1).mean(dim=-1).tolist()
-        fb_e = (cav[:, 1, :32, :] ** 2).sum(dim=-1).mean(dim=-1).tolist()
+        ff_e = (cav[0, :, :64, :] ** 2).sum(dim=-1).mean(dim=-1).tolist()
+        fb_e = (cav[1, :, :32, :] ** 2).sum(dim=-1).mean(dim=-1).tolist()
         pnn = conn.pnn_maturity_fp16.detach().float().cpu().tolist()
         mask = conn.structural_mask_bool.detach().float().cpu()
         myelin = conn.myelin_gain_fp16.detach().float().cpu()

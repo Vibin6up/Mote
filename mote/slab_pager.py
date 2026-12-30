@@ -40,8 +40,13 @@ _EXTENT_MAGIC = b"MTPG"
 #   [20:24] uint32 area_id
 #   [24:25] uint8 archetype
 #   [25:29] uint32 generation
-#   [29:128] zero reserved
-_MOTE_HDR_STRUCT = struct.Struct("<8HHHIBI")
+#   [29:31] uint16 omega_min_fp16
+#   [31:33] uint16 omega_span_fp16
+#   [33:34] uint8  ahp_mask_u8
+#   [34:35] uint8  omega_pack_magic (0xA5 when [2176:2560] carries 256 x 12-bit omega spectrum)
+#   [35:128] zero reserved
+_MOTE_HDR_STRUCT = struct.Struct("<8HHHIBIHHBB")
+_OMEGA_PACK_MAGIC = 0xA5
 
 
 def detect_host_simd_isa() -> str:
@@ -60,6 +65,39 @@ def detect_host_simd_isa() -> str:
     return "SCALAR"
 
 
+def _pack_omega_256x12b(omega_bx256: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+    """Vectorized pack of (B, 256) float32 omega spectra into (B, 384) uint8 (12 bits/spinor)."""
+    om = omega_bx256.detach().float().cpu().reshape(-1, 256)
+    b = int(om.shape[0])
+    om_min = om.amin(dim=-1)
+    om_span = (om.amax(dim=-1) - om_min).clamp_min(1e-6)
+    # Match quantized fp16 metadata values exactly for reconstruction fidelity
+    om_min_f16 = om_min.to(torch.float16)
+    om_span_f16 = om_span.to(torch.float16)
+    om_min_q = om_min_f16.float().unsqueeze(-1)
+    om_span_q = om_span_f16.float().clamp_min(1e-6).unsqueeze(-1)
+    q12 = torch.clamp(((om - om_min_q) / om_span_q * 4095.0).round(), 0, 4095).to(torch.int32)
+    even = q12[:, 0::2]
+    odd = q12[:, 1::2]
+    out = torch.empty((b, 384), dtype=torch.uint8)
+    out[:, 0::3] = (even & 0xFF).to(torch.uint8)
+    out[:, 1::3] = (((even >> 8) & 0x0F) | ((odd & 0x0F) << 4)).to(torch.uint8)
+    out[:, 2::3] = ((odd >> 4) & 0xFF).to(torch.uint8)
+    return out, om_min_f16, om_span_f16
+
+
+def _unpack_omega_256x12b(tail_bx384: Tensor, om_min_fp16: Tensor, om_span_fp16: Tensor) -> Tensor:
+    """Vectorized unpack of (B, 384) uint8 12-bit packed omega spectra -> (B, 256) float32."""
+    b = int(tail_bx384.shape[0])
+    b0 = tail_bx384[:, 0::3].to(torch.int32)
+    b1 = tail_bx384[:, 1::3].to(torch.int32)
+    b2 = tail_bx384[:, 2::3].to(torch.int32)
+    even = b0 | ((b1 & 0x0F) << 8)
+    odd = ((b1 >> 4) & 0x0F) | (b2 << 4)
+    q12 = torch.stack([even, odd], dim=-1).reshape(b, 256).float() * (1.0 / 4095.0)
+    return om_min_fp16.float().unsqueeze(-1) + q12 * om_span_fp16.float().unsqueeze(-1)
+
+
 def pack_mote_batch_to_2560b(
     *,
     psi_bx256x4: Tensor,
@@ -70,6 +108,8 @@ def pack_mote_batch_to_2560b(
     archetype_b: Tensor,
     generation_b: Tensor,
     nf4_taps_bx256_i32: Tensor,
+    omega_bx256: Optional[Tensor] = None,
+    ahp_mask_b: Optional[Tensor] = None,
 ) -> Tensor:
     """Vectorized pack of B active Motes into contiguous `(B, 2560)` `uint8` quiescent rows."""
     b = int(psi_bx256x4.shape[0])
@@ -84,28 +124,33 @@ def pack_mote_batch_to_2560b(
     )
     out[:, :1024] = psi_q
 
-    sc_u16 = scales_bx8_fp16.detach().cpu().to(torch.float16).reshape(b, 8).view(torch.uint16).tolist()
-    wo_u16 = w_out_scale_b_fp16.detach().cpu().to(torch.float16).reshape(b).view(torch.uint16).tolist()
-    om_u16 = omega_mean_b.detach().cpu().to(torch.float16).reshape(b).view(torch.uint16).tolist()
-    area_l = area_id_b.detach().cpu().reshape(b).tolist()
-    arch_l = archetype_b.detach().cpu().reshape(b).tolist()
-    gen_l = generation_b.detach().cpu().reshape(b).tolist()
+    if omega_bx256 is not None:
+        om_full = omega_bx256.detach().float().cpu().reshape(b, 256)
+    else:
+        om_full = omega_mean_b.detach().float().cpu().reshape(b, 1).expand(b, 256)
+    tail_384, om_min_f16, om_span_f16 = _pack_omega_256x12b(om_full)
+    out[:, 2176:2560] = tail_384
 
-    hdr_buf = bytearray(b * 128)
-    for i in range(b):
-        _MOTE_HDR_STRUCT.pack_into(
-            hdr_buf,
-            i * 128,
-            *sc_u16[i],
-            wo_u16[i],
-            om_u16[i],
-            int(area_l[i]) & 0xFFFFFFFF,
-            int(arch_l[i]) & 0xFF,
-            int(gen_l[i]) & 0xFFFFFFFF,
-        )
-    out[:, 1024:1152] = torch.frombuffer(hdr_buf, dtype=torch.uint8).view(b, 128)
+    ahp_u8 = (
+        ahp_mask_b.detach().cpu().to(torch.uint8).reshape(b)
+        if ahp_mask_b is not None
+        else torch.zeros((b,), dtype=torch.uint8)
+    )
 
-    # Pack (B, 256) int32 taps (1,024 B) + 384 B reserved zeros = 1,408 B NF4 region
+    # Vectorized header assembly (zero Python per-row torch.tensor allocations!)
+    hdr = out[:, 1024:1152]
+    hdr[:, 0:16] = scales_bx8_fp16.detach().cpu().to(torch.float16).reshape(b, 8).view(torch.uint8).reshape(b, 16)
+    hdr[:, 16:18] = w_out_scale_b_fp16.detach().cpu().to(torch.float16).reshape(b, 1).view(torch.uint8).reshape(b, 2)
+    hdr[:, 18:20] = omega_mean_b.detach().cpu().to(torch.float16).reshape(b, 1).view(torch.uint8).reshape(b, 2)
+    hdr[:, 20:24] = area_id_b.detach().cpu().to(torch.int32).reshape(b, 1).view(torch.uint8).reshape(b, 4)
+    hdr[:, 24] = archetype_b.detach().cpu().to(torch.uint8).reshape(b)
+    hdr[:, 25:29] = generation_b.detach().cpu().to(torch.int32).reshape(b, 1).view(torch.uint8).reshape(b, 4)
+    hdr[:, 29:31] = om_min_f16.reshape(b, 1).view(torch.uint8).reshape(b, 2)
+    hdr[:, 31:33] = om_span_f16.reshape(b, 1).view(torch.uint8).reshape(b, 2)
+    hdr[:, 33] = ahp_u8
+    hdr[:, 34] = _OMEGA_PACK_MAGIC
+
+    # Pack (B, 256) int32 taps (1,024 B) in [1152:2176]; [2176:2560] stores 256x12-bit omega!
     taps_u8 = nf4_taps_bx256_i32.detach().cpu().to(torch.int32).reshape(b, 256).view(torch.uint8).view(b, 1024)
     out[:, 1152:2176] = taps_u8
     return out
@@ -119,31 +164,38 @@ def unpack_mote_batch_from_2560b(rows_bx2560_u8: Tensor) -> Dict[str, Tensor]:
     b = int(raw.shape[0])
     psi = raw[:, :1024].view(torch.int8).float().reshape(b, 256, 4) * (1.0 / 127.0)
 
-    hdr_bytes = raw[:, 1024:1152].numpy().tobytes()
-    sc_u16 = torch.empty((b, 8), dtype=torch.uint16)
-    wo_u16 = torch.empty((b,), dtype=torch.uint16)
-    om_u16 = torch.empty((b,), dtype=torch.uint16)
-    area_i32 = torch.empty((b,), dtype=torch.int32)
-    arch_u8 = torch.empty((b,), dtype=torch.uint8)
-    gen_i32 = torch.empty((b,), dtype=torch.int32)
-    for i in range(b):
-        vals = _MOTE_HDR_STRUCT.unpack_from(hdr_bytes, i * 128)
-        sc_u16[i] = torch.tensor(vals[:8], dtype=torch.uint16)
-        wo_u16[i] = vals[8]
-        om_u16[i] = vals[9]
-        area_i32[i] = int(vals[10]) & 0x7FFFFFFF
-        arch_u8[i] = int(vals[11]) & 0xFF
-        gen_i32[i] = int(vals[12]) & 0x7FFFFFFF
+    hdr = raw[:, 1024:1152].contiguous()
+    sc_f16 = hdr[:, 0:16].clone().view(torch.float16).reshape(b, 8)
+    wo_f16 = hdr[:, 16:18].clone().view(torch.float16).reshape(b)
+    om_mean_f16 = hdr[:, 18:20].clone().view(torch.float16).reshape(b)
+    area_i32 = hdr[:, 20:24].clone().view(torch.int32).reshape(b) & 0x7FFFFFFF
+    arch_u8 = hdr[:, 24].clone()
+    gen_i32 = hdr[:, 25:29].clone().view(torch.int32).reshape(b) & 0x7FFFFFFF
+    om_min_f16 = hdr[:, 29:31].clone().view(torch.float16).reshape(b)
+    om_span_f16 = hdr[:, 31:33].clone().view(torch.float16).reshape(b)
+    ahp_u8 = hdr[:, 33].clone()
+    has_packed_om = hdr[:, 34] == _OMEGA_PACK_MAGIC
 
-    taps_i32 = raw[:, 1152:2176].contiguous().view(torch.int32).view(b, 256)
+    om_256 = _unpack_omega_256x12b(raw[:, 2176:2560].contiguous(), om_min_f16, om_span_f16)
+    legacy_mask = ~has_packed_om
+    if bool(legacy_mask.any().item()):
+        om_256 = torch.where(
+            legacy_mask.unsqueeze(-1),
+            om_mean_f16.float().unsqueeze(-1).expand(b, 256),
+            om_256,
+        )
+
+    taps_i32 = raw[:, 1152:2176].contiguous().view(torch.int32).view(b, 256).clone()
     return {
         "psi": psi,
-        "scales_fp16": sc_u16.view(torch.float16),
-        "w_out_scale_fp16": wo_u16.view(torch.float16),
-        "omega_mean": om_u16.view(torch.float16).float(),
+        "scales_fp16": sc_f16,
+        "w_out_scale_fp16": wo_f16,
+        "omega_mean": om_mean_f16.float(),
+        "omega_256": om_256,
         "area_id": area_i32,
         "archetype": arch_u8,
         "generation": gen_i32,
+        "ahp_mask": ahp_u8,
         "nf4_taps_u32": taps_i32,
     }
 
@@ -196,6 +248,11 @@ class MultiTierSlabPager:
             pin_memory=should_pin,
         )
 
+        # O(1) free-slot stacks + clock-hand cursor (eliminates O(18M) .nonzero() scans per tick!)
+        self._free_vram_stack: List[int] = list(range(self.pool.n_motes - 1, -1, -1))
+        self._free_warm_stack: List[int] = list(range(self.warm_ram_capacity_motes - 1, -1, -1))
+        self._vram_clock_hand: int = 0
+
         self.allocated_virtual_motes: int = 0
         self.next_cold_page_id: int = 0
         self.cold_bytes_written: int = 0
@@ -204,15 +261,48 @@ class MultiTierSlabPager:
         self.prefetches_total: int = 0
         self.dwell_blocks_total: int = 0
 
+    def _pop_free_warm_slot(self) -> int:
+        while self._free_warm_stack:
+            s = self._free_warm_stack.pop()
+            if int(self.warm_owner[s].item()) == -1:
+                return s
+        # Fall back to clock-hand oldest warm slot scan if stack exhausted
+        owners = self.warm_owner.clamp_min(0)
+        return int(torch.argmin(self.last_touch_tick[owners]).item())
+
     def _find_free_warm_slot(self) -> int:
-        free = (self.warm_owner == -1).nonzero(as_tuple=False)
-        if free.numel() > 0:
-            return int(free[0].item())
-        # Fall back to oldest-touched warm slot (caller should flush to cold during sleep if needed)
-        return int(torch.argmin(self.last_touch_tick[self.warm_owner.clamp_min(0)]).item())
+        return self._pop_free_warm_slot()
+
+    def _pop_free_vram_slot(self) -> int:
+        while self._free_vram_stack:
+            s = self._free_vram_stack.pop()
+            if int(self.vram_owner[s].item()) == -1:
+                return s
+        return -1
+
+    def _find_evictable_vram_slot(self, current_tick: int) -> int:
+        n = int(self.pool.n_motes)
+        cur = int(current_tick)
+        best_slot = -1
+        best_age = -1
+        start = self._vram_clock_hand % n
+        # Bounded O(min(n, 512)) clock sweep avoids scanning millions of slots per tick
+        scan = min(n, 512)
+        for step in range(scan):
+            idx = (start + step) % n
+            age = cur - int(self.vram_loaded_tick[idx].item())
+            if age >= self.min_dwell_ticks and age > best_age:
+                best_age = age
+                best_slot = idx
+        self._vram_clock_hand = (start + scan) % n
+        if best_slot >= 0 or scan == n:
+            return best_slot
+        ages = cur - self.vram_loaded_tick
+        best_idx = int(torch.argmax(ages).item())
+        return best_idx if int(ages[best_idx].item()) >= self.min_dwell_ticks else -1
 
     def allocate_virtual_motes(self, n_motes: int, *, seed: int = 2026) -> Tuple[int, int]:
-        """Allocate virtual Motes directly into contiguous warm RAM slab (flat tables, zero dicts)."""
+        """Allocate virtual Motes directly into contiguous warm RAM slab (O(1) stack, neutral NF4)."""
         count = int(n_motes)
         if count <= 0:
             return self.allocated_virtual_motes, self.allocated_virtual_motes
@@ -221,15 +311,21 @@ class MultiTierSlabPager:
         if end > self.max_virtual_motes:
             raise ValueError(f"Requested {end} virtual Motes exceeds max_virtual_motes={self.max_virtual_motes}.")
 
-        gen = torch.Generator(device="cpu").manual_seed(seed)
-        # Seed resting sub-unit Phi=0.50 equator spinors + valid metadata in vectorized chunks
-        free_slots = (self.warm_owner == -1).nonzero(as_tuple=False).reshape(-1)
-        if int(free_slots.numel()) < count:
+        if len(self._free_warm_stack) < count:
+            # Rebuild free stack once cleanly if cold flushes happened externally
+            self._free_warm_stack = (self.warm_owner == -1).nonzero(as_tuple=False).reshape(-1).flip(0).tolist()
+        if len(self._free_warm_stack) < count:
             raise RuntimeError(
-                f"Insufficient free warm RAM slots ({int(free_slots.numel())} < {count}); "
+                f"Insufficient free warm RAM slots ({len(self._free_warm_stack)} < {count}); "
                 "flush cold extents during sleep first."
             )
-        chosen_slots = free_slots[:count]
+        chosen_list = [self._free_warm_stack.pop() for _ in range(count)]
+        chosen_slots = torch.tensor(chosen_list, dtype=torch.long)
+
+        from mote.column_engine import default_laminar_nf4_taps_u32
+
+        base_taps = default_laminar_nf4_taps_u32(device="cpu")
+        gen = torch.Generator(device="cpu").manual_seed(seed)
         chunk = 512
         for off in range(0, count, chunk):
             sz = min(chunk, count - off)
@@ -241,15 +337,17 @@ class MultiTierSlabPager:
             scales = torch.full((sz, 8), 0.25, dtype=torch.float16)
             wo = torch.ones((sz,), dtype=torch.float16)
             om = torch.ones((sz,), dtype=torch.float32)
+            om_256 = torch.ones((sz, 256), dtype=torch.float32)
             area = (gids % 64).to(torch.int32)
             arch = torch.zeros((sz,), dtype=torch.uint8)
             gens = torch.zeros((sz,), dtype=torch.int32)
-            taps = torch.zeros((sz, 256), dtype=torch.int32)
+            taps = base_taps.unsqueeze(0).expand(sz, 256).contiguous()
             packed = pack_mote_batch_to_2560b(
                 psi_bx256x4=psi,
                 scales_bx8_fp16=scales,
                 w_out_scale_b_fp16=wo,
                 omega_mean_b=om,
+                omega_bx256=om_256,
                 area_id_b=area,
                 archetype_b=arch,
                 generation_b=gens,
@@ -282,26 +380,29 @@ class MultiTierSlabPager:
             self.dwell_blocks_total += 1
             return False
 
-        # Fold BF16 fast weights back into NF4 before deflating to 2,560 B
+        # Fold BF16 fast weights back into NF4 & release awake slot (prevents stale slot aliasing!)
         if overlay is not None:
             awake_slot = int(self.pool.col_awake_slots[vs].item())
             if 0 <= awake_slot < overlay.max_awake:
                 overlay.consolidate_slot_to_nf4(vs, awake_slot, self.pool.nf4_taps_u32, self.pool.scales_fp16)
+        self.pool.release_awake_slot(vs)
 
         row = pack_mote_batch_to_2560b(
             psi_bx256x4=self.pool.psi_pool[vs : vs + 1],
             scales_bx8_fp16=self.pool.scales_fp16[vs : vs + 1],
             w_out_scale_b_fp16=self.pool.w_out_scale_fp16[vs : vs + 1],
             omega_mean_b=self.pool.omega_pool[vs : vs + 1].mean(dim=-1),
+            omega_bx256=self.pool.omega_pool[vs : vs + 1],
             area_id_b=self.pool.col_area_ids[vs : vs + 1],
             archetype_b=self.pool.col_archetypes[vs : vs + 1],
             generation_b=self.mote_generation[gid : gid + 1],
+            ahp_mask_b=self.pool.col_ahp_mask[vs : vs + 1],
             nf4_taps_bx256_i32=self.pool.nf4_taps_u32[vs : vs + 1],
         )[0]
 
         ws = int(self.page_table_warm[gid].item())
         if ws < 0:
-            ws = self._find_free_warm_slot()
+            ws = self._pop_free_warm_slot()
             prev_owner = int(self.warm_owner[ws].item())
             if prev_owner >= 0 and prev_owner != gid:
                 self.page_table_warm[prev_owner] = -1
@@ -311,6 +412,8 @@ class MultiTierSlabPager:
         self.page_table_vram[gid] = -1
         self.vram_owner[vs] = -1
         self.vram_loaded_tick[vs] = -10_000
+        self.pool.col_ahp_mask[vs] = 0
+        self._free_vram_stack.append(vs)
         self.last_touch_tick[gid] = int(current_tick)
         self.evictions_total += 1
         return True
@@ -321,8 +424,9 @@ class MultiTierSlabPager:
         packed_ref = int(self.page_table_cold[global_mote_id].item())
         if packed_ref < 0:
             raise KeyError(f"Mote {global_mote_id} has no cold page entry.")
-        page_id = packed_ref >> 16
-        row_idx = packed_ref & 0xFFFF
+        # Base-819 addressing scales signed int32 to 2.14B Motes (~549.7B neurons, 0 B extra RAM).
+        page_id = packed_ref // MOTES_PER_COLD_EXTENT
+        row_idx = packed_ref % MOTES_PER_COLD_EXTENT
         raw = self.cold_store.read_live_page(page_id)
         off = COLD_EXTENT_HEADER_BYTES + row_idx * MOTE_QUIESCENT_BYTES
         return torch.frombuffer(bytearray(raw[off : off + MOTE_QUIESCENT_BYTES]), dtype=torch.uint8).clone()
@@ -334,10 +438,7 @@ class MultiTierSlabPager:
         *,
         overlay: Optional[AwakePlasticityOverlay] = None,
     ) -> Tuple[List[int], List[int]]:
-        """Page requested global Motes into hot VRAM slots (non-blocking prefetch stream on CUDA).
-
-        Returns `(resident_vram_slots, deferred_dwell_gids)`.
-        """
+        """Page requested global Motes into hot VRAM slots (O(1) stack + 256x12-bit omega restore)."""
         if isinstance(global_mote_ids, Tensor):
             gids = [int(x) for x in global_mote_ids.detach().cpu().reshape(-1).tolist()]
         else:
@@ -355,21 +456,19 @@ class MultiTierSlabPager:
                 slots_out.append(cur_vs)
                 continue
 
-            # Select a free VRAM slot or oldest evictable slot satisfying tau_dwell >= min_dwell_ticks
-            free = (self.vram_owner == -1).nonzero(as_tuple=False)
-            if free.numel() > 0:
-                target_vs = int(free[0].item())
-            else:
-                ages = int(current_tick) - self.vram_loaded_tick
-                eligible = (ages >= self.min_dwell_ticks).nonzero(as_tuple=False).reshape(-1)
-                if eligible.numel() == 0:
+            target_vs = self._pop_free_vram_slot()
+            if target_vs < 0:
+                target_vs = self._find_evictable_vram_slot(current_tick)
+                if target_vs < 0:
                     self.dwell_blocks_total += 1
                     deferred.append(gid)
                     continue
-                target_vs = int(eligible[int(torch.argmax(ages[eligible]).item())].item())
                 if not self.evict_vram_slot_to_warm(target_vs, current_tick, overlay=overlay):
                     deferred.append(gid)
                     continue
+                # evict_vram_slot_to_warm pushed target_vs onto _free_vram_stack; re-pop it cleanly
+                if self._free_vram_stack and self._free_vram_stack[-1] == target_vs:
+                    self._free_vram_stack.pop()
 
             ws = int(self.page_table_warm[gid].item())
             if ws >= 0:
@@ -379,22 +478,25 @@ class MultiTierSlabPager:
 
             unpacked = unpack_mote_batch_from_2560b(row)
             dev = self.pool.device
+            self.pool.release_awake_slot(target_vs)
             if self.prefetch_stream is not None:
                 with torch.cuda.stream(self.prefetch_stream):
                     self.pool.psi_pool[target_vs].copy_(unpacked["psi"][0].to(dev, non_blocking=True))
                     self.pool.scales_fp16[target_vs].copy_(unpacked["scales_fp16"][0].to(dev, non_blocking=True))
                     self.pool.w_out_scale_fp16[target_vs].copy_(unpacked["w_out_scale_fp16"][0].to(dev, non_blocking=True))
-                    self.pool.omega_pool[target_vs].fill_(float(unpacked["omega_mean"][0].item()))
+                    self.pool.omega_pool[target_vs].copy_(unpacked["omega_256"][0].to(dev, non_blocking=True))
                     self.pool.col_area_ids[target_vs].copy_(unpacked["area_id"][0].to(dev, non_blocking=True))
                     self.pool.col_archetypes[target_vs].copy_(unpacked["archetype"][0].to(dev, non_blocking=True))
+                    self.pool.col_ahp_mask[target_vs].copy_(unpacked["ahp_mask"][0].to(dev, non_blocking=True))
                     self.pool.nf4_taps_u32[target_vs].copy_(unpacked["nf4_taps_u32"][0].to(dev, non_blocking=True))
             else:
                 self.pool.psi_pool[target_vs].copy_(unpacked["psi"][0].to(dev))
                 self.pool.scales_fp16[target_vs].copy_(unpacked["scales_fp16"][0].to(dev))
                 self.pool.w_out_scale_fp16[target_vs].copy_(unpacked["w_out_scale_fp16"][0].to(dev))
-                self.pool.omega_pool[target_vs].fill_(float(unpacked["omega_mean"][0].item()))
+                self.pool.omega_pool[target_vs].copy_(unpacked["omega_256"][0].to(dev))
                 self.pool.col_area_ids[target_vs].copy_(unpacked["area_id"][0].to(dev))
                 self.pool.col_archetypes[target_vs].copy_(unpacked["archetype"][0].to(dev))
+                self.pool.col_ahp_mask[target_vs].copy_(unpacked["ahp_mask"][0].to(dev))
                 self.pool.nf4_taps_u32[target_vs].copy_(unpacked["nf4_taps_u32"][0].to(dev))
 
             self.mote_generation[gid] = unpacked["generation"][0]
@@ -441,9 +543,10 @@ class MultiTierSlabPager:
                 pos = COLD_EXTENT_HEADER_BYTES + r_idx * MOTE_QUIESCENT_BYTES
                 buf[pos : pos + MOTE_QUIESCENT_BYTES] = self.warm_slab_u8[ws].numpy().tobytes()
                 gid = int(self.warm_owner[ws].item())
-                self.page_table_cold[gid] = (page_id << 16) | r_idx
+                self.page_table_cold[gid] = page_id * MOTES_PER_COLD_EXTENT + r_idx
                 self.page_table_warm[gid] = -1
                 self.warm_owner[ws] = -1
+                self._free_warm_stack.append(ws)
             self.cold_store.stage_dirty_extent(page_id, bytes(buf))
             self.cold_bytes_written += EXTENT_ALIGN_BYTES
             written_pages.append(page_id)

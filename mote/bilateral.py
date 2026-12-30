@@ -37,8 +37,10 @@ def qmul_t(a: Tensor, b: Tensor) -> Tensor:
 
 
 def chebyshev_harmonic_chord_16d(q: Tensor) -> Tensor:
-    """Zero-SFU 1:2:3:4 quaternion Chebyshev harmonic chord concatenated into 16D."""
+    """Zero-SFU 1:2:3:4 quaternion Chebyshev harmonic chord over unit SU(2) carriers (||X||_16 == 2.0)."""
     flat = q.float().reshape(-1, 4)
+    # Normalize each spinor onto the unit S^3 phase carrier so sub-unit Phi never skews Sigma_bilat!
+    flat = flat / flat.norm(dim=-1, keepdim=True).clamp_min(1e-8)
     t1 = flat
     t2 = qmul_t(flat, flat)
     t3 = qmul_t(t2, flat)
@@ -303,35 +305,54 @@ class BilateralHemisphereController:
         *,
         dt: float = 0.025,
         area_idx: int = 0,
+        bucket_id: Optional[int] = None,
         pred_error: float = 0.0,
+        stim_energy: float = 1.0,
         action_made_progress: bool = True,
         awake_bf16_utilization: float = 0.0,
+        atp_burn_rate: float = 0.02,
+        env_temp_c: Optional[float] = None,
+        unconsolidated_load: float = 0.0,
         social_interaction: float = 0.0,
         human_speaking: bool = False,
         entity_verified: bool = False,
+        vocal_gaze_jacobian: Optional[Tensor] = None,
+        candidate_probs: Optional[Tensor] = None,
+        external_hr_chord_16: Optional[Tensor] = None,
     ) -> BilateralStepResult:
         self.tick += 1
 
         if self.use_cuda and self.stream_l is not None and self.stream_r is not None:
             with torch.cuda.stream(self.stream_l):
                 l16 = chebyshev_harmonic_chord_16d(state_left.to(self.dev_l)).mean(dim=0)
-            with torch.cuda.stream(self.stream_r):
-                r16 = chebyshev_harmonic_chord_16d(state_right.to(self.dev_r)).mean(dim=0)
+            if external_hr_chord_16 is None:
+                with torch.cuda.stream(self.stream_r):
+                    r16 = chebyshev_harmonic_chord_16d(state_right.to(self.dev_r)).mean(dim=0)
+                self.stream_r.synchronize()
+                r16_cpu = r16.cpu()
+            else:
+                r16_cpu = external_hr_chord_16.detach().float().cpu().reshape(16)
             self.stream_l.synchronize()
-            self.stream_r.synchronize()
             l16_cpu = l16.cpu()
-            r16_cpu = r16.cpu()
-            q_comb = torch.cat(
-                [state_left.detach().cpu().reshape(-1, 4), state_right.detach().cpu().reshape(-1, 4)],
-                dim=0,
+            q_comb = (
+                state_left.detach().cpu().reshape(-1, 4)
+                if external_hr_chord_16 is not None
+                else torch.cat(
+                    [state_left.detach().cpu().reshape(-1, 4), state_right.detach().cpu().reshape(-1, 4)],
+                    dim=0,
+                )
             )
         else:
             l16_cpu = chebyshev_harmonic_chord_16d(state_left).mean(dim=0)
-            r16_cpu = chebyshev_harmonic_chord_16d(state_right).mean(dim=0)
-            q_comb = torch.cat(
-                [state_left.detach().float().reshape(-1, 4), state_right.detach().float().reshape(-1, 4)],
-                dim=0,
-            )
+            if external_hr_chord_16 is not None:
+                r16_cpu = external_hr_chord_16.detach().float().cpu().reshape(16)
+                q_comb = state_left.detach().float().reshape(-1, 4)
+            else:
+                r16_cpu = chebyshev_harmonic_chord_16d(state_right).mean(dim=0)
+                q_comb = torch.cat(
+                    [state_left.detach().float().reshape(-1, 4), state_right.detach().float().reshape(-1, 4)],
+                    dim=0,
+                )
 
         # True 16D harmonic chord syndrome (catches higher-harmonic zero-mean phase divergence!)
         sigma, _, _ = bilateral_16d_syndrome(l16_cpu, r16_cpu)
@@ -348,19 +369,29 @@ class BilateralHemisphereController:
         e_cons = 0.5 * (1.0 + max(-1.0, min(1.0, cos_lr)))
         e_diss = 1.0 - e_cons
 
-        self._orthant_window.append(su2_orthant_bitmask(q_comb))
+        mask_obs = su2_orthant_bitmask(q_comb)
+        if external_hr_chord_16 is not None:
+            mask_obs |= su2_orthant_bitmask(r16_cpu.reshape(4, 4))
+        self._orthant_window.append(mask_obs)
         omask = self._window_orthant_mask()
 
         nm = self.homeostat.step(
             dt=dt,
             area_idx=area_idx,
+            bucket_id=bucket_id,
             pred_error=pred_error,
+            stim_energy=stim_energy,
             sigma_bilat=sigma,
             action_made_progress=action_made_progress,
             awake_bf16_utilization=awake_bf16_utilization,
+            atp_burn_rate=atp_burn_rate,
+            env_temp_c=env_temp_c,
+            unconsolidated_load=unconsolidated_load,
             social_interaction=social_interaction,
             human_speaking=human_speaking,
             entity_verified=entity_verified,
+            vocal_gaze_jacobian=vocal_gaze_jacobian,
+            candidate_probs=candidate_probs,
         )
         ahp_reset = False
         if nm.loop_break_triggered:
