@@ -86,3 +86,20 @@ Key Conceptual & Scientific Attribution:
     vs. inverse zeta-zero precision barrier).
   - Tsallis, C. (1988, Gini-Simpson / quadratic impurity lift); Frangos,
     D. C. (2026, ASPA qualitative geometric selection diagnostic).
+  - QCPF v1.3.0 Module 21 (clean-room mathematical literature references):
+    Onsager, L. (1944, 2D Ising exact solution); Kummer (parity character
+    involution); Lee, T. D., & Yang, C. N. (1952, circle-theorem zero modes);
+    Unsold, A. (1927, closed-shell multipole isotropy); Dehaene, S., &
+    Changeux, J.-P. (Global Neuronal Workspace); Vygotsky, L. S. (Zone of
+    Proximal Development, ZPD).
+  - Tier-A ZPD Cartridge Schema Attributions (permissive metadata specs only;
+    zero copyrighted data blobs vendored in git): CDC Developmental Milestones
+    (CC0-1.0), WHO GSED/D-score (CC-BY-4.0), Stanford Wordbank CSV (CC-BY-4.0),
+    CMUdict (BSD-2-Clause), Open English WordNet (CC-BY-4.0), BabyAI/Minigrid
+    (Apache-2.0), Crafter/Craftax (MIT), BEHAVIOR-1K bddl/ (MIT), Learning
+    Commons KG Open (CC-BY-4.0), Eedi Misconceptions (CC-BY-4.0), OpenSciEd
+    Middle School 6-8 (CC-BY-4.0), OpenStax STEM (CC-BY-4.0), NNG4
+    (Apache-2.0), RealAnalysisGame (Apache-2.0), miniF2F-lean4 (Apache-2.0),
+    mathlib4 / uw-math-ai/math-graph (Apache-2.0), OSSU CS/Math (MIT),
+    ATOMIC-2020 (CC-BY-4.0), ESCO/O*NET (CC-BY-4.0), Graph-of-Skills (MIT),
+    SkillNet (MIT).

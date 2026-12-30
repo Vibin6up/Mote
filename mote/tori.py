@@ -46,6 +46,7 @@ from mote.io_cradle import (
 )
 from mote.nf4 import AwakePlasticityOverlay
 from mote.pkm_router import ProductKeyThalamicRouter
+from mote.witness_jspace import ComovingNowSkewPadeBuffer, chartres_next_shell
 
 # Canonical `connectome_64.py` area indices (eliminating all legacy M4 Brodmann collisions!).
 V1_AREA_ID = AREA_INDEX_BY_NAME["V1_foveal"]       # 0
@@ -468,6 +469,9 @@ class ToriAwakeTickReport:
     dmn_hypothesis_id: Optional[str] = None
     epistemic_debt: float = 0.0
     gnw_associator_norm: float = 0.0
+    lee_yang_parity_gap: float = 0.0
+    chartres_shell_idx: int = 0
+    witness_norm_sq: float = 0.0
 
 
 class ToriMind:
@@ -564,6 +568,8 @@ class ToriMind:
         self.dictionaries = CorticalPredictiveDictionarySuite()
         self.pkm_specializer = PostMitosisPKMSpecializer()
         self.pager: Optional[object] = None
+        self.comoving_now = ComovingNowSkewPadeBuffer(n_modes=8, gamma_exit=0.35)
+        self._chartres_node: int = 0
 
         self.hypothesis_buffer: Dict[str, PendingHypothesis] = {}
         self.tick: int = 0
@@ -868,13 +874,23 @@ class ToriMind:
                 pkm_specializer=self.pkm_specializer,
             )
 
-        # Update proper-time autobiographical clock (dtau_ext vs dtau_int)
+        # Update proper-time autobiographical clock (dtau_ext vs dtau_int) & co-moving NOW horizon
         external_active = (aud.source_tag in (SourceTag.OTHER_AGENT, SourceTag.SELF_VOCAL)) or (vis is not None)
         self.clock.step_proper_time(dt, external_active=external_active)
+        now_inj = torch.zeros((self.comoving_now.n_modes,), dtype=torch.float64)
+        l5_mean_4 = step_sum.l5_out.detach().cpu().to(torch.float64).mean(dim=0)
+        now_inj[:4] = l5_mean_4
+        now_inj[4] = float(gnw_norm)
+        now_inj[5] = float(bilat.lee_yang_parity_gap)
+        now_inj[6] = float(cur_pred_err)
+        now_inj[7] = float(routing_debt)
+        now_state = self.comoving_now.step(dt=dt, inject=now_inj)
+        witness_norm_sq = float((now_state * now_state).sum().item())
 
         # Quiet-room Default-Mode silent inner reflection -> staged strictly as HYPOTHESIS
         dmn_hid: Optional[str] = None
         if aud.source_tag == SourceTag.QUIET_ROOM and vis is None:
+            self._chartres_node = chartres_next_shell(self._chartres_node)
             hid = f"dmn:{self.tick}"
             pred_128 = step_sum.l5_out.detach().cpu().float().reshape(-1)
             reps = (128 + pred_128.numel() - 1) // pred_128.numel()
@@ -905,6 +921,9 @@ class ToriMind:
             dmn_hypothesis_id=dmn_hid,
             epistemic_debt=routing_debt,
             gnw_associator_norm=gnw_norm,
+            lee_yang_parity_gap=float(bilat.lee_yang_parity_gap),
+            chartres_shell_idx=int(self._chartres_node),
+            witness_norm_sq=witness_norm_sq,
         )
 
     def sync_callosal_fano_frame(

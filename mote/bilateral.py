@@ -20,6 +20,7 @@ from mote.callosum import (
     octonion_associator,
 )
 from mote.motivation import NeuromodulatorOutput, ToriMotivationalHomeostat
+from mote.witness_jspace import lee_yang_callosal_commitment_split
 
 
 def qmul_t(a: Tensor, b: Tensor) -> Tensor:
@@ -222,6 +223,7 @@ class BilateralStepResult:
     question: Optional[EpistemicQuestion]
     neuromod: NeuromodulatorOutput
     ahp_reset_fired: bool
+    lee_yang_parity_gap: float = 0.0
 
 
 class BilateralHemisphereController:
@@ -356,6 +358,7 @@ class BilateralHemisphereController:
 
         # True 16D harmonic chord syndrome (catches higher-harmonic zero-mean phase divergence!)
         sigma, _, _ = bilateral_16d_syndrome(l16_cpu, r16_cpu)
+        ly_split = lee_yang_callosal_commitment_split(l16_cpu, r16_cpu)
         chord_vec = 0.5 * (l16_cpu[:4] + r16_cpu[:4])
         chord_norm = float(chord_vec.norm().item())
         if chord_norm > 1e-8:
@@ -431,4 +434,5 @@ class BilateralHemisphereController:
             question=question,
             neuromod=nm,
             ahp_reset_fired=ahp_reset,
+            lee_yang_parity_gap=float(ly_split["lee_yang_parity_gap"]),
         )

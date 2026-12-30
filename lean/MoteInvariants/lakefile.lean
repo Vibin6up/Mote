@@ -15,5 +15,6 @@ package «MoteInvariants» where
 lean_lib «MoteInvariants» where
   roots := #[
     `ColumnMoEAndClusterTopology,
-    `OctonionicAgencyAndCommunicatingCells
+    `OctonionicAgencyAndCommunicatingCells,
+    `IsingLayerJSpaceAndWitnessShells
   ]

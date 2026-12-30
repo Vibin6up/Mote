@@ -24,6 +24,56 @@ from mote.phase1_cluster import (
     RightHemisphereCompanionService,
 )
 from mote.tori import ToriMind
+from mote.zpd_curriculum import (
+    UniversalZPDCurriculumScheduler,
+    ZPDCartridgeManifest,
+    build_tier_a_seed_spine,
+    load_tier_b_pinned_mount,
+    load_zpd_manifest_file,
+)
+
+
+def _parse_tier_b_mount(spec_str: str) -> tuple[str, str, str]:
+    """Parse `spec_id:path:sha256` without breaking on extra colons in paths."""
+    parts = spec_str.split(":")
+    if len(parts) < 3:
+        raise ValueError(f"Expected --tier-b-mount in format spec_id:path:sha256, got {spec_str!r}.")
+    spec_id = parts[0].strip()
+    sha256 = parts[-1].strip()
+    mount_path = ":".join(parts[1:-1]).strip()
+    if not spec_id or not mount_path or not sha256:
+        raise ValueError(f"Invalid empty component in --tier-b-mount: {spec_str!r}.")
+    return spec_id, mount_path, sha256
+
+
+def _load_zpd_scheduler(
+    manifest_path: str = "",
+    tier_b_mounts: Optional[List[str]] = None,
+) -> UniversalZPDCurriculumScheduler:
+    manifests: List[ZPDCartridgeManifest] = []
+    if manifest_path:
+        manifests.append(load_zpd_manifest_file(manifest_path))
+    else:
+        manifests.append(build_tier_a_seed_spine())
+    for raw_mount in tier_b_mounts or []:
+        spec_id, mpath, expected_sha = _parse_tier_b_mount(raw_mount)
+        manifests.append(load_tier_b_pinned_mount(spec_id, mpath, expected_sha))
+    sched = UniversalZPDCurriculumScheduler(manifests)
+    sched.validate_all_licenses()
+    return sched
+
+
+def _cmd_zpd_validate(args: argparse.Namespace) -> int:
+    sched = _load_zpd_scheduler(args.zpd_manifest, args.tier_b_mount)
+    summary = sched.validate_all_licenses()
+    frontier_ids = [n.node_id for n in sched.frontier()[:5]]
+    print(
+        f"[mote zpd-validate] OK nodes={summary['node_count']} "
+        f"tier_a_schemas={summary['tier_a_schemas_registered']} "
+        f"tier_b_specs={summary['tier_b_specs_registered']} "
+        f"frontier={frontier_ids}"
+    )
+    return 0
 
 
 def compute_dynamic_pool_motes(
@@ -96,6 +146,13 @@ def _cmd_awake(args: argparse.Namespace) -> int:
             vocal_plant=VocalTractPlantSpec(active_backend="kelly_lochbaum_1d_v2")
         )
     )
+    zpd_sched: Optional[UniversalZPDCurriculumScheduler] = None
+    if args.zpd_manifest or args.tier_b_mount:
+        zpd_sched = _load_zpd_scheduler(args.zpd_manifest, args.tier_b_mount)
+        print(
+            f"[mote awake] ZPD curriculum loaded nodes={len(zpd_sched.nodes)} "
+            f"initial_frontier={[n.node_id for n in zpd_sched.frontier()[:3]]}"
+        )
     ckpt_dir = Path(args.ckpt_dir) if args.ckpt_dir else None
     tori = ToriMind(cfg=cfg, pool_capacity_motes=n_motes, device=dev, store_dir=ckpt_dir)
     tori.assign_canonical_64_areas()
@@ -205,7 +262,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_aw.add_argument("--ticks", type=int, default=0, help="0 runs continuously until SIGINT/SIGTERM")
     p_aw.add_argument("--hz", type=float, default=40.0)
     p_aw.add_argument("--report-every", type=int, default=40)
+    p_aw.add_argument("--zpd-manifest", default="", help="Optional path to compiled Tier-A ZPD JSON manifest")
+    p_aw.add_argument(
+        "--tier-b-mount",
+        action="append",
+        default=[],
+        help="Optional external read-only SHA-256-pinned Tier-B mount (spec_id:path:sha256)",
+    )
     p_aw.set_defaults(func=_cmd_awake)
+
+    p_zpd = sub.add_parser("zpd-validate", help="Validate ZPD manifest licenses, Tarjan SCC acyclicity & Tier-B pins")
+    p_zpd.add_argument("--zpd-manifest", default="", help="Optional Tier-A ZPD JSON manifest (defaults to seed spine)")
+    p_zpd.add_argument(
+        "--tier-b-mount",
+        action="append",
+        default=[],
+        help="Optional external read-only SHA-256-pinned Tier-B mount (spec_id:path:sha256)",
+    )
+    p_zpd.set_defaults(func=_cmd_zpd_validate)
 
     return parser
 

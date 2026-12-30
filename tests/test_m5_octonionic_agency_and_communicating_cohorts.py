@@ -48,8 +48,9 @@ class TestSprintM5OctonionicAgencyAndCohorts(unittest.TestCase):
     def test_01_lean_2_modules_21_theorems_and_immutable_byte_locks(self) -> None:
         self.assertGreaterEqual(tuple(int(p) for p in __version__.split(".")), (0, 5, 0))
         lock = json.loads((REPO_ROOT / "lean" / "MoteInvariants" / "SPEC_LOCK.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(lock["files"]), 2)
-        self.assertEqual(sum(len(v) for v in lock["theorems"].values()), 21)
+        self.assertGreaterEqual(len(lock["files"]), 2)
+        self.assertGreaterEqual(sum(len(v) for v in lock["theorems"].values()), 21)
+        self.assertEqual(len(lock["theorems"]["OctonionicAgencyAndCommunicatingCells.lean"]), 8)
 
         cp_spec = Tier0L2ControlPlaneSpec()
         self.assertEqual(MOTE_ACTIVE_BYTES, 8_192)
