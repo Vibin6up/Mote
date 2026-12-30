@@ -149,7 +149,7 @@ class GyrencephalicGrowthController:
         nf4_taps_u32: Tensor,
         scales_fp16: Tensor,
         w_out_scale_fp16: Tensor,
-        omega_pool: Tensor,
+        omega_pool: Optional[Tensor],
         col_area_ids: Tensor,
         col_archetypes: Tensor,
         count: int,
@@ -160,11 +160,12 @@ class GyrencephalicGrowthController:
         pool: Optional[object] = None,
         col_ahp_mask: Optional[Tensor] = None,
     ) -> int:
-        """Losslessly consolidate BF16 delta, pack full 256x12b omega + ahp_mask into 2,560 B."""
+        """Losslessly consolidate BF16 delta, pack full 256x12b omega + ahp_mask into 2,560 B (or 1,536 B on v2)."""
         if count <= 0:
             return 0
-        from mote.slab_pager import pack_mote_batch_to_2560b
+        from mote.slab_pager import pack_mote_batch_to_1536b_v2, pack_mote_batch_to_2560b
 
+        is_v2 = bool(getattr(pool, "is_v2", False)) or (omega_pool is None and pool is not None)
         candidates = [
             r for r in self.records.values() if r.is_awake and not r.is_neonatal_core
         ]
@@ -180,31 +181,60 @@ class GyrencephalicGrowthController:
                 if col_awake_slots is not None and overlay is not None:
                     slot = int(col_awake_slots[cid].item())
                     if slot >= 0:
-                        overlay.consolidate_slot_to_nf4(cid, slot, nf4_taps_u32, scales_fp16)
+                        overlay.consolidate_slot_to_nf4(
+                            cid, slot, nf4_taps_u32, scales_fp16, preserve_high_byte=is_v2
+                        )
                         if pool is not None and hasattr(pool, "release_awake_slot"):
                             pool.release_awake_slot(cid, overlay=overlay)  # type: ignore[attr-defined]
                         else:
                             col_awake_slots[cid] = -1
                             self._free_awake_slots.append(slot)
 
-                # 2. Pack full 2,560 B row preserving fp16 scales, 256x12-bit omega & ahp_mask
+                # 2. Pack full 2,560 B (v1) or 1,536 B (v2) row preserving scales, omega & ahp_mask
                 ahp_t = (
                     col_ahp_mask[cid : cid + 1]
                     if col_ahp_mask is not None
                     else torch.zeros((1,), dtype=torch.uint8, device=psi_pool.device)
                 )
-                packed = pack_mote_batch_to_2560b(
-                    psi_bx256x4=psi_pool[cid : cid + 1],
-                    scales_bx8_fp16=scales_fp16[cid : cid + 1],
-                    w_out_scale_b_fp16=w_out_scale_fp16[cid : cid + 1],
-                    omega_mean_b=omega_pool[cid : cid + 1].float().mean(dim=-1),
-                    omega_bx256=omega_pool[cid : cid + 1],
-                    area_id_b=col_area_ids[cid : cid + 1],
-                    archetype_b=col_archetypes[cid : cid + 1],
-                    generation_b=torch.tensor([rec.generation], dtype=torch.int32),
-                    ahp_mask_b=ahp_t,
-                    nf4_taps_bx256_i32=nf4_taps_u32[cid : cid + 1],
-                )
+                if is_v2:
+                    if omega_pool is not None:
+                        om_vec = omega_pool[cid : cid + 1]
+                    elif pool is not None and hasattr(pool, "decode_v2_omega"):
+                        om_vec = pool.decode_v2_omega(cid).unsqueeze(0)  # type: ignore[attr-defined]
+                    else:
+                        om_vec = torch.ones((1, 256), dtype=torch.float32, device=psi_pool.device)
+                    meta = getattr(pool, "scales_meta_fp16", None)
+                    moose_u = meta[cid : cid + 1, 12:16].contiguous().view(torch.bfloat16) if meta is not None else None
+                    moose_f = meta[cid : cid + 1, 16] if meta is not None else None
+                    two_o = meta[cid : cid + 1, 17:18].contiguous().view(torch.uint8)[:, 0] if meta is not None else None
+                    packed = pack_mote_batch_to_1536b_v2(
+                        psi_bx256x4=psi_pool[cid : cid + 1],
+                        scales_bx8_fp16=scales_fp16[cid : cid + 1],
+                        w_out_scale_b_fp16=w_out_scale_fp16[cid : cid + 1],
+                        omega_bx256=om_vec,
+                        area_id_b=col_area_ids[cid : cid + 1],
+                        archetype_b=col_archetypes[cid : cid + 1],
+                        generation_b=torch.tensor([rec.generation], dtype=torch.int32),
+                        nf4_taps_bx256_i32=nf4_taps_u32[cid : cid + 1],
+                        ahp_mask_b=ahp_t,
+                        moose_u_bx4_bf16=moose_u,
+                        moose_f_b_fp16=moose_f,
+                        two_o_code_b=two_o,
+                    )
+                else:
+                    assert omega_pool is not None
+                    packed = pack_mote_batch_to_2560b(
+                        psi_bx256x4=psi_pool[cid : cid + 1],
+                        scales_bx8_fp16=scales_fp16[cid : cid + 1],
+                        w_out_scale_b_fp16=w_out_scale_fp16[cid : cid + 1],
+                        omega_mean_b=omega_pool[cid : cid + 1].float().mean(dim=-1),
+                        omega_bx256=omega_pool[cid : cid + 1],
+                        area_id_b=col_area_ids[cid : cid + 1],
+                        archetype_b=col_archetypes[cid : cid + 1],
+                        generation_b=torch.tensor([rec.generation], dtype=torch.int32),
+                        ahp_mask_b=ahp_t,
+                        nf4_taps_bx256_i32=nf4_taps_u32[cid : cid + 1],
+                    )
                 self.quiescent_blobs[cid] = packed[0].numpy().tobytes()
             rec.is_awake = False
             if router is not None:
@@ -221,7 +251,7 @@ class GyrencephalicGrowthController:
         nf4_taps_u32: Tensor,
         scales_fp16: Tensor,
         w_out_scale_fp16: Tensor,
-        omega_pool: Tensor,
+        omega_pool: Optional[Tensor],
         col_area_ids: Tensor,
         col_archetypes: Tensor,
         router: Optional[ProductKeyThalamicRouter] = None,
@@ -229,20 +259,41 @@ class GyrencephalicGrowthController:
         overlay: Optional[AwakePlasticityOverlay] = None,
         col_ahp_mask: Optional[Tensor] = None,
     ) -> bool:
-        """Inflate a 2,560 B quiescent Mote back into VRAM preserving 256x12b omega & ahp_mask."""
+        """Inflate a 2,560 B (v1) or 1,536 B (v2) quiescent Mote back into VRAM."""
         cid = int(col_id)
         blob = self.quiescent_blobs.pop(cid, None)
         if blob is None:
             return False
-        from mote.slab_pager import unpack_mote_batch_from_2560b
+        if len(blob) == 1536:
+            from mote.slab_pager import unpack_mote_batch_from_1536b_v2
 
-        raw_row = torch.frombuffer(bytearray(blob), dtype=torch.uint8).view(1, 2560)
-        unpacked = unpack_mote_batch_from_2560b(raw_row)
-        psi_pool[cid].copy_(unpacked["psi"][0].to(psi_pool.device))
-        nf4_taps_u32[cid].copy_(unpacked["nf4_taps_u32"][0].to(nf4_taps_u32.device))
-        scales_fp16[cid].copy_(unpacked["scales_fp16"][0].to(scales_fp16.device))
-        w_out_scale_fp16[cid] = unpacked["w_out_scale_fp16"][0].to(w_out_scale_fp16.device)
-        omega_pool[cid].copy_(unpacked["omega_256"][0].to(omega_pool.device))
+            raw_row = torch.frombuffer(bytearray(blob), dtype=torch.uint8).view(1, 1536)
+            unpacked = unpack_mote_batch_from_1536b_v2(raw_row)
+            psi_pool[cid].copy_(unpacked["psi"][0].to(dtype=psi_pool.dtype, device=psi_pool.device))
+            taps_lo = unpacked["nf4_taps_u32"][0].to(nf4_taps_u32.device) & 0xFFFFFF
+            nf4_taps_u32[cid].copy_(taps_lo)
+            scales_fp16[cid].copy_(unpacked["scales_fp16"][0].to(scales_fp16.device))
+            w_out_scale_fp16[cid] = unpacked["w_out_scale_fp16"][0].to(w_out_scale_fp16.device)
+            meta = getattr(pool, "scales_meta_fp16", None)
+            if meta is not None:
+                meta[cid, 12:16].view(torch.bfloat16).copy_(unpacked["moose_u_bf16"][0].to(meta.device))
+                meta[cid, 16] = unpacked["moose_f_fp16"][0].to(meta.device)
+                meta[cid, 17:18].view(torch.uint8)[0] = unpacked["two_o_code"][0].to(meta.device)
+            if pool is not None and hasattr(pool, "encode_v2_omega"):
+                pool.encode_v2_omega(cid, unpacked["omega_256"][0].to(nf4_taps_u32.device))  # type: ignore[attr-defined]
+            elif omega_pool is not None:
+                omega_pool[cid].copy_(unpacked["omega_256"][0].to(omega_pool.device))
+        else:
+            from mote.slab_pager import unpack_mote_batch_from_2560b
+
+            raw_row = torch.frombuffer(bytearray(blob), dtype=torch.uint8).view(1, 2560)
+            unpacked = unpack_mote_batch_from_2560b(raw_row)
+            psi_pool[cid].copy_(unpacked["psi"][0].to(dtype=psi_pool.dtype, device=psi_pool.device))
+            nf4_taps_u32[cid].copy_(unpacked["nf4_taps_u32"][0].to(nf4_taps_u32.device))
+            scales_fp16[cid].copy_(unpacked["scales_fp16"][0].to(scales_fp16.device))
+            w_out_scale_fp16[cid] = unpacked["w_out_scale_fp16"][0].to(w_out_scale_fp16.device)
+            assert omega_pool is not None
+            omega_pool[cid].copy_(unpacked["omega_256"][0].to(omega_pool.device))
         col_area_ids[cid] = unpacked["area_id"][0].to(col_area_ids.device)
         col_archetypes[cid] = unpacked["archetype"][0].to(col_archetypes.device)
         if col_ahp_mask is not None:
@@ -269,7 +320,7 @@ class GyrencephalicGrowthController:
         nf4_taps_u32: Tensor,
         scales_fp16: Tensor,
         w_out_scale_fp16: Tensor,
-        omega_pool: Tensor,
+        omega_pool: Optional[Tensor],
         col_area_ids: Tensor,
         col_archetypes: Tensor,
         col_awake_slots: Optional[Tensor] = None,
@@ -283,6 +334,7 @@ class GyrencephalicGrowthController:
     ) -> GrowthTickReport:
         """Advance ages, update LP EMAs, run zero-shock readout budding, hibernate & criticality."""
         self.tick += 1
+        is_v2 = bool(getattr(pool, "is_v2", False)) or (omega_pool is None and pool is not None)
         for rec in self.records.values():
             if rec.is_awake:
                 rec.age_ticks += 1
@@ -361,11 +413,16 @@ class GyrencephalicGrowthController:
             if col_awake_slots is not None and overlay is not None:
                 p_slot = int(col_awake_slots[pid].item())
                 if p_slot >= 0:
-                    overlay.consolidate_slot_to_nf4(pid, p_slot, nf4_taps_u32, scales_fp16)
+                    overlay.consolidate_slot_to_nf4(
+                        pid, p_slot, nf4_taps_u32, scales_fp16, preserve_high_byte=is_v2
+                    )
 
             # Keep INTRA-COLUMN recurrent weights/scales INTACT; halve OUTGOING readout scale (Theorem 3!)
             nf4_taps_u32[child_id].copy_(nf4_taps_u32[pid])
-            scales_fp16[child_id].copy_(scales_fp16[pid])
+            if is_v2 and pool is not None and hasattr(pool, "scales_meta_fp16"):
+                pool.scales_meta_fp16[child_id].copy_(pool.scales_meta_fp16[pid])  # type: ignore[attr-defined]
+            else:
+                scales_fp16[child_id].copy_(scales_fp16[pid])
             half_out = (w_out_scale_fp16[pid].float() * 0.5).to(torch.float16)
             w_out_scale_fp16[pid] = half_out
             w_out_scale_fp16[child_id] = half_out
@@ -375,9 +432,15 @@ class GyrencephalicGrowthController:
 
             detune = self.freq_break / math.sqrt(1.0 + max(0, parent.generation))
             lo, hi = self.omega_bounds
-            p_om = omega_pool[pid].clone()
-            omega_pool[pid].copy_(torch.clamp(p_om * (1.0 - detune), min=lo, max=hi))
-            omega_pool[child_id].copy_(torch.clamp(p_om * (1.0 + detune), min=lo, max=hi))
+            if is_v2 and pool is not None and hasattr(pool, "decode_v2_omega") and hasattr(pool, "encode_v2_omega"):
+                p_om = pool.decode_v2_omega(pid).clone()  # type: ignore[attr-defined]
+                pool.encode_v2_omega(pid, torch.clamp(p_om * (1.0 - detune), min=lo, max=hi))  # type: ignore[attr-defined]
+                pool.encode_v2_omega(child_id, torch.clamp(p_om * (1.0 + detune), min=lo, max=hi))  # type: ignore[attr-defined]
+            else:
+                assert omega_pool is not None
+                p_om = omega_pool[pid].clone()
+                omega_pool[pid].copy_(torch.clamp(p_om * (1.0 - detune), min=lo, max=hi))
+                omega_pool[child_id].copy_(torch.clamp(p_om * (1.0 + detune), min=lo, max=hi))
 
             if router is not None:
                 from mote.connectome_64 import CANONICAL_64_AREAS

@@ -107,7 +107,7 @@ def unrank_4claw_index(idx: Tensor | int) -> Tensor:
 
     t = idx.detach().to(dtype=torch.int64)
     if t.numel() == 0:
-        return torch.empty((0, 4), dtype=torch.int64, device=t.device)
+        return torch.empty((*t.shape, 4), dtype=torch.int64, device=t.device)
     if bool((t < 0).any().item()) or bool((t >= GRANULE_4CLAW_PATTERNS).any().item()):
         raise IndexError(f"4-claw indices must lie in [0, {GRANULE_4CLAW_PATTERNS}).")
     flat = t.reshape(-1)
@@ -188,6 +188,10 @@ class MarrAlbus4ClawCerebellum:
     def storage_bytes(self) -> int:
         return int(self.cell_nf4_u8.numel() * self.cell_nf4_u8.element_size())
 
+    @property
+    def total_storage_bytes(self) -> int:
+        return self.storage_bytes + int(self.zone_scales_fp16.numel() * self.zone_scales_fp16.element_size())
+
     def _unpack_cells(self, cell_ids: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
         raw = self.cell_nf4_u8[cell_ids]  # (M, 2) uint8
         lut = nf4_lut16_tensor(self.device)
@@ -215,8 +219,11 @@ class MarrAlbus4ClawCerebellum:
         pos_t = torch.tensor(pos_list, dtype=torch.long, device=self.device)
         g_ids = rank_4claw_tuple(tuples)
         assert isinstance(g_ids, Tensor)
-        # Granule firing is the conjunctive mean of its 4 mossy claws (no dense weights)
-        g_act = s_raw[pos_t].mean(dim=-1)
+        # RMS-free conjunctive activity preserves bipolar [+2,+2,-2,-2] magnitude while keeping dominant sign.
+        raw_4 = s_raw[pos_t]
+        raw_sum = raw_4.sum(dim=-1)
+        g_sign = torch.where(raw_sum >= 0.0, torch.ones_like(raw_sum), -torch.ones_like(raw_sum))
+        g_act = g_sign * raw_4.abs().mean(dim=-1)
         return g_ids, g_act
 
     def forward_sparse(
@@ -225,11 +232,12 @@ class MarrAlbus4ClawCerebellum:
         *,
         top_m: int = 8,
         golgi_gain: float = 0.25,
+        cell_offset: int = 0,
     ) -> Dict[str, Tensor]:
         """Strictly causal feedforward Marr-Albus 4-claw sparse pass (zero recurrence)."""
         mf = mossy_64.detach().to(device=self.device, dtype=torch.float32).reshape(MOSSY_FIBERS_CANONICAL)
         g_ids, g_raw = self._active_granule_ids(mf, top_m=top_m)
-        cell_ids = g_ids % self.n_cells
+        cell_ids = (int(cell_offset) + g_ids) % self.n_cells
         w_purk, w_golgi, w_stell, w_bask = self._unpack_cells(cell_ids)
 
         # Golgi subtractive threshold + molecular-layer stellate/basket rational shunt
@@ -256,45 +264,62 @@ class MarrAlbus4ClawCerebellum:
         climbing_error: Tensor,
         *,
         lr: float = 0.05,
+        cell_offset: int = 0,
         step_seed: int | None = None,
     ) -> float:
-        """Apply Marr-Albus LTD/LTP teaching update to Purkinje 4-bit NF4 nibbles via Philox SR."""
+        """Apply Marr-Albus LTD/LTP teaching update to Purkinje 4-bit NF4 nibbles via Philox SR.
+
+        Safely aggregates colliding cell updates via `index_add_`, clamps FP16 zone scales
+        to `<= 65504.0` (never +Inf/NaN), and requantizes untouched neighbor cells in any
+        microzone whose shared FP16 scale increases.
+        """
         self._sr_step += 1
         seed = self._sr_step if step_seed is None else int(step_seed)
         g_ids = active_granule_ids.detach().to(device=self.device, dtype=torch.long).reshape(-1)
+        if g_ids.numel() == 0:
+            return 0.0
         g_act = granule_activity.detach().to(device=self.device, dtype=torch.float32).reshape(-1)
         err = climbing_error.detach().to(device=self.device, dtype=torch.float32).reshape(self.n_outputs)
-        cell_ids = g_ids % self.n_cells
+        cell_ids = (int(cell_offset) + g_ids) % self.n_cells
         out_idx = g_ids % self.n_outputs
 
         lut = nf4_lut16_tensor(self.device)
-        zones = (cell_ids // MICROZONE_SCALE_GROUP).clamp(0, int(self.zone_scales_fp16.shape[0]) - 1)
+        # Aggregate colliding deltas deterministically per unique cell_id before quantizing.
+        raw_delta = float(lr) * err[out_idx] * g_act
+        uniq_c, inv = torch.unique(cell_ids, return_inverse=True)
+        delta_agg = torch.zeros((int(uniq_c.numel()),), dtype=torch.float32, device=self.device)
+        delta_agg.index_add_(0, inv, raw_delta)
+
+        zones = (uniq_c // MICROZONE_SCALE_GROUP).clamp(0, int(self.zone_scales_fp16.shape[0]) - 1)
         sc_p = self.zone_scales_fp16[zones, 0].float().clamp_min(FP16_MIN_NORMAL)
-        raw_b0 = self.cell_nf4_u8[cell_ids, 0]
+        raw_b0 = self.cell_nf4_u8[uniq_c, 0]
         w_cur = lut[(raw_b0 & 0x0F).long()] * sc_p
+        w_new = torch.clamp(w_cur + delta_agg, min=-65_504.0, max=65_504.0)
 
-        # Classical Marr-Albus anti-Hebbian error-correcting rule: w <- w + lr * err * g_act
-        delta = float(lr) * err[out_idx] * g_act
-        w_new = w_cur + delta
-
-        # Grow zone scale softly only when an updated cell exceeds the zone ceiling
-        zone_max = sc_p.clone()
-        needed = w_new.abs()
-        new_sc_p = torch.maximum(zone_max, needed).clamp_min(FP16_MIN_NORMAL)
-        if bool((new_sc_p > sc_p).any().item()):
-            uniq_z = torch.unique(zones)
-            for z in uniq_z.tolist():
-                m_z = zones == int(z)
-                z_val = float(new_sc_p[m_z].max().item())
-                cur_val = float(self.zone_scales_fp16[int(z), 0].float().item())
-                if z_val > cur_val:
-                    self.zone_scales_fp16[int(z), 0] = torch.tensor(z_val, dtype=torch.float16, device=self.device)
+        # If a microzone's shared FP16 scale must grow, requantize ALL cells in that zone first
+        # so untouched neighbor weights do NOT get multiplied by (new_sc / old_sc)!
+        needed = w_new.abs().clamp(min=FP16_MIN_NORMAL, max=65_504.0)
+        if bool((needed > sc_p).any().item()):
+            for z_int in torch.unique(zones).tolist():
+                z = int(z_int)
+                m_z = zones == z
+                z_need = float(needed[m_z].max().item())
+                old_sc = float(self.zone_scales_fp16[z, 0].float().item())
+                if z_need > old_sc:
+                    new_sc = min(65_504.0, z_need)
+                    lo_i = z * MICROZONE_SCALE_GROUP
+                    hi_i = min(self.n_cells, lo_i + MICROZONE_SCALE_GROUP)
+                    b0_zone = self.cell_nf4_u8[lo_i:hi_i, 0]
+                    w_zone = lut[(b0_zone & 0x0F).long()] * old_sc
+                    nib_zone = _quantize_nf4_nibble_sr(w_zone / new_sc, lut, step_seed=seed + z + 1) & 0x0F
+                    self.cell_nf4_u8[lo_i:hi_i, 0] = (b0_zone & 0xF0) | nib_zone
+                    self.zone_scales_fp16[z, 0] = torch.tensor(new_sc, dtype=torch.float16, device=self.device)
             sc_p = self.zone_scales_fp16[zones, 0].float().clamp_min(FP16_MIN_NORMAL)
 
+        raw_b0_fresh = self.cell_nf4_u8[uniq_c, 0]
         new_nib = _quantize_nf4_nibble_sr(w_new / sc_p, lut, step_seed=seed) & 0x0F
-        # Deduplicate updates deterministically (keep last writer for same cell_id)
-        self.cell_nf4_u8[cell_ids, 0] = (raw_b0 & 0xF0) | new_nib
-        return float(delta.abs().mean().item()) if delta.numel() > 0 else 0.0
+        self.cell_nf4_u8[uniq_c, 0] = (raw_b0_fresh & 0xF0) | new_nib
+        return float(raw_delta.abs().mean().item())
 
     @staticmethod
     def scaling_audit(

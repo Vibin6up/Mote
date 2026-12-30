@@ -13,7 +13,7 @@
 
 | Phase | Hardware Configuration | Live Memory | Rich `32 B/n` | Quiescent `10 B/n` | Brain Scope | Status |
 | :--- | :--- | :---: | :---: | :---: | :--- | :---: |
-| **Phase 1 (PoC)** | **2 PCs hooked up today:** `9950X` (`64 GB` DDR5 / `58 GiB` OS, `1× 3090`, `2 TB` NVMe) + `1950X` (`64 GB` DDR4, `1× 3090`, `2 TB` NVMe) + SSDs | **`170 GiB`** (+ `4 TB` NVMe) | **`~5.0B` live** (`17.08B` `< 14%` NVMe) | **`~17.16B` live** | **Full `16.34B` cortex + `0.69B` subcortex + `50M` motor seed (`Mic` + `Speaker` + `Camera`)** | **Active (`M0`–`M4`)** |
+| **Phase 1 (PoC)** | **2 PCs hooked up today:** `9950X` (`64 GB` DDR5 / `58 GiB` OS, `1× 3090`, `2 TB` NVMe) + `1950X` (`64 GB` DDR4, `1× 3090`, `2 TB` NVMe) + SSDs | **`170 GiB`** (+ `4 TB` NVMe) | **`~5.0B` live** (`17.08B` `< 14%` NVMe) | **`~17.16B` live** | **Full `16.34B` cortex + `0.69B` subcortex + `50M` motor seed (`Mic` + `Speaker` + `Camera`)** | **Complete (`v0.9.0`)** |
 | **Phase 2A** | **`+3rd 3090` + `3× C6300 / 12× C6320p`** (`30` DIMMs: `3×4 + 9×2`) | **`1,346 GiB`** | `~40B – 43B` | `~135B` | Full brain + super-cortical lobes | After Gate `M-05` |
 | **Phase 2B** | Rack expansion (`36` DIMMs: `6×4 + 6×2` `2/4/2/4` alternation) | `1,538 GiB` | `~48B – 51B` | `~155B` | Expanded robotics/association | Optional upgrade |
 | **Phase 2C** | Rack expansion (`48` DIMMs: `12×4` uniform) | `1,922 GiB` | `~60B – 64B` | `~194B` | Multi-domain cluster | Optional upgrade |
@@ -29,7 +29,7 @@
 - [docs/TORI_BRAIN_BLUEPRINT.md](docs/TORI_BRAIN_BLUEPRINT.md) — Complete Phase-1 full-brain blueprint (`64` areas, `34,816 B` white-matter delay bus, 3-scope plasticity, Kelly–Lochbaum vocal tract, flat slab pager, and Sprints `B1–B5`).
 - [ARCHITECTURE_MASTER_PLAN.md](ARCHITECTURE_MASTER_PLAN.md) — `256`-spinor `Mote` tile anatomy, 5-tier hierarchy, gyrencephalic budding/ATP homeostasis, and two-phase roadmap (`M0`–`M6`).
 - `lean/MoteInvariants/` — Zero-Mathlib Lean `v4.14.0` formal proofs (`ColumnMoEAndClusterTopology.lean`, `OctonionicAgencyAndCommunicatingCells.lean`, `IsingLayerJSpaceAndWitnessShells.lean`, and `PostFP32TilesMooseLiftsAndWholeBrain2PC.lean`, `4` modules / `38` theorems, `0` `sorry`/`admit`/`axiom`, SHA-256 locked in `SPEC_LOCK.json`).
-- `mote/` — Full Phase-1 engine & runtime package (CUDA `SM_86` kernel, `witness_jspace.py`, `zpd_curriculum.py`, `phase1_cluster.py`, `vocal_waveguide.py`, `live_devices.py`, `observatory.py`, and `python3 -m mote` CLI).
+- `mote/` — Full Phase-1 engine & runtime package (CUDA `SM_86` `v1`/`v2` kernels, `cerebellum_4claw.py`, `functional_eval.py`, `witness_jspace.py`, `zpd_curriculum.py`, `phase1_cluster.py`, `vocal_waveguide.py`, `live_devices.py`, `observatory.py`, and `python3 -m mote` CLI).
 - `tests/` — Unit & formal-lock verification suite (`unittest`).
 
 ## Quick Start (`v0.9.0` Verification & Boot CLI)

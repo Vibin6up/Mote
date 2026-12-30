@@ -276,8 +276,11 @@ class MoteColumnSpec:
                 "bytes_per_neuron_quiescent_nf4": 10,
             }
         for field_name, val in defaults.items():
-            if getattr(self, field_name) < 0:
+            cur = getattr(self, field_name)
+            if cur == -1:
                 object.__setattr__(self, field_name, val)
+            elif cur < -1:
+                raise ValueError(f"{field_name} must be non-negative (or -1 for default), got {cur}.")
 
     @property
     def mote_hot_bytes(self) -> int:

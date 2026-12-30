@@ -483,6 +483,7 @@ class WitnessPriorRatioLedger:
         self._next_log_prior: Tensor = uniform.clone()
         self._pending_tick: Optional[int] = None
         self._pending_log_prior: Optional[Tensor] = None
+        self._last_recorded_tick: int = -1
         self.history: List[WitnessPriorRatioEntry] = []
 
     def reset_context(self) -> None:
@@ -491,26 +492,60 @@ class WitnessPriorRatioLedger:
         self._next_log_prior = uniform.clone()
         self._pending_tick = None
         self._pending_log_prior = None
+        self._last_recorded_tick = -1
         self.history.clear()
 
     def snapshot_pre_tick_prior(self, tick: int) -> Tensor:
         """Freeze and clone pre-tick baseline `log_p_t` BEFORE any sensory or plasticity write."""
+        t = int(tick)
+        if self._pending_tick is not None:
+            raise RuntimeError(
+                f"Cannot snapshot tick {t}: pending pre-tick snapshot for tick {self._pending_tick} is unrecorded."
+            )
+        if t <= self._last_recorded_tick:
+            raise RuntimeError(
+                f"Non-monotonic Witness tick {t} (last_recorded_tick={self._last_recorded_tick})."
+            )
         snap = self._next_log_prior.detach().clone()
-        self._pending_tick = int(tick)
+        self._pending_tick = t
         self._pending_log_prior = snap
         return snap.clone()
 
-    def record_posterior(self, tick: int, raw_evidence_logits: Tensor, *, ema_habit: float = 0.25) -> WitnessPriorRatioEntry:
+    def record_posterior(
+        self,
+        tick: int,
+        raw_evidence_logits: Tensor,
+        *,
+        ema_habit: float = 0.25,
+        overwrite_prior_with_posterior: bool = False,
+    ) -> WitnessPriorRatioEntry:
         """Record immutable `(log_p_t, log_q_t, log_q_t - log_p_t)` and advance prior for `t + 1`."""
         t = int(tick)
         if self._pending_tick != t or self._pending_log_prior is None:
-            log_p = self.snapshot_pre_tick_prior(t)
-        else:
-            log_p = self._pending_log_prior.detach().clone()
+            raise RuntimeError(
+                f"Unpaired/out-of-order Witness record_posterior(tick={t}); pending_tick={self._pending_tick}."
+            )
+        if t <= self._last_recorded_tick:
+            raise RuntimeError(
+                f"Non-monotonic Witness tick {t} (last_recorded_tick={self._last_recorded_tick})."
+            )
+        log_p = self._pending_log_prior.detach().clone()
         ev = raw_evidence_logits.detach().float().cpu().reshape(self.n_channels)
-        log_q = torch.log_softmax(ev, dim=0)
+        if bool(torch.isnan(ev).any().item()) or bool(torch.isposinf(ev).any().item()):
+            raise ValueError("raw_evidence_logits must not contain NaN or +Inf.")
+        # Clamp -Inf masked channels cleanly so log_softmax and KL never form 0 * (-Inf) = NaN.
+        if bool(torch.isneginf(ev).all().item()):
+            raise ValueError("raw_evidence_logits cannot be all -Inf.")
+        ev_safe = torch.where(torch.isneginf(ev), torch.full_like(ev, -1e9), ev)
+        log_q = torch.log_softmax(ev_safe, dim=0)
+        if overwrite_prior_with_posterior:
+            log_p = log_q.clone()
         log_ratio = log_q - log_p
-        kl = float((torch.exp(log_q) * log_ratio).sum().item())
+        q_prob = torch.exp(log_q)
+        kl_terms = torch.where(q_prob > 0.0, q_prob * log_ratio, torch.zeros_like(q_prob))
+        kl = float(kl_terms.sum().item())
+        if math.isnan(kl) or math.isinf(kl):
+            raise RuntimeError(f"Non-finite KL divergence detected at tick {t}: {kl}.")
         entry = WitnessPriorRatioEntry(
             tick=t,
             log_p_baseline=log_p.clone(),
@@ -525,6 +560,7 @@ class WitnessPriorRatioLedger:
         alpha = max(0.0, min(1.0, float(ema_habit)))
         blended = (1.0 - alpha) * log_p + alpha * log_q
         self._next_log_prior = torch.log_softmax(blended, dim=0).detach().clone()
+        self._last_recorded_tick = t
         self._pending_tick = None
         self._pending_log_prior = None
         return entry
@@ -585,6 +621,7 @@ class ToriMind:
         self.pool = SparseMoteColumnPool(
             n_motes=max(int(pool_capacity_motes), self.cfg.initial_motes),
             device=self.device,
+            spec=self.cfg.column_spec,
             control_plane=self.control_plane,
             max_awake=min(1024, max(256, int(pool_capacity_motes))),
         )
@@ -650,6 +687,7 @@ class ToriMind:
         self.pager: Optional[object] = None
         self.comoving_now = ComovingNowSkewPadeBuffer(n_modes=8, gamma_exit=0.35)
         self.witness_ledger = WitnessPriorRatioLedger(n_channels=64)
+        self._witness_overwrite_ablation: bool = False
         self._chartres_node: int = 0
 
         self.hypothesis_buffer: Dict[str, PendingHypothesis] = {}
@@ -661,7 +699,7 @@ class ToriMind:
         self._last_lombard_boost: float = 0.0
         self._prev_l23_64: Optional[Tensor] = None
         self._prev_pred_err: float = 0.0
-        self._next_k_budget: int = 256
+        self._next_k_budget: int = self.pool.k_active_max
         self._init_neonatal_subsystems()
 
     def attach_slab_pager(self, pager: object) -> None:
@@ -709,8 +747,10 @@ class ToriMind:
         return {name: True for name in BRAIN_SUBSYSTEM_ARCHITECTURE}
 
     def reset_witness_context(self) -> None:
-        """Clear Witness prior-ratio ledger so fresh runs never inherit stale habit priors."""
+        """Clear Witness prior-ratio ledger, co-moving NOW state, and Chartres shell index."""
         self.witness_ledger.reset_context()
+        self.comoving_now.state.zero_()
+        self._chartres_node = 0
 
     def close(self) -> None:
         self.control_plane.close()
@@ -803,7 +843,7 @@ class ToriMind:
         q126 = query_seed.repeat(3)[:126]
         if vis is not None:
             q126 = q126 + 0.5 * vis.face_object_vec_128[:126]
-        k_req = min(self._next_k_budget, 256, max(1, self.growth.awake_count))
+        k_req = min(self._next_k_budget, self.pool.k_active_max, max(1, self.growth.awake_count))
         routing, routing_debt = self.router.route_query_with_debt(q126, k_active=max(1, k_req))
         virtual_active_ids = routing.vram_hit_ids
         if self.pager is not None and int(routing.prefetch_miss_ids.numel()) > 0:
@@ -902,7 +942,7 @@ class ToriMind:
             stim_energy=max(1e-4, stim_e),
             action_made_progress=made_progress,
             awake_bf16_utilization=bf16_util,
-            atp_burn_rate=float(active_ids.numel()) / 256.0,
+            atp_burn_rate=float(active_ids.numel()) / float(self.pool.k_active_max),
             env_temp_c=env_temp_c,
             unconsolidated_load=bf16_util,
             social_interaction=1.0 if aud.source_tag == SourceTag.OTHER_AGENT else 0.0,
@@ -1011,8 +1051,17 @@ class ToriMind:
         witness_norm_sq = float((now_state * (now_state + xi_orth)).sum().item())
 
         # Record immutable Witness prior-likelihood log-ratio `ln(Q_t / p_t)` after tick evidence.
-        ev_logits_64 = l23_64.detach().float().cpu().norm(dim=-1) + 0.5 * l5_64.detach().float().cpu().norm(dim=-1)
-        w_entry = self.witness_ledger.record_posterior(self.tick, ev_logits_64)
+        cav_ff_64 = self.control_plane.areal_cavities[0, :, :64, :].detach().float().cpu().norm(dim=(1, 2))
+        trans_64 = (
+            l23_64.detach().float().cpu()[..., 1:].norm(dim=-1)
+            + 0.5 * l5_64.detach().float().cpu()[..., 1:].norm(dim=-1)
+        )
+        ev_logits_64 = cav_ff_64 + 2.0 * trans_64
+        w_entry = self.witness_ledger.record_posterior(
+            self.tick,
+            ev_logits_64,
+            overwrite_prior_with_posterior=self._witness_overwrite_ablation,
+        )
         w_log_p_mean = float(w_entry.log_p_baseline.mean().item())
         w_log_ratio_max = float(w_entry.sensory_log_ratio.abs().max().item())
         w_kl = float(w_entry.kl_surprise)

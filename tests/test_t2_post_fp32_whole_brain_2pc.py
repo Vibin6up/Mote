@@ -116,6 +116,9 @@ class TestT2PostFP32WholeBrain2PC(unittest.TestCase):
             self.assertNotRegex(code_only, r"\bsorry\b")
             self.assertNotRegex(code_only, r"\badmit\b")
             self.assertNotRegex(code_only, r"\baxiom\b")
+            self.assertNotRegex(code_only, r"\bunsafe\b")
+            self.assertNotRegex(code_only, r"@\[extern")
+            self.assertNotRegex(code_only, r"@\[implemented_by")
 
         lake_bin = shutil.which("lake")
         if lake_bin is None:
@@ -560,15 +563,195 @@ class TestT2PostFP32WholeBrain2PC(unittest.TestCase):
         self.assertIn("C6_PRIOR_OVERWRITE_ABLATION", table)
 
     def test_09_v08_tripwire_file_untouched(self) -> None:
-        proc = subprocess.run(
-            ["git", "diff", "v0.8.0", "--", "tests/test_v08_five_fixes.py"],
+        # Shallow-clone-safe exact SHA-256 lock on tests/test_v08_five_fixes.py (matches tag v0.8.0)
+        expected_sha = "6db094b0e8f5d4bbf41fe208e14c623e05f4535606a2e7861af42c1da3f22ab2"
+        fpath = REPO_ROOT / "tests" / "test_v08_five_fixes.py"
+        actual_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        self.assertEqual(actual_sha, expected_sha, "tests/test_v08_five_fixes.py SHA-256 mismatch vs v0.8.0!")
+        has_tag = subprocess.run(
+            ["git", "rev-parse", "--verify", "v0.8.0"],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, "", "tests/test_v08_five_fixes.py MUST remain 0-byte diff vs v0.8.0!")
+        if has_tag.returncode == 0:
+            proc = subprocess.run(
+                ["git", "diff", "v0.8.0", "--", "tests/test_v08_five_fixes.py"],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, "", "tests/test_v08_five_fixes.py MUST remain 0-byte diff vs v0.8.0!")
+
+    def test_10_stage4_red_team_regressions(self) -> None:
+        # 1. v2 pool has ZERO dead FP32 omega_pool & BF16-encoded Moose identity (0x3F80 = 1.0)
+        pool = SparseMoteColumnPool(n_motes=4, device="cpu", tile_format=TILE_FORMAT_V2_POST_FP32, max_awake=4)
+        self.assertIsNone(pool.omega_pool)
+        self.assertEqual(float(pool.scales_meta_fp16[0, 12:16].view(torch.bfloat16)[0].item()), 1.0)
+        custom_om = torch.linspace(0.6, 1.8, 256)
+        pool.encode_v2_omega(0, custom_om)
+        self.assertLess(float((pool.decode_v2_omega(0) - custom_om).abs().max().item()), 0.01)
+
+        # 2. consolidate_slot_to_nf4 preserves v2 d_omega high byte (bits 24..31)
+        ov = AwakePlasticityOverlay(max_awake=4, device="cpu")
+        ov.delta_w_bf16[0].fill_(0.05)
+        hi_before = (pool.nf4_domega_u32[0] >> 24) & 0xFF
+        ov.consolidate_slot_to_nf4(0, 0, pool.nf4_domega_u32, pool.scales_fp16, preserve_high_byte=True)
+        hi_after = (pool.nf4_domega_u32[0] >> 24) & 0xFF
+        self.assertTrue(torch.equal(hi_before, hi_after))
+        pool.control_plane.close()
+
+        # 3. v2 pager exclusive 1-for-1 swap preserves d_omega, moose_u, moose_f & blocks cold fmt mismatch
+        with tempfile.TemporaryDirectory(prefix="mote_rt_swap_") as td:
+            store = CoWMerkleCartridgeStore(td)
+            p_v2 = SparseMoteColumnPool(n_motes=2, device="cpu", tile_format=TILE_FORMAT_V2_POST_FP32, max_awake=2)
+            pager = MultiTierSlabPager(p_v2, max_virtual_motes=4, warm_ram_capacity_motes=2, cold_store=store)
+            p_v2.encode_v2_omega(0, custom_om)
+            p_v2.scales_meta_fp16[0, 12:16].view(torch.bfloat16).copy_(torch.tensor([0.6, 0.8, 0.0, 0.0], dtype=torch.bfloat16))
+            p_v2.scales_meta_fp16[0, 16] = torch.tensor(0.42, dtype=torch.float16)
+            pager.bind_existing_resident_columns([0, 1], current_tick=0)
+            pager.allocate_virtual_motes(2)
+            # Evict/swap gid=0 <-> gid=2 on a 100%-full warm slab without losing gid=2 or omega/moose!
+            loaded, _ = pager.prefetch_to_vram([2], current_tick=20)
+            self.assertEqual(len(loaded), 1)
+            loaded0, _ = pager.prefetch_to_vram([0], current_tick=40)
+            self.assertEqual(len(loaded0), 1)
+            slot0 = loaded0[0]
+            self.assertLess(float((p_v2.decode_v2_omega(slot0) - custom_om).abs().max().item()), 0.04)
+            self.assertAlmostEqual(float(p_v2.scales_meta_fp16[slot0, 16].item()), 0.42, places=2)
+            # Mismatched tile_format MUST raise ValueError
+            with self.assertRaises(ValueError):
+                MultiTierSlabPager(p_v2, max_virtual_motes=4, warm_ram_capacity_motes=2, tile_format=TILE_FORMAT_V1)
+            p_v2.control_plane.close()
+
+        # 4. Polar Express BF16 cushion eliminates kappa=1000 blowups
+        gen = torch.Generator().manual_seed(123)
+        for _ in range(10):
+            u, _ = torch.linalg.qr(torch.randn((32, 16), generator=gen))
+            v, _ = torch.linalg.qr(torch.randn((16, 16), generator=gen))
+            svs = torch.logspace(-3.0, 0.0, 16)
+            pe_out = polar_express_bf16(u @ torch.diag(svs) @ v.T)
+            self.assertTrue(bool(torch.isfinite(pe_out).all().item()))
+            self.assertLess(float(torch.linalg.svdvals(pe_out.float()).max().item()), 1.2)
+
+        # 5. bf16_self_correcting_inv_sqrt handles extreme scales & kappa=1500 without NaN/Inf/0
+        u16, _ = torch.linalg.qr(torch.randn((16, 16), generator=gen, dtype=torch.float64))
+        a_hi_k = u16 @ torch.diag(torch.linspace(1.0, 1500.0, 16, dtype=torch.float64)) @ u16.T
+        inv_hi = bf16_self_correcting_inv_sqrt(a_hi_k, steps=8)
+        self.assertTrue(bool(torch.isfinite(inv_hi).all().item()))
+        self.assertLess(float(inv_hi.norm().item()), 10.0)
+        self.assertTrue(bool(torch.isfinite(bf16_self_correcting_inv_sqrt(5e-12 * torch.eye(4))).all().item()))
+        self.assertGreater(float(bf16_self_correcting_inv_sqrt(1e10 * torch.eye(4)).norm().item()), 0.0)
+
+        # 6. Philox SR subnormal unbiasedness & overflow safety
+        x_sub = torch.full((40_000,), 5e-41, dtype=torch.float32)
+        sr_sub = bf16_philox_stochastic_round(x_sub, step_seed=7).float()
+        self.assertGreater(float(sr_sub.mean().item()), 2.5e-41)
+        self.assertLess(float(sr_sub.mean().item()), 8.0e-41)
+        self.assertTrue(bool(torch.isfinite(bf16_philox_stochastic_round(torch.tensor([-3.402e38, 3.402e38]))).all().item()))
+
+        # 7. True 48-element transitive GL_2(F_3) 2O codebook containing monStep (-x, w, -z, y)
+        self.assertEqual(len(OCTAHEDRAL_2O_CODEBOOK_48), 48)
+        self.assertEqual(len({e[0][0] for e in OCTAHEDRAL_2O_CODEBOOK_48}), 4)
+        self.assertIn(((1, 0, 3, 2), (-1, 1, -1, 1)), OCTAHEDRAL_2O_CODEBOOK_48)
+
+        # 8. Algebraic icosian 2I Galois twin sweep applies real non-zero rotation w/ exact sqrt(5) cancel
+        q_in = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+        g2 = icosahedral_2i_galois_twin_sweep(q_in)
+        self.assertTrue(torch.allclose(g2["recombined"], torch.tensor([0.5, 0.25, -0.25, 0.0], dtype=torch.float64), atol=1e-14))
+
+        # 9. Connectome fb_delayed Moose gauge covariance & post-init tract preservation
+        conn = WhiteMatterConnectome64(device="cpu")
+        conn.w_tract_fp16[40, 5] = 0.5
+        conn.myelin_gain_fp16[40, 5] = 1.0
+        conn.delay_ticks_u8[40, 5] = 1
+        conn.structural_mask_bool[40, 5] = True
+        conn.set_moose_link(2, 1, torch.tensor([0.6, 0.8, 0.0, 0.0]))
+        ff0 = torch.zeros((64, 4))
+        ff0[5] = torch.tensor([1.0, 0.0, 0.0, 0.0])
+        conn.reset_delay_rings()
+        conn.step_delay_ring(ff0, ff0)
+        out_ff, out_fb = conn.step_delay_ring(torch.zeros_like(ff0), torch.zeros_like(ff0))
+        # Area 40 (high hierarchy) <- Area 5 (low hierarchy) has SLN ~ 0.964, so (1-SLN) * 0.85 * 0.5 ~ 0.015.
+        self.assertGreater(float(out_ff[40].norm().item()), 0.05)
+        self.assertGreater(float(out_fb[40].norm().item()), 0.01)
+
+        # 10. Cerebellum 4-claw neighbor preservation & FP16 overflow clamp + cell_offset reachability
+        cb = MarrAlbus4ClawCerebellum(n_cells=8_192, n_outputs=16)
+        # Cell 0 sits in zone 0; update only cell 100 with a huge error to grow zone 0 scale.
+        before_c0 = float(cb._unpack_cells(torch.tensor([0]))[0].item())
+        cb.adapt_climbing_error(
+            torch.tensor([100]),
+            torch.tensor([10.0]),
+            torch.full((16,), 10.0),
+            lr=10.0,
+        )
+        after_c0 = float(cb._unpack_cells(torch.tensor([0]))[0].item())
+        self.assertLess(abs(after_c0 - before_c0), 0.15)
+        # Huge error never produces NaN/Inf FP16 zone scale
+        cb.adapt_climbing_error(
+            torch.tensor([100]),
+            torch.tensor([1e6]),
+            torch.full((16,), 1e6),
+            lr=1e6,
+        )
+        self.assertTrue(bool(torch.isfinite(cb.zone_scales_fp16).all().item()))
+        self.assertTrue(bool(torch.isfinite(cb.forward_sparse(torch.ones((64,)))["dentate_out"]).all().item()))
+
+        # 11. WitnessPriorRatioLedger rejects unpaired/duplicate calls and handles -Inf logits cleanly
+        led = WitnessPriorRatioLedger(n_channels=4)
+        with self.assertRaises(RuntimeError):
+            led.record_posterior(1, torch.zeros((4,)))
+        led.snapshot_pre_tick_prior(1)
+        with self.assertRaises(RuntimeError):
+            led.snapshot_pre_tick_prior(2)
+        e_inf = led.record_posterior(1, torch.tensor([1.0, float("-inf"), 0.0, 0.0]))
+        self.assertTrue(math.isfinite(e_inf.kl_surprise))
+        self.assertGreater(e_inf.kl_surprise, 0.0)
+
+        # 12. Real C3/C4/C6 ablations produce genuinely distinct dynamics vs C0
+        ab = run_functional_ablation_suite(n_ticks=4, pool_capacity_motes=256, device="cpu")
+        self.assertNotEqual(
+            ab["C3_KZ_ZERO_SHEET_UNCOUPLED"].metrics["mean_l23_energy"],
+            ab["C0_INTACT_SUSTAINED"].metrics["mean_l23_energy"],
+        )
+        self.assertNotEqual(
+            ab["C4_HOPF_S2_PHASE_ERASED"].metrics["mean_l23_energy"],
+            ab["C0_INTACT_SUSTAINED"].metrics["mean_l23_energy"],
+        )
+        self.assertEqual(ab["C6_PRIOR_OVERWRITE_ABLATION"].metrics["mean_abs_log_ratio_surprise"], 0.0)
+        self.assertEqual(ab["C6_PRIOR_OVERWRITE_ABLATION"].metrics["prior_identifiable_fraction"], 0.0)
+        self.assertGreater(ab["C0_INTACT_SUSTAINED"].metrics["mean_abs_log_ratio_surprise"], 0.0)
+
+        # 13. v2_post_fp32 ToriMind runs tick%4==0 growth path & round-trips BrainCheckpointManager
+        from mote.brain_checkpoint import BrainCheckpointManager
+        from mote.column_spec import ToriSeedConfig
+
+        cfg_v2 = ToriSeedConfig(column_spec=MoteColumnSpec(tile_format=TILE_FORMAT_V2_POST_FP32))
+        with tempfile.TemporaryDirectory(prefix="mote_rt_v2_ckpt_") as td:
+            t_v2 = ToriMind(cfg=cfg_v2, pool_capacity_motes=128, device="cpu")
+            try:
+                t_v2.assign_canonical_64_areas()
+                self.assertTrue(bool(getattr(t_v2.pool, "is_v2", False)))
+                for _ in range(4):
+                    t_v2.step_awake_tick(aec_mic_pcm=None, camera_rgb=None)
+                cm = BrainCheckpointManager(td)
+                cm.save_checkpoint(t_v2)
+                snap_psi = t_v2.pool.psi_pool_bf16.clone()
+                snap_taps = t_v2.pool.nf4_domega_u32.clone()
+                snap_meta = t_v2.pool.scales_meta_fp16.clone()
+                t_v2.pool.psi_pool_bf16.zero_()
+                t_v2.pool.nf4_domega_u32.zero_()
+                t_v2.pool.scales_meta_fp16.zero_()
+                cm.load_latest_checkpoint(t_v2)
+                self.assertTrue(torch.equal(t_v2.pool.psi_pool_bf16, snap_psi))
+                self.assertTrue(torch.equal(t_v2.pool.nf4_domega_u32, snap_taps))
+                self.assertTrue(torch.equal(t_v2.pool.scales_meta_fp16, snap_meta))
+            finally:
+                t_v2.close()
 
 
 if __name__ == "__main__":

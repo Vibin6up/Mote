@@ -266,12 +266,12 @@ class WhiteMatterConnectome64:
         # (keeps Tier-0 pinned white_matter_raw byte-locked at EXACTLY 34,816 B!).
         self.moose_u_bf16 = torch.zeros((64, 64, 4), dtype=torch.bfloat16, device=self.device)
         self.moose_u_bf16[..., 0] = 1.0
-        self.moose_f_fp16 = torch.zeros((64, 64), dtype=torch.float16, device=self.device)
+        # Default stiffness 1.0 everywhere so setting one link never kills post-init plastic tracts.
+        self.moose_f_fp16 = torch.ones((64, 64), dtype=torch.float16, device=self.device)
         self._moose_is_identity: bool = True
 
         if preserve_existing:
             self.structural_mask_bool = (self.w_tract_fp16.float().abs() > 0.0)
-            self.moose_f_fp16.copy_(self.structural_mask_bool.to(torch.float16))
         else:
             self.initialize_canonical_tracts()
 
@@ -454,17 +454,25 @@ class WhiteMatterConnectome64:
         self.structural_mask_bool = (w > 0.0).to(device=self.device)
         self.moose_u_bf16.zero_()
         self.moose_u_bf16[..., 0] = 1.0
-        self.moose_f_fp16.copy_(self.structural_mask_bool.to(torch.float16))
+        self.moose_f_fp16.fill_(1.0)
         self._moose_is_identity = True
 
     def set_moose_link(self, dst_area: int, src_area: int, u_quat_4: Tensor, *, stiffness: float = 1.0) -> None:
         """Set normalized bi-fundamental SU(2) link rotor `U_{dst, src}` (8 B BF16x4) & stiffness."""
-        d, s = int(dst_area) & 63, int(src_area) & 63
+        d, s = int(dst_area), int(src_area)
+        if not (0 <= d < 64 and 0 <= s < 64):
+            raise IndexError(f"Area indices must lie in [0, 63], got dst={d}, src={s}.")
         u = u_quat_4.detach().to(device=self.device, dtype=torch.float32).reshape(4)
         nrm = float(u.norm().item())
-        u_unit = u / nrm if nrm > 1e-8 else torch.tensor([1.0, 0.0, 0.0, 0.0], device=self.device)
+        if not math.isfinite(nrm) or nrm <= 1e-8 or not bool(torch.isfinite(u).all().item()):
+            u_unit = torch.tensor([1.0, 0.0, 0.0, 0.0], device=self.device, dtype=torch.float32)
+        else:
+            u_unit = u / nrm
+        st = float(stiffness)
+        if not math.isfinite(st):
+            raise ValueError(f"Moose stiffness must be finite, got {st}.")
         self.moose_u_bf16[d, s].copy_(u_unit.to(torch.bfloat16))
-        self.moose_f_fp16[d, s] = torch.tensor(max(0.0, float(stiffness)), dtype=torch.float16, device=self.device)
+        self.moose_f_fp16[d, s] = torch.tensor(max(0.0, st), dtype=torch.float16, device=self.device)
         self._moose_is_identity = False
 
     def moose_link_bytes(self) -> int:
@@ -512,8 +520,9 @@ class WhiteMatterConnectome64:
         if not self._moose_is_identity:
             u_f = self.moose_u_bf16.float()
             f_s = self.moose_f_fp16.float().unsqueeze(-1)
+            # Both ff_delayed and fb_delayed transport source s -> dst d via U_{d,s} (exact gauge covariance).
             ff_delayed = moose_covariant_transport(u_f, ff_delayed) * f_s
-            fb_delayed = moose_covariant_transport(_quat_conj(u_f), fb_delayed) * f_s
+            fb_delayed = moose_covariant_transport(u_f, fb_delayed) * f_s
 
         write_slot = self.tick % ring_len
         self.delay_ring_ff[write_slot].copy_(ff_in)

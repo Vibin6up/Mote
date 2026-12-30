@@ -137,6 +137,7 @@ class RightHemisphereCompanionService:
         pool_capacity_motes: int = 256,
         device: Optional[str] = None,
         persistent_daemon: bool = False,
+        tile_format: Optional[str] = None,
     ) -> None:
         self.cfg = cfg or Phase1ClusterConfig.for_loopback_test()
         self.d_right: float = 0.0
@@ -145,7 +146,9 @@ class RightHemisphereCompanionService:
         self.device = torch.device(dev_str)
         self.use_cuda_kernel = (self.device.type == "cuda") and torch.cuda.is_available()
         self.persistent_daemon = bool(persistent_daemon)
-        self.pool = SparseMoteColumnPool(n_motes=pool_capacity_motes, device=self.device)
+        self.pool = SparseMoteColumnPool(
+            n_motes=pool_capacity_motes, device=self.device, tile_format=tile_format
+        )
         # Vectorized right-hemisphere-biased canonical area init (< 0.2 ms even at 2.62M motes!)
         r_areas = [a for a in CANONICAL_64_AREAS if a.lateralization in ("R", "B")]
         idx = torch.arange(self.pool.n_motes, device=self.device) % len(r_areas)
@@ -601,19 +604,13 @@ class DualPCRamConfig:
         return self.hot_neurons + self.max_warm_only_neurons
 
     def sizing_report(self) -> Dict[str, object]:
-        fits_phase1 = self.live_capacity_neurons >= PHASE1_TARGET_BRAIN_NEURONS
-        fits_whole = (
-            self.live_capacity_neurons >= HUMAN_WHOLE_BRAIN_NEURONS
-            and (
-                self.warm_cortical_subcortical_neurons == 0
-                or self.split_warm_bytes_required <= self.warm_ram_bytes
-            )
-        )
         warm_used_ok = (
             self.split_warm_bytes_required <= self.warm_ram_bytes
             if self.warm_cortical_subcortical_neurons > 0
-            else True
+            else (self.cerebellar_cells * self.cerebellar_bytes_per_cell <= self.warm_ram_bytes)
         )
+        fits_phase1 = self.live_capacity_neurons >= PHASE1_TARGET_BRAIN_NEURONS and warm_used_ok
+        fits_whole = self.live_capacity_neurons >= HUMAN_WHOLE_BRAIN_NEURONS and warm_used_ok
         return {
             "label": self.label,
             "tile_format": self.tile_format,

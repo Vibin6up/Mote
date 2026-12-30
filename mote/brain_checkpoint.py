@@ -282,20 +282,34 @@ class BrainCheckpointManager:
         shard_formats: Dict[str, str] = {}
 
         # Shard 0: Stream Tier-0 control plane + VRAM column pool + BF16 overlay directly (zero full clone!)
-        s0_tensors = {
-            "control_plane_buffer": tori.control_plane.buffer,
-            "psi_pool": tori.pool.psi_pool,
-            "nf4_taps_u32": tori.pool.nf4_taps_u32,
-            "scales_fp16": tori.pool.scales_fp16,
-            "w_out_scale_fp16": tori.pool.w_out_scale_fp16,
-            "omega_pool": tori.pool.omega_pool,
-            "col_area_ids": tori.pool.col_area_ids,
-            "col_archetypes": tori.pool.col_archetypes,
-            "col_awake_slots": tori.pool.col_awake_slots,
-            "col_ahp_mask": tori.pool.col_ahp_mask,
-            "bf16_overlay": tori.overlay.delta_w_bf16,
-            "bf16_elig": tori.overlay.elig_bf16,
-        }
+        if bool(getattr(tori.pool, "is_v2", False)):
+            s0_tensors = {
+                "control_plane_buffer": tori.control_plane.buffer,
+                "psi_pool_bf16": tori.pool.psi_pool_bf16,
+                "nf4_domega_u32": tori.pool.nf4_domega_u32,
+                "scales_meta_fp16": tori.pool.scales_meta_fp16,
+                "col_area_ids": tori.pool.col_area_ids,
+                "col_archetypes": tori.pool.col_archetypes,
+                "col_awake_slots": tori.pool.col_awake_slots,
+                "col_ahp_mask": tori.pool.col_ahp_mask,
+                "bf16_overlay": tori.overlay.delta_w_bf16,
+                "bf16_elig": tori.overlay.elig_bf16,
+            }
+        else:
+            s0_tensors = {
+                "control_plane_buffer": tori.control_plane.buffer,
+                "psi_pool": tori.pool.psi_pool,
+                "nf4_taps_u32": tori.pool.nf4_taps_u32,
+                "scales_fp16": tori.pool.scales_fp16,
+                "w_out_scale_fp16": tori.pool.w_out_scale_fp16,
+                "omega_pool": tori.pool.omega_pool,
+                "col_area_ids": tori.pool.col_area_ids,
+                "col_archetypes": tori.pool.col_archetypes,
+                "col_awake_slots": tori.pool.col_awake_slots,
+                "col_ahp_mask": tori.pool.col_ahp_mask,
+                "bf16_overlay": tori.overlay.delta_w_bf16,
+                "bf16_elig": tori.overlay.elig_bf16,
+            }
         s0_tmp = self.shards_dir / f".stage_s0_e{new_epoch:06d}.mtck"
         s0_dig, _ = _write_streaming_tensor_shard(s0_tmp, s0_tensors, chunk_bytes=chunk_bytes)
         s0_name = f"s0_e{new_epoch:06d}_{s0_dig[:12]}.mtck"
@@ -466,20 +480,34 @@ class BrainCheckpointManager:
                 s1 = _deserialize_torch_payload(s1_raw)
 
                 # Restore Shard 0 (streaming MTCK0800 or legacy torch_meta)
-                s0_dsts = {
-                    "control_plane_buffer": tori.control_plane.buffer,
-                    "psi_pool": tori.pool.psi_pool,
-                    "nf4_taps_u32": tori.pool.nf4_taps_u32,
-                    "scales_fp16": tori.pool.scales_fp16,
-                    "w_out_scale_fp16": tori.pool.w_out_scale_fp16,
-                    "omega_pool": tori.pool.omega_pool,
-                    "col_area_ids": tori.pool.col_area_ids,
-                    "col_archetypes": tori.pool.col_archetypes,
-                    "col_awake_slots": tori.pool.col_awake_slots,
-                    "col_ahp_mask": tori.pool.col_ahp_mask,
-                    "bf16_overlay": tori.overlay.delta_w_bf16,
-                    "bf16_elig": tori.overlay.elig_bf16,
-                }
+                if bool(getattr(tori.pool, "is_v2", False)):
+                    s0_dsts = {
+                        "control_plane_buffer": tori.control_plane.buffer,
+                        "psi_pool_bf16": tori.pool.psi_pool_bf16,
+                        "nf4_domega_u32": tori.pool.nf4_domega_u32,
+                        "scales_meta_fp16": tori.pool.scales_meta_fp16,
+                        "col_area_ids": tori.pool.col_area_ids,
+                        "col_archetypes": tori.pool.col_archetypes,
+                        "col_awake_slots": tori.pool.col_awake_slots,
+                        "col_ahp_mask": tori.pool.col_ahp_mask,
+                        "bf16_overlay": tori.overlay.delta_w_bf16,
+                        "bf16_elig": tori.overlay.elig_bf16,
+                    }
+                else:
+                    s0_dsts = {
+                        "control_plane_buffer": tori.control_plane.buffer,
+                        "psi_pool": tori.pool.psi_pool,
+                        "nf4_taps_u32": tori.pool.nf4_taps_u32,
+                        "scales_fp16": tori.pool.scales_fp16,
+                        "w_out_scale_fp16": tori.pool.w_out_scale_fp16,
+                        "omega_pool": tori.pool.omega_pool,
+                        "col_area_ids": tori.pool.col_area_ids,
+                        "col_archetypes": tori.pool.col_archetypes,
+                        "col_awake_slots": tori.pool.col_awake_slots,
+                        "col_ahp_mask": tori.pool.col_ahp_mask,
+                        "bf16_overlay": tori.overlay.delta_w_bf16,
+                        "bf16_elig": tori.overlay.elig_bf16,
+                    }
                 if formats.get("0") == "mtck_stream_v1" or s0_fname.endswith(".mtck"):
                     _read_streaming_tensor_shard(s0_path, hashes[0], s0_dsts, chunk_bytes=chunk_bytes)
                 else:

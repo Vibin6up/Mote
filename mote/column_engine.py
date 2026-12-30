@@ -344,6 +344,12 @@ def mote_laminar_sparse_step_v2_pytorch(
         om_span = float(meta[10].item())
 
         psi = psi_pool_bf16[col_id].float().clone()
+        # Step-0 sanitization matching v2 CUDA kernel (blocks NaN/Inf & extreme BF16 ||psi|| >= 1.85e19).
+        nsq0 = (psi * psi).sum(dim=-1)
+        bad0 = ~((nsq0 >= 1e-12) & (nsq0 <= 1e24) & torch.isfinite(nsq0))
+        if bool(bad0.any().item()):
+            reseed = torch.tensor([1.0, 0.0, 0.0, 0.0] if unit_mode else [0.2, 0.0, 0.0, 0.0], device=device)
+            psi = torch.where(bad0.unsqueeze(-1), reseed, psi)
         packed_word = nf4_domega_u32[col_id]
         d_om_u8 = ((packed_word >> 24) & 0xFF).float()
         omega_raw = om_min + (d_om_u8 * (1.0 / 255.0)) * om_span
@@ -435,10 +441,10 @@ def mote_laminar_sparse_step_v2_pytorch(
                     psi = torch.where(bad.unsqueeze(-1), torch.tensor([1.0, 0.0, 0.0, 0.0], device=device), psi)
                     phi_raw = torch.where(bad, torch.ones_like(phi_raw), phi_raw)
                 if polish_enabled:
-                    big = phi_raw > 2.75
-                    if bool(big.any().item()):
+                    oob = (phi_raw < 0.5) | (phi_raw > 1.5)
+                    if bool(oob.any().item()):
                         rs = torch.rsqrt(phi_raw.clamp_min(1e-12)).unsqueeze(-1)
-                        psi = torch.where(big.unsqueeze(-1), psi * rs, psi)
+                        psi = torch.where(oob.unsqueeze(-1), psi * rs, psi)
                         phi_raw = (psi * psi).sum(dim=-1)
                     pol = (1.5 - 0.5 * phi_raw).unsqueeze(-1)
                     psi = (psi * pol).to(torch.bfloat16).float()
@@ -482,7 +488,7 @@ def mote_laminar_sparse_step_v2_pytorch(
                 if polish_enabled:
                     nsq = (psi * psi).sum(dim=-1)
                     r_ratio = nsq / phi_new.clamp_min(1e-6)
-                    safe_p = torch.isfinite(r_ratio) & (r_ratio > 0.05) & (r_ratio <= 2.75)
+                    safe_p = torch.isfinite(r_ratio) & (r_ratio >= 0.5) & (r_ratio <= 1.5)
                     pol = torch.where(safe_p, 1.5 - 0.5 * r_ratio, torch.ones_like(r_ratio)).unsqueeze(-1)
                     psi = psi * pol
                 psi = psi.to(torch.bfloat16).float()
@@ -611,26 +617,35 @@ class SparseMoteColumnPool:
         self.bf16_overlay = torch.zeros((self.max_awake, 256, 6), dtype=torch.bfloat16, device=self.device)
 
         if self.is_v2:
-            # Exact 4,096 B/Mote active tile layout:
-            #   2,048 B BF16x4 psi + 1,024 B uint32 (24b NF4 + 8b d_omega) + 1,024 B FP16 scales/meta/Moose
+            # Exact 4,096 B/Mote active tile layout (ZERO dead FP32 omega_pool allocation!):
+            #   2,048 B BF16x4 psi + 1,024 B uint32 (24b NF4 + 8b d_omega) + 1,024 B FP16/BF16 meta/Moose
+            # Meta slot layout (512 x FP16 = 1,024 B, 8-byte aligned Moose rotor at offset 24 B):
+            #   [0:8]   8 x FP16 warp NF4 scales
+            #   [8]     FP16 w_out_scale
+            #   [9]     FP16 om_min
+            #   [10]    FP16 om_span
+            #   [11]    reserved pad (keeps offset 24 B 8-byte aligned)
+            #   [12:16] 4 x BF16 Moose U link rotor (view(torch.bfloat16))
+            #   [16]    FP16 Moose stiffness f_ab
+            #   [17]    uint16 two_o_code / flags
             self.psi_pool_bf16 = torch.zeros((self.n_motes, 256, 4), dtype=torch.bfloat16, device=self.device)
             self.psi_pool_bf16[..., 0] = 0.70703125  # Phi ~ 0.50 equator in BF16
             base_taps = default_laminar_nf4_taps_u32(device=self.device) & 0xFFFFFF
-            # Default 8-bit d_omega = 0 -> omega == om_min (1.0f)
             self.nf4_domega_u32 = base_taps.unsqueeze(0).expand(self.n_motes, 256).contiguous()
             self.scales_meta_fp16 = torch.zeros((self.n_motes, 512), dtype=torch.float16, device=self.device)
             self.scales_meta_fp16[:, :8].fill_(0.25)   # 8 warp NF4 scales
             self.scales_meta_fp16[:, 8].fill_(1.0)     # w_out_scale
             self.scales_meta_fp16[:, 9].fill_(1.0)     # om_min
             self.scales_meta_fp16[:, 10].fill_(0.0)    # om_span
-            self.scales_meta_fp16[:, 11].fill_(1.0)    # Moose U_w identity
-            self.scales_meta_fp16[:, 15].fill_(1.0)    # Moose stiffness f_ab
-            # Views kept for ergonomic interoperability with existing helpers
+            # Write BF16 1.0 (0x3F80), NOT FP16 1.0 (0x3C00 = 2^-7 in BF16!)
+            self.scales_meta_fp16[:, 12:16].view(torch.bfloat16)[:, 0].fill_(1.0)
+            self.scales_meta_fp16[:, 16].fill_(1.0)    # Moose stiffness f_ab
+            # Lightweight views (no extra VRAM allocated!)
             self.psi_pool = self.psi_pool_bf16
             self.nf4_taps_u32 = self.nf4_domega_u32
             self.scales_fp16 = self.scales_meta_fp16[:, :8]
             self.w_out_scale_fp16 = self.scales_meta_fp16[:, 8]
-            self.omega_pool = torch.ones((self.n_motes, 256), dtype=torch.float32, device=self.device)
+            self.omega_pool = None  # Zero dead FP32 allocation on v2!
         else:
             self.psi_pool = torch.zeros((self.n_motes, 256, 4), dtype=torch.float32, device=self.device)
             self.psi_pool[..., 0] = 0.70710678  # resting sub-unit Phi = 0.50 equator
@@ -916,20 +931,55 @@ class SparseMoteColumnPool:
         )
         return MotePoolStepSummary(phi_mean=pm, g_plast=gp, l23_err=l23, l5_out=l5, launch_rc=0)
 
+    def decode_v2_omega(self, col_id: int) -> Tensor:
+        """Decode `(256,)` float32 carrier frequencies on-demand from packed v2 tile."""
+        cid = int(col_id)
+        if not self.is_v2:
+            assert self.omega_pool is not None
+            return self.omega_pool[cid].float()
+        om_min = self.scales_meta_fp16[cid, 9].float()
+        om_span = self.scales_meta_fp16[cid, 10].float()
+        d_om_u8 = ((self.nf4_domega_u32[cid] >> 24) & 0xFF).float()
+        return om_min + (d_om_u8 * (1.0 / 255.0)) * om_span
+
+    def encode_v2_omega(self, col_id: int, omega_256: Tensor) -> None:
+        """Encode `(256,)` float32 carrier frequencies into v2 `(om_min, om_span, 8-bit d_omega)`."""
+        cid = int(col_id)
+        if not self.is_v2:
+            assert self.omega_pool is not None
+            self.omega_pool[cid].copy_(omega_256.to(self.device, dtype=torch.float32).reshape(256))
+            return
+        om = omega_256.detach().to(device=self.device, dtype=torch.float32).reshape(256)
+        om_min = om.amin().to(torch.float16)
+        om_span = (om.amax() - om.amin()).clamp_min(0.0).to(torch.float16)
+        self.scales_meta_fp16[cid, 9] = om_min
+        self.scales_meta_fp16[cid, 10] = om_span
+        span_f = float(om_span.float().item())
+        if span_f > 1e-8:
+            d_u8 = torch.clamp(((om - om_min.float()) / span_f * 255.0).round(), 0, 255).to(torch.int32)
+        else:
+            d_u8 = torch.zeros((256,), dtype=torch.int32, device=self.device)
+        taps = self.nf4_domega_u32[cid] & 0xFFFFFF
+        self.nf4_domega_u32[cid].copy_(taps | (d_u8 << 24))
+
     def bind_shared_cohort_template(self, template_col_id: int, cohort_col_ids: Tensor) -> int:
         """Share one canonical NF4 intra-column tap template across a cohort of distinct area Motes."""
         tid = int(template_col_id)
         if not (0 <= tid < self.n_motes):
             raise IndexError(f"template_col_id {tid} out of range [0, {self.n_motes}).")
         ids = cohort_col_ids.detach().to(device=self.device, dtype=torch.long).reshape(-1)
-        tmpl_taps = self.nf4_taps_u32[tid].clone()
+        tmpl_taps = (self.nf4_domega_u32[tid] & 0xFFFFFF).clone() if self.is_v2 else self.nf4_taps_u32[tid].clone()
         tmpl_scales = self.scales_fp16[tid].clone()
         count = 0
         for cid_t in ids.tolist():
             cid = int(cid_t)
             if not (0 <= cid < self.n_motes):
                 raise IndexError(f"cohort col_id {cid} out of range [0, {self.n_motes}).")
-            self.nf4_taps_u32[cid].copy_(tmpl_taps)
+            if self.is_v2:
+                keep_om = self.nf4_domega_u32[cid] & ~0xFFFFFF
+                self.nf4_domega_u32[cid].copy_(tmpl_taps | keep_om)
+            else:
+                self.nf4_taps_u32[cid].copy_(tmpl_taps)
             self.scales_fp16[cid].copy_(tmpl_scales)
             count += 1
         return count

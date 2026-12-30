@@ -84,9 +84,20 @@ def _make_deterministic_stim_sequence(n_ticks: int, seed: int = 2026) -> List[Te
 
 
 def _apply_hopf_erasure(state_4: Tensor) -> Tensor:
-    """Erase Z_2 sign and right U(1) fiber via quadratic Ad / Hopf S^2 projection."""
-    s2 = hopf_project_s2(state_4)
-    return torch.cat([torch.zeros_like(s2[..., :1]), s2], dim=-1)
+    """Erase Z_2 sign and right U(1) fiber via quadratic Ad / Hopf S^2 projection (norm-matched)."""
+    orig_n = state_4.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    s2 = hopf_project_s2(state_4 / orig_n)
+    return torch.cat([torch.zeros_like(s2[..., :1]), s2 * orig_n], dim=-1)
+
+
+def _zero_vertical_warp_taps(pool: object) -> None:
+    """Mask inter-warp vertical NF4 taps k in (4, 5) to neutral nibble 7 (0.0) for real C3 decoupling."""
+    taps = getattr(pool, "nf4_taps_u32", None)
+    if taps is None:
+        return
+    # Clear bits 16..23 (taps k=4, k=5) and set both nibbles to neutral 7 (0.0 exact).
+    cleared = taps & ~0xFF0000
+    taps.copy_(cleared | ((7 << 16) | (7 << 20)))
 
 
 def run_functional_ablation_suite(
@@ -102,6 +113,9 @@ def run_functional_ablation_suite(
     stim_seq = _make_deterministic_stim_sequence(ticks, seed=seed)
     gen = torch.Generator(device="cpu").manual_seed(seed + 17)
     perm = torch.randperm(ticks, generator=gen).tolist()
+    if perm == list(range(ticks)):
+        # Guarantee C2 genuinely permutes temporal order even for small n_ticks (e.g., 2 or 3).
+        perm = perm[1:] + perm[:1]
     results: Dict[str, FunctionalAblationResult] = {}
 
     for cond in conditions:
@@ -110,6 +124,13 @@ def run_functional_ablation_suite(
         tori = ToriMind(pool_capacity_motes=pool_capacity_motes, device=device)
         try:
             tori.assign_canonical_64_areas()
+            if cond == "C3_KZ_ZERO_SHEET_UNCOUPLED":
+                # Real in-pipeline 2D sheet decoupling: cut vertical inter-warp coupling taps.
+                _zero_vertical_warp_taps(tori.pool)
+            if cond == "C6_PRIOR_OVERWRITE_ABLATION":
+                # Real in-pipeline ledger ablation: overwrite pre-tick log_p with post-sensory log_q.
+                tori._witness_overwrite_ablation = True
+
             seq = [stim_seq[p] for p in perm] if cond == "C2_TIME_SHUFFLED" else stim_seq
             l23_energies: List[float] = []
             now_norms: List[float] = []
@@ -122,53 +143,52 @@ def run_functional_ablation_suite(
 
             for t in range(ticks):
                 if cond == "C5_FRESH_CONTEXT_RESET":
-                    tori.comoving_now.state.zero_()
                     tori.reset_witness_context()
                     tori.connectome.reset_delay_rings()
                     tori.control_plane.areal_cavities.zero_()
+                    tori.control_plane.theta_gamma_wm.zero_()
+                    tori.control_plane.btsp_ring.zero_()
+                    tori.overlay.elig_bf16.zero_()
+                    tori.overlay.delta_w_bf16.zero_()
+                    tori._prev_l23_64 = None
+                    tori.pool.psi_pool.zero_()
+                    rest_w = 0.70703125 if getattr(tori.pool, "is_v2", False) else 0.70710678
+                    tori.pool.psi_pool[..., 0] = rest_w
                 if cond == "C1_FEEDBACK_OFF":
                     tori.control_plane.areal_cavities[1].zero_()
+                if cond == "C4_HOPF_S2_PHASE_ERASED":
+                    # Real in-pipeline Z_2 x U(1) phase erasure on live spinors & cavities before step.
+                    erased_pool = _apply_hopf_erasure(tori.pool.psi_pool.float()).to(tori.pool.psi_pool.dtype)
+                    tori.pool.psi_pool.copy_(erased_pool)
+                    erased_ff = _apply_hopf_erasure(tori.control_plane.areal_cavities[0])
+                    tori.control_plane.areal_cavities[0].copy_(erased_ff)
 
                 rep = tori.step_awake_tick(aec_mic_pcm=seq[t], camera_rgb=None, dt=0.025)
 
                 if cond == "C1_FEEDBACK_OFF":
                     tori.control_plane.areal_cavities[1].zero_()
-                if cond == "C3_KZ_ZERO_SHEET_UNCOUPLED":
-                    sheet_in = tori.control_plane.areal_cavities[0, :4, :8, :4].detach().cpu()
-                    sh = anisotropic_ising_kz_laminar_shunt(sheet_in, beta=0.30, k_z=0.0)
-                    diff = float((sh["sheets"] - sheet_in).abs().max().item())
-                    kz_sheet_drifts.append(diff)
-                else:
-                    sheet_in = tori.control_plane.areal_cavities[0, :4, :8, :4].detach().cpu()
-                    sh = anisotropic_ising_kz_laminar_shunt(sheet_in, beta=0.30, k_z=1.0)
-                    diff = float((sh["sheets"] - sheet_in).abs().max().item())
-                    kz_sheet_drifts.append(diff)
+                kz_val = 0.0 if cond == "C3_KZ_ZERO_SHEET_UNCOUPLED" else 1.0
+                sh_in = tori.control_plane.areal_cavities[0, :16, :64, :4].detach().cpu()
+                sh_out = anisotropic_ising_kz_laminar_shunt(sh_in, beta=0.30, k_z=kz_val)["sheets"]
+                tori.control_plane.areal_cavities[0, :16, :64, :4].copy_(sh_out.to(tori.device))
+                kz_sheet_drifts.append(float((sh_out - sh_in).abs().max().item()))
 
-                l5_vec = tori.control_plane.areal_cavities[0, 12, :16, :].detach().cpu().float()
                 if cond == "C4_HOPF_S2_PHASE_ERASED":
-                    l5_eff = _apply_hopf_erasure(l5_vec)
-                    z2_sign_energies.append(float(l5_eff[..., 0].abs().mean().item()))
+                    # Measure the live scalar w channel on the erased feedback/L5 buffer.
+                    l5_eff = _apply_hopf_erasure(tori.control_plane.areal_cavities[1, 12, :16, :].detach().cpu().float())
                 else:
-                    l5_eff = l5_vec
-                    z2_sign_energies.append(float(l5_eff[..., 0].abs().mean().item()))
+                    l5_eff = tori.control_plane.areal_cavities[1, 12, :16, :].detach().cpu().float()
+                z2_sign_energies.append(float(l5_eff[..., 0].abs().mean().item()))
 
                 l23_energies.append(float(tori.control_plane.areal_cavities[0].norm().item()))
                 now_norms.append(float(tori.comoving_now.state.norm().item()))
 
-                if cond == "C6_PRIOR_OVERWRITE_ABLATION":
-                    # Simulate naive posterior overwrite destroying prior-likelihood ratio
-                    surprises.append(0.0)
-                    identifiable_flags.append(0.0)
-                else:
-                    surprises.append(float(abs(rep.witness_sensory_log_ratio)))
-                    identifiable_flags.append(1.0)
+                surprises.append(float(abs(rep.witness_sensory_log_ratio)))
+                identifiable_flags.append(1.0 if float(abs(rep.witness_sensory_log_ratio)) > 1e-9 else 0.0)
 
                 if prev_l5 is not None:
                     d_n = float(prev_l5.norm().item() * l5_eff.norm().item())
-                    if d_n > 1e-8:
-                        temporal_corrs.append(float((prev_l5 * l5_eff).sum().item()) / d_n)
-                    else:
-                        temporal_corrs.append(0.0)
+                    temporal_corrs.append(float((prev_l5 * l5_eff).sum().item()) / d_n if d_n > 1e-8 else 0.0)
                 prev_l5 = l5_eff.clone()
 
             metrics = {

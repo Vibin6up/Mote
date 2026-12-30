@@ -25,14 +25,21 @@ from mote.connectome_64 import WhiteMatterConnectome64
 from mote.nf4 import affine_shift_stretch_commutator
 from mote.pkm_router import ProductKeyThalamicRouter
 
-# Amsel et al. (ICLR 2026) Polar Express 6-step BF16 minimax quintic coefficients (a_t, b_t, c_t).
-POLAR_EXPRESS_6STEP_COEFFS: Tuple[Tuple[float, float, float], ...] = (
+# Amsel et al. (ICLR 2026) Polar Express 6-step BF16 minimax quintic coefficients (a_t, b_t, c_t)
+# with mandatory safety-factor cushion (a / 1.01, b / 1.01^3, c / 1.01^5) on steps 0..4 so BF16
+# round-up near sigma ~ 1.99 never crosses the quintic basin edge > 2.0!
+_POLAR_EXPRESS_RAW_COEFFS: Tuple[Tuple[float, float, float], ...] = (
     (8.28721201814563, -23.595886519098837, 17.300387312530933),
     (4.107059111542203, -2.9478499167379106, 0.5448431082926601),
     (3.9486908534822946, -2.908902115962949, 0.5518191394370137),
     (3.3184196573706015, -2.488488024314874, 0.51004894012372),
     (2.300652019954817, -1.6689039845747493, 0.4188073119525673),
     (1.891301407787398, -1.2679958271945868, 0.37680408948524835),
+)
+
+POLAR_EXPRESS_6STEP_COEFFS: Tuple[Tuple[float, float, float], ...] = tuple(
+    (a / 1.01, b / (1.01 ** 3), c / (1.01 ** 5)) if i < 5 else (a, b, c)
+    for i, (a, b, c) in enumerate(_POLAR_EXPRESS_RAW_COEFFS)
 )
 
 
@@ -42,11 +49,12 @@ def bf16_self_correcting_inv_sqrt(
     steps: int = 6,
     eps: float = 1e-12,
 ) -> Tensor:
-    """Self-correcting BF16 symmetric residual inverse square root `A^{-1/2}`.
+    """Self-correcting BF16-iterate symmetric residual inverse square root `A^{-1/2}`.
 
-    Re-anchors `G = Z^T A Z` symmetrically at every step (eliminating coupled Higham
-    asymmetry drift under BF16 rounding) and applies the quintic cubic-contraction update
-    `p(G) = (15 I - 10 G + 3 G^2) / 8` using an SVD-free spectral upper bound `sqrt(||A^2||_F)`.
+    Keeps the re-anchoring matrix `a_scaled` in FP32 (preventing BF16 symmetric rounding from
+    flipping small SPD eigenvalues negative at high condition numbers `kappa > 400`) and
+    pre-normalizes by `max(|A|)` before computing `sqrt(||A^2||_F)` to prevent FP32 overflow
+    or underflow.
     """
     if a_spd.dim() != 2 or int(a_spd.shape[0]) != int(a_spd.shape[1]):
         raise ValueError(f"Expected square 2D SPD matrix, got {tuple(a_spd.shape)}.")
@@ -56,15 +64,17 @@ def bf16_self_correcting_inv_sqrt(
     d = int(a_spd.shape[0])
     dev = a_spd.device
     a_sym = 0.5 * (a_spd.float() + a_spd.float().T)
-    # Deterministic SVD-free upper bound: ||A||_2 <= ||A^2||_F^{1/2} <= ||A||_F
-    frob_sq = float((a_sym @ a_sym).norm().item())
-    spec_ub = max(math.sqrt(max(frob_sq, 0.0)), float(eps))
+    s0 = max(float(a_sym.abs().amax().item()), float(eps))
+    a_unit = a_sym / s0
+    # Overflow/underflow-safe SVD-free upper bound: ||A||_2 <= ||(A/s0)^2||_F^{1/2} * s0
+    frob_unit_sq = float((a_unit @ a_unit).norm().item())
+    spec_ub = max(math.sqrt(max(frob_unit_sq, 0.0)) * s0, float(eps))
     alpha = 1.0 / (spec_ub * 1.02)
-    a_bf = (alpha * a_sym).to(torch.bfloat16)
+    a_scaled = (alpha * a_sym).float()
     z_bf = torch.eye(d, dtype=torch.bfloat16, device=dev)
     eye = torch.eye(d, dtype=torch.float32, device=dev)
     for _ in range(n_steps):
-        g_res = (z_bf.T.float() @ a_bf.float()) @ z_bf.float()
+        g_res = (z_bf.T.float() @ a_scaled) @ z_bf.float()
         g_sym = 0.5 * (g_res + g_res.T)
         # Quintic inverse-root polynomial p(g) = (15 - 10g + 3g^2) / 8
         p_g = (15.0 * eye + g_sym @ (-10.0 * eye + 3.0 * g_sym)) * 0.125
@@ -78,17 +88,21 @@ def polar_express_bf16(
     coeffs: Sequence[Tuple[float, float, float]] = POLAR_EXPRESS_6STEP_COEFFS,
     eps: float = 1e-7,
 ) -> Tensor:
-    """6-step BF16 Polar Express Horner minimax polar factor `X -> U V^T`."""
+    """6-step BF16 Polar Express Horner minimax polar factor `X -> U V^T` (overflow-safe)."""
     if mat.dim() != 2:
         raise ValueError(f"Expected 2D matrix, got {tuple(mat.shape)}.")
     m, n = int(mat.shape[0]), int(mat.shape[1])
     transposed = m < n
     x_fp = mat.float().T if transposed else mat.float()
     k = int(x_fp.shape[1])
-    norm_f = float(x_fp.norm().item())
-    if norm_f <= float(eps):
+    s0 = float(x_fp.abs().amax().item())
+    if not math.isfinite(s0) or s0 <= float(eps):
         return torch.zeros_like(mat, dtype=torch.bfloat16)
-    x_bf = (x_fp / (norm_f * 1.01 + float(eps))).to(torch.bfloat16)
+    x_unit = x_fp / s0
+    norm_u = float(x_unit.norm().item())
+    if norm_u <= 1e-12:
+        return torch.zeros_like(mat, dtype=torch.bfloat16)
+    x_bf = (x_unit / (norm_u * 1.01)).to(torch.bfloat16)
     eye = torch.eye(k, dtype=torch.float32, device=mat.device)
     for a_c, b_c, c_c in coeffs:
         y = (x_bf.T.float() @ x_bf.float()).to(torch.bfloat16).float()
@@ -99,11 +113,23 @@ def polar_express_bf16(
     return x_bf.T.contiguous() if transposed else x_bf
 
 
-def marchenko_pastur_noise_edge(n_rows: int, n_cols: int, noise_std: float) -> float:
-    """Upper Marchenko-Pastur bulk singular-value edge `sigma * (1 + sqrt(min/max))`."""
+def marchenko_pastur_noise_edge(
+    n_rows: int,
+    n_cols: int,
+    noise_std: float,
+    *,
+    normalized: bool = True,
+) -> float:
+    """Upper Marchenko-Pastur bulk singular-value edge.
+
+    When `normalized=True` (default), returns `sigma * (1 + sqrt(min/max))` (for matrices
+    normalized by `1/sqrt(max(m, n))`). When `normalized=False`, returns the unscaled
+    singular-value edge `sigma * (sqrt(m) + sqrt(n))`.
+    """
     m, n = max(1, int(n_rows)), max(1, int(n_cols))
     ratio = min(m, n) / max(m, n)
-    return max(0.0, float(noise_std)) * (1.0 + math.sqrt(ratio))
+    edge = max(0.0, float(noise_std)) * (1.0 + math.sqrt(ratio))
+    return edge if normalized else edge * math.sqrt(max(m, n))
 
 
 def mp_soft_polar_bf16(
@@ -124,9 +150,8 @@ def mp_soft_polar_bf16(
     transposed = m < n
     x_fp = mat.float().T if transposed else mat.float()
     k = int(x_fp.shape[1])
-    sigma_edge = marchenko_pastur_noise_edge(m, n, noise_std)
-    # Match Gram scaling of X^T X for rectangular random bulk matrix of std = noise_std
-    lam_mp = max(float(eps), (sigma_edge * math.sqrt(max(m, n))) ** 2)
+    sigma_edge = marchenko_pastur_noise_edge(m, n, noise_std, normalized=False)
+    lam_mp = max(float(eps), sigma_edge * sigma_edge)
     gram = x_fp.T @ x_fp + lam_mp * torch.eye(k, dtype=torch.float32, device=mat.device)
     inv_sqrt = bf16_self_correcting_inv_sqrt(gram, steps=steps, eps=eps)
     out = (x_fp @ inv_sqrt).to(torch.bfloat16)

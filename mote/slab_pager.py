@@ -342,23 +342,33 @@ def pack_mote_batch_to_1536b_v2(
     om_u6, om_min_f16, om_span_f16 = _pack_u6_256(om_full)
     out[:, 1280:1472] = om_u6
 
+    def _row_bytes(t: Tensor, dtype: torch.dtype, cols: int, width_b: int) -> Tensor:
+        # clone(contiguous_format) guarantees stride(-1) == 1 even when shape is (1, 1)
+        # (PyTorch treats size-1 dims with stride > 1 as contiguous, making .contiguous() a no-op!).
+        x = t.detach().cpu().to(dtype).reshape(b, cols).clone(memory_format=torch.contiguous_format)
+        if x.stride(-1) != 1:
+            buf = torch.empty((b, cols), dtype=dtype)
+            buf.copy_(x)
+            x = buf
+        return x.view(torch.uint8).reshape(b, width_b)
+
     # 64 B header at [1472:1536]
     hdr = out[:, 1472:1536]
-    hdr[:, 0:16] = scales_bx8_fp16.detach().cpu().to(torch.float16).reshape(b, 8).view(torch.uint8).reshape(b, 16)
-    hdr[:, 16:18] = w_out_scale_b_fp16.detach().cpu().to(torch.float16).reshape(b, 1).view(torch.uint8).reshape(b, 2)
-    hdr[:, 18:20] = om_full.mean(dim=-1).to(torch.float16).reshape(b, 1).view(torch.uint8).reshape(b, 2)
-    hdr[:, 20:24] = area_id_b.detach().cpu().to(torch.int32).reshape(b, 1).view(torch.uint8).reshape(b, 4)
-    hdr[:, 24:28] = generation_b.detach().cpu().to(torch.int32).reshape(b, 1).view(torch.uint8).reshape(b, 4)
-    hdr[:, 28:30] = om_min_f16.reshape(b, 1).view(torch.uint8).reshape(b, 2)
-    hdr[:, 30:32] = om_span_f16.reshape(b, 1).view(torch.uint8).reshape(b, 2)
-    hdr[:, 32:48] = psi_scales_fp16.view(torch.uint8).reshape(b, 16)
+    hdr[:, 0:16] = _row_bytes(scales_bx8_fp16, torch.float16, 8, 16)
+    hdr[:, 16:18] = _row_bytes(w_out_scale_b_fp16, torch.float16, 1, 2)
+    hdr[:, 18:20] = _row_bytes(om_full.mean(dim=-1), torch.float16, 1, 2)
+    hdr[:, 20:24] = _row_bytes(area_id_b, torch.int32, 1, 4)
+    hdr[:, 24:28] = _row_bytes(generation_b, torch.int32, 1, 4)
+    hdr[:, 28:30] = _row_bytes(om_min_f16, torch.float16, 1, 2)
+    hdr[:, 30:32] = _row_bytes(om_span_f16, torch.float16, 1, 2)
+    hdr[:, 32:48] = _row_bytes(psi_scales_fp16, torch.float16, 8, 16)
     if moose_u_bx4_bf16 is not None:
-        hdr[:, 48:56] = moose_u_bx4_bf16.detach().cpu().to(torch.bfloat16).reshape(b, 4).view(torch.uint8).reshape(b, 8)
+        hdr[:, 48:56] = _row_bytes(moose_u_bx4_bf16, torch.bfloat16, 4, 8)
     else:
         ident = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.bfloat16).unsqueeze(0).expand(b, 4).contiguous()
         hdr[:, 48:56] = ident.view(torch.uint8).reshape(b, 8)
     if moose_f_b_fp16 is not None:
-        hdr[:, 56:58] = moose_f_b_fp16.detach().cpu().to(torch.float16).reshape(b, 1).view(torch.uint8).reshape(b, 2)
+        hdr[:, 56:58] = _row_bytes(moose_f_b_fp16, torch.float16, 1, 2)
     else:
         hdr[:, 56:58] = torch.ones((b, 1), dtype=torch.float16).view(torch.uint8).reshape(b, 2)
     hdr[:, 58] = archetype_b.detach().cpu().to(torch.uint8).reshape(b)
@@ -478,24 +488,25 @@ def pack_mote_batch_to_4096b_v2(
     meta[:, 16:18] = w_out_scale_b_fp16.detach().cpu().to(torch.float16).reshape(b, 1).view(torch.uint8).reshape(b, 2)
     meta[:, 18:20] = om_min_f16.reshape(b, 1).view(torch.uint8).reshape(b, 2)
     meta[:, 20:22] = om_span_f16.reshape(b, 1).view(torch.uint8).reshape(b, 2)
+    # 2-byte pad at [22:24] keeps moose_u_bf16 8-byte aligned at offset 24 (matches scales_meta_fp16[:, 12:16]).
     if moose_u_bx4_bf16 is not None:
-        meta[:, 22:30] = moose_u_bx4_bf16.detach().cpu().to(torch.bfloat16).reshape(b, 4).view(torch.uint8).reshape(b, 8)
+        meta[:, 24:32] = moose_u_bx4_bf16.detach().cpu().to(torch.bfloat16).reshape(b, 4).view(torch.uint8).reshape(b, 8)
     else:
         ident = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.bfloat16).unsqueeze(0).expand(b, 4).contiguous()
-        meta[:, 22:30] = ident.view(torch.uint8).reshape(b, 8)
+        meta[:, 24:32] = ident.view(torch.uint8).reshape(b, 8)
     if moose_f_b_fp16 is not None:
-        meta[:, 30:32] = moose_f_b_fp16.detach().cpu().to(torch.float16).reshape(b, 1).view(torch.uint8).reshape(b, 2)
+        meta[:, 32:34] = moose_f_b_fp16.detach().cpu().to(torch.float16).reshape(b, 1).view(torch.uint8).reshape(b, 2)
     else:
-        meta[:, 30:32] = torch.ones((b, 1), dtype=torch.float16).view(torch.uint8).reshape(b, 2)
-    meta[:, 32:36] = area_id_b.detach().cpu().to(torch.int32).reshape(b, 1).view(torch.uint8).reshape(b, 4)
-    meta[:, 36:40] = generation_b.detach().cpu().to(torch.int32).reshape(b, 1).view(torch.uint8).reshape(b, 4)
-    meta[:, 40] = archetype_b.detach().cpu().to(torch.uint8).reshape(b)
-    meta[:, 41] = (
+        meta[:, 32:34] = torch.ones((b, 1), dtype=torch.float16).view(torch.uint8).reshape(b, 2)
+    meta[:, 36:40] = area_id_b.detach().cpu().to(torch.int32).reshape(b, 1).view(torch.uint8).reshape(b, 4)
+    meta[:, 40:44] = generation_b.detach().cpu().to(torch.int32).reshape(b, 1).view(torch.uint8).reshape(b, 4)
+    meta[:, 44] = archetype_b.detach().cpu().to(torch.uint8).reshape(b)
+    meta[:, 45] = (
         ahp_mask_b.detach().cpu().to(torch.uint8).reshape(b)
         if ahp_mask_b is not None
         else torch.zeros((b,), dtype=torch.uint8)
     )
-    meta[:, 42] = _V2_ACTIVE_MAGIC
+    meta[:, 46] = _V2_ACTIVE_MAGIC
     return out
 
 
@@ -506,7 +517,7 @@ def unpack_mote_batch_from_4096b_v2(rows_bx4096_u8: Tensor) -> Dict[str, Tensor]
     raw = rows_bx4096_u8.detach().cpu().contiguous()
     b = int(raw.shape[0])
     meta = raw[:, 3072:4096].contiguous()
-    if b > 0 and not bool((meta[:, 42] == _V2_ACTIVE_MAGIC).all().item()):
+    if b > 0 and not bool((meta[:, 46] == _V2_ACTIVE_MAGIC).all().item()):
         raise ValueError("Invalid v2 active tile magic byte (expected 0xC4).")
     psi_bf = raw[:, :2048].contiguous().clone().view(torch.bfloat16).reshape(b, 256, 4)
     packed_w = raw[:, 2048:3072].contiguous().clone().view(torch.int32).reshape(b, 256)
@@ -525,12 +536,12 @@ def unpack_mote_batch_from_4096b_v2(rows_bx4096_u8: Tensor) -> Dict[str, Tensor]
         "w_out_scale_fp16": meta[:, 16:18].clone().view(torch.float16).reshape(b),
         "om_min_fp16": om_min_f16,
         "om_span_fp16": om_span_f16,
-        "moose_u_bf16": meta[:, 22:30].clone().view(torch.bfloat16).reshape(b, 4),
-        "moose_f_fp16": meta[:, 30:32].clone().view(torch.float16).reshape(b),
-        "area_id": meta[:, 32:36].clone().view(torch.int32).reshape(b),
-        "generation": meta[:, 36:40].clone().view(torch.int32).reshape(b),
-        "archetype": meta[:, 40].clone(),
-        "ahp_mask": meta[:, 41].clone(),
+        "moose_u_bf16": meta[:, 24:32].clone().view(torch.bfloat16).reshape(b, 4),
+        "moose_f_fp16": meta[:, 32:34].clone().view(torch.float16).reshape(b),
+        "area_id": meta[:, 36:40].clone().view(torch.int32).reshape(b),
+        "generation": meta[:, 40:44].clone().view(torch.int32).reshape(b),
+        "archetype": meta[:, 44].clone(),
+        "ahp_mask": meta[:, 45].clone(),
     }
 
 
@@ -551,7 +562,11 @@ class MultiTierSlabPager:
     ) -> None:
         self.pool = pool
         inferred_fmt = getattr(pool, "tile_format", pool.spec.tile_format)
-        self.tile_format = str(inferred_fmt if tile_format is None else tile_format)
+        if tile_format is not None and str(tile_format) != str(inferred_fmt):
+            raise ValueError(
+                f"MultiTierSlabPager tile_format={tile_format!r} conflicts with pool tile_format={inferred_fmt!r}."
+            )
+        self.tile_format = str(inferred_fmt)
         if self.tile_format not in VALID_TILE_FORMATS:
             raise ValueError(f"Unknown tile_format {self.tile_format!r}; expected one of {VALID_TILE_FORMATS}.")
         self.is_v2 = self.tile_format == TILE_FORMAT_V2_POST_FP32
@@ -603,14 +618,41 @@ class MultiTierSlabPager:
         self.prefetches_total: int = 0
         self.dwell_blocks_total: int = 0
 
-    def _pop_free_warm_slot(self) -> int:
+    @staticmethod
+    def _enc_gid(gid: int) -> int:
+        g = int(gid)
+        if not (0 <= g < 0xFFFFFFFF):
+            raise OverflowError(f"global_mote_id {g} overflows uint32 sentinel range [0, 0xFFFFFFFE].")
+        return g if g < 0x80000000 else g - 0x100000000
+
+    @staticmethod
+    def _dec_gid(raw_i32: int) -> int:
+        v = int(raw_i32)
+        return -1 if v == -1 else (v & 0xFFFFFFFF)
+
+    def _pop_free_warm_slot(self, *, allow_cold_backed_evict: bool = False) -> int:
         while self._free_warm_stack:
             s = self._free_warm_stack.pop()
             if int(self.warm_owner[s].item()) == -1:
                 return s
-        # Fall back to clock-hand oldest warm slot scan if stack exhausted
-        owners = self.warm_owner.clamp_min(0)
-        return int(torch.argmin(self.last_touch_tick[owners]).item())
+        if allow_cold_backed_evict:
+            # Only steal a warm slot whose owner ALREADY has a verified cold page (never silent data loss!)
+            n_w = int(self.warm_owner.numel())
+            best_s = -1
+            best_t = 0x7FFFFFFF
+            for s in range(n_w):
+                ow = self._dec_gid(int(self.warm_owner[s].item()))
+                if ow >= 0 and int(self.page_table_cold[ow].item()) != -1:
+                    tt = int(self.last_touch_tick[ow].item())
+                    if tt < best_t:
+                        best_t = tt
+                        best_s = s
+            if best_s >= 0:
+                return best_s
+        raise RuntimeError(
+            "All warm RAM slots are occupied by non-cold-backed Motes; "
+            "flush cold extents during sleep or swap exclusively with an existing warm Mote."
+        )
 
     def _find_free_warm_slot(self) -> int:
         return self._pop_free_warm_slot()
@@ -673,7 +715,7 @@ class MultiTierSlabPager:
         chunk = 512
         for off in range(0, count, chunk):
             sz = min(chunk, count - off)
-            gids = torch.arange(start + off, start + off + sz, dtype=torch.int32)
+            gids = torch.arange(start + off, start + off + sz, dtype=torch.int64)
             slots = chosen_slots[off : off + sz]
             psi = torch.randn((sz, 256, 4), generator=gen, dtype=torch.float32)
             nrm = psi.norm(dim=-1, keepdim=True).clamp_min(1e-6)
@@ -710,8 +752,9 @@ class MultiTierSlabPager:
                     nf4_taps_bx256_i32=taps,
                 )
             self.warm_slab_u8[slots] = packed
-            self.page_table_warm[gids.long()] = slots.to(torch.int32)
-            self.warm_owner[slots] = gids
+            self.page_table_warm[gids] = slots.to(torch.int32)
+            gids_i32 = torch.where(gids < 0x80000000, gids, gids - 0x100000000).to(torch.int32)
+            self.warm_owner[slots] = gids_i32
 
         self.allocated_virtual_motes = end
         return start, end
@@ -744,7 +787,7 @@ class MultiTierSlabPager:
         vs = int(vram_slot)
         if not (0 <= vs < self.pool.n_motes):
             raise IndexError(f"vram_slot {vs} out of range [0, {self.pool.n_motes}).")
-        gid = int(self.vram_owner[vs].item())
+        gid = self._dec_gid(int(self.vram_owner[vs].item()))
         if gid < 0:
             return True
         dwell = int(current_tick) - int(self.vram_loaded_tick[vs].item())
@@ -752,24 +795,37 @@ class MultiTierSlabPager:
             self.dwell_blocks_total += 1
             return False
 
-        # Fold BF16 fast weights back into NF4 & release awake slot (prevents stale slot aliasing!)
+        # Fold BF16 fast weights back into NF4 (preserving d_omega high byte on v2!) & release awake slot.
         if overlay is not None:
             awake_slot = int(self.pool.col_awake_slots[vs].item())
             if 0 <= awake_slot < overlay.max_awake:
-                overlay.consolidate_slot_to_nf4(vs, awake_slot, self.pool.nf4_taps_u32, self.pool.scales_fp16)
+                overlay.consolidate_slot_to_nf4(
+                    vs,
+                    awake_slot,
+                    self.pool.nf4_taps_u32,
+                    self.pool.scales_fp16,
+                    preserve_high_byte=self.is_v2,
+                )
         self.pool.release_awake_slot(vs, overlay=overlay)
 
         if self.is_v2:
+            om_v2 = self.pool.decode_v2_omega(vs).unsqueeze(0)
+            moose_u = self.pool.scales_meta_fp16[vs : vs + 1, 12:16].view(torch.bfloat16).reshape(1, 4)
+            moose_f = self.pool.scales_meta_fp16[vs : vs + 1, 16]
+            two_o = self.pool.scales_meta_fp16[vs, 17:18].view(torch.uint8)[0:1].clone()
             row = pack_mote_batch_to_1536b_v2(
-                psi_bx256x4=self.pool.psi_pool[vs : vs + 1],
-                scales_bx8_fp16=self.pool.scales_fp16[vs : vs + 1],
-                w_out_scale_b_fp16=self.pool.w_out_scale_fp16[vs : vs + 1],
-                omega_bx256=self.pool.omega_pool[vs : vs + 1],
+                psi_bx256x4=self.pool.psi_pool_bf16[vs : vs + 1].float(),
+                scales_bx8_fp16=self.pool.scales_meta_fp16[vs : vs + 1, :8],
+                w_out_scale_b_fp16=self.pool.scales_meta_fp16[vs : vs + 1, 8],
+                omega_bx256=om_v2,
                 area_id_b=self.pool.col_area_ids[vs : vs + 1],
                 archetype_b=self.pool.col_archetypes[vs : vs + 1],
                 generation_b=self.mote_generation[gid : gid + 1],
                 ahp_mask_b=self.pool.col_ahp_mask[vs : vs + 1],
-                nf4_taps_bx256_i32=self.pool.nf4_taps_u32[vs : vs + 1],
+                nf4_taps_bx256_i32=self.pool.nf4_domega_u32[vs : vs + 1] & 0xFFFFFF,
+                moose_u_bx4_bf16=moose_u,
+                moose_f_b_fp16=moose_f,
+                two_o_code_b=two_o,
             )[0]
         else:
             row = pack_mote_batch_to_2560b(
@@ -787,12 +843,12 @@ class MultiTierSlabPager:
 
         ws = int(self.page_table_warm[gid].item())
         if ws < 0:
-            ws = self._pop_free_warm_slot()
-            prev_owner = int(self.warm_owner[ws].item())
+            ws = self._pop_free_warm_slot(allow_cold_backed_evict=True)
+            prev_owner = self._dec_gid(int(self.warm_owner[ws].item()))
             if prev_owner >= 0 and prev_owner != gid:
                 self.page_table_warm[prev_owner] = -1
         self.warm_slab_u8[ws].copy_(row)
-        self.warm_owner[ws] = gid
+        self.warm_owner[ws] = self._enc_gid(gid)
         self.page_table_warm[gid] = ws
         self.page_table_vram[gid] = -1
         self.vram_owner[vs] = -1
@@ -816,6 +872,16 @@ class MultiTierSlabPager:
         #   v2 (1,365/extent): > 900B neurons (full 32-bit = 1,099.5B)
         page_id, row_idx = decode_cold_extent_ref(packed_ref, slots_per_extent=self.motes_per_cold_extent)
         raw = self.cold_store.read_live_page(page_id)
+        magic, fmt_ver, hdr_pid, count = _EXTENT_HDR_STRUCT.unpack_from(raw, 0)
+        expected_ver = 2 if self.is_v2 else 1
+        if magic != _EXTENT_MAGIC or fmt_ver != expected_ver:
+            raise ValueError(
+                f"Cold extent header mismatch on page {page_id}: magic={magic!r}, fmt_ver={fmt_ver}, expected_ver={expected_ver}."
+            )
+        if hdr_pid != page_id or not (0 <= row_idx < count):
+            raise IndexError(
+                f"Cold extent slot out of bounds on page {page_id} (hdr_pid={hdr_pid}, row_idx={row_idx}, count={count})."
+            )
         off = COLD_EXTENT_HEADER_BYTES + row_idx * self.quiescent_bytes
         return torch.frombuffer(bytearray(raw[off : off + self.quiescent_bytes]), dtype=torch.uint8).clone()
 
@@ -852,6 +918,15 @@ class MultiTierSlabPager:
                 slots_out.append(cur_vs)
                 continue
 
+            # Stage incoming row BEFORE evicting target_vs so exclusive 1-for-1 hot<->warm swap never clobbers gid!
+            ws = int(self.page_table_warm[gid].item())
+            if ws >= 0:
+                row = self.warm_slab_u8[ws : ws + 1].clone()
+                from_warm_slot = ws
+            else:
+                row = self._read_cold_mote_row(gid).unsqueeze(0)
+                from_warm_slot = -1
+
             target_vs = self._pop_free_vram_slot()
             if target_vs < 0:
                 target_vs = self._find_evictable_vram_slot(current_tick, protected_gids=prot_set)
@@ -859,18 +934,24 @@ class MultiTierSlabPager:
                     self.dwell_blocks_total += 1
                     deferred.append(gid)
                     continue
+                # Release gid's warm slot so evict_vram_slot_to_warm can reuse it losslessly.
+                if from_warm_slot >= 0:
+                    self.warm_owner[from_warm_slot] = -1
+                    self.page_table_warm[gid] = -1
+                    self._free_warm_stack.append(from_warm_slot)
                 if not self.evict_vram_slot_to_warm(target_vs, current_tick, overlay=overlay, router=router):
+                    if from_warm_slot >= 0:
+                        self.warm_owner[from_warm_slot] = self._enc_gid(gid)
+                        self.page_table_warm[gid] = from_warm_slot
                     deferred.append(gid)
                     continue
-                # evict_vram_slot_to_warm pushed target_vs onto _free_vram_stack; re-pop it cleanly
                 if self._free_vram_stack and self._free_vram_stack[-1] == target_vs:
                     self._free_vram_stack.pop()
-
-            ws = int(self.page_table_warm[gid].item())
-            if ws >= 0:
-                row = self.warm_slab_u8[ws : ws + 1]
-            else:
-                row = self._read_cold_mote_row(gid).unsqueeze(0)
+            elif from_warm_slot >= 0:
+                # Free warm slot when promoting into exclusive VRAM residency.
+                self.warm_owner[from_warm_slot] = -1
+                self.page_table_warm[gid] = -1
+                self._free_warm_stack.append(from_warm_slot)
 
             unpacked = (
                 unpack_mote_batch_from_1536b_v2(row)
@@ -880,7 +961,24 @@ class MultiTierSlabPager:
             dev = self.pool.device
             self.pool.release_awake_slot(target_vs, overlay=overlay)
             self.pool.acquire_awake_slot(target_vs, overlay=overlay)
-            if self.prefetch_stream is not None:
+            if self.is_v2:
+                self.pool.psi_pool_bf16[target_vs].copy_(unpacked["psi"][0].to(dev, dtype=torch.bfloat16))
+                self.pool.scales_meta_fp16[target_vs, :8].copy_(unpacked["scales_fp16"][0].to(dev))
+                self.pool.scales_meta_fp16[target_vs, 8].copy_(unpacked["w_out_scale_fp16"][0].to(dev))
+                self.pool.scales_meta_fp16[target_vs, 9].copy_(unpacked["om_min_fp16"][0].to(dev))
+                self.pool.scales_meta_fp16[target_vs, 10].copy_(unpacked["om_span_fp16"][0].to(dev))
+                self.pool.scales_meta_fp16[target_vs, 12:16].view(torch.bfloat16).copy_(
+                    unpacked["moose_u_bf16"][0].to(dev)
+                )
+                self.pool.scales_meta_fp16[target_vs, 16].copy_(unpacked["moose_f_fp16"][0].to(dev))
+                two_o_val = int(unpacked["two_o_code"][0].item()) & 0xFF
+                self.pool.scales_meta_fp16[target_vs, 17:18].view(torch.uint8)[0] = two_o_val
+                self.pool.nf4_domega_u32[target_vs].copy_(unpacked["nf4_taps_u32"][0].to(dev))
+                self.pool.encode_v2_omega(target_vs, unpacked["omega_256"][0])
+                self.pool.col_area_ids[target_vs].copy_(unpacked["area_id"][0].to(dev))
+                self.pool.col_archetypes[target_vs].copy_(unpacked["archetype"][0].to(dev))
+                self.pool.col_ahp_mask[target_vs].copy_(unpacked["ahp_mask"][0].to(dev))
+            elif self.prefetch_stream is not None:
                 with torch.cuda.stream(self.prefetch_stream):
                     self.pool.psi_pool[target_vs].copy_(unpacked["psi"][0].to(dev, non_blocking=True))
                     self.pool.scales_fp16[target_vs].copy_(unpacked["scales_fp16"][0].to(dev, non_blocking=True))
@@ -900,9 +998,11 @@ class MultiTierSlabPager:
                 self.pool.col_ahp_mask[target_vs].copy_(unpacked["ahp_mask"][0].to(dev))
                 self.pool.nf4_taps_u32[target_vs].copy_(unpacked["nf4_taps_u32"][0].to(dev))
 
+            # Invalidate stale cold page ref once promoted to mutable VRAM.
+            self.page_table_cold[gid] = -1
             self.mote_generation[gid] = unpacked["generation"][0]
             self.page_table_vram[gid] = target_vs
-            self.vram_owner[target_vs] = gid
+            self.vram_owner[target_vs] = self._enc_gid(gid)
             self.vram_loaded_tick[target_vs] = int(current_tick)
             self.last_touch_tick[gid] = int(current_tick)
             if router is not None and hasattr(router, "set_residency"):
@@ -922,7 +1022,7 @@ class MultiTierSlabPager:
         if self.cold_store is None:
             raise RuntimeError("No CoWMerkleCartridgeStore attached for cold flushing.")
 
-        valid_slots = [int(s) for s in warm_slots if int(self.warm_owner[int(s)].item()) >= 0]
+        valid_slots = [int(s) for s in warm_slots if int(self.warm_owner[int(s)].item()) != -1]
         if not valid_slots:
             return []
 
@@ -946,7 +1046,7 @@ class MultiTierSlabPager:
             for r_idx, ws in enumerate(batch_slots):
                 pos = COLD_EXTENT_HEADER_BYTES + r_idx * self.quiescent_bytes
                 buf[pos : pos + self.quiescent_bytes] = self.warm_slab_u8[ws].numpy().tobytes()
-                gid = int(self.warm_owner[ws].item())
+                gid = self._dec_gid(int(self.warm_owner[ws].item()))
                 self.page_table_cold[gid] = encode_cold_extent_ref(
                     page_id, r_idx, slots_per_extent=self.motes_per_cold_extent
                 )
@@ -968,8 +1068,8 @@ class MultiTierSlabPager:
             "quiescent_bytes": int(self.quiescent_bytes),
             "motes_per_cold_extent": int(self.motes_per_cold_extent),
             "allocated_virtual_motes": int(self.allocated_virtual_motes),
-            "vram_resident": int((self.vram_owner >= 0).sum().item()),
-            "warm_resident": int((self.warm_owner >= 0).sum().item()),
+            "vram_resident": int((self.vram_owner != -1).sum().item()),
+            "warm_resident": int((self.warm_owner != -1).sum().item()),
             "cold_resident": int((self.page_table_cold != -1).sum().item()),
             "cold_bytes_written": int(self.cold_bytes_written),
             "awake_nvme_write_count": int(self.awake_nvme_write_count),

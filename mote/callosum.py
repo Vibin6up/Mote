@@ -392,7 +392,11 @@ def hopf_project_s2(q: Tensor) -> Tensor:
 
 
 def sym3_spin32_readout(q: Tensor) -> Tensor:
-    """Kim-Shahidi `Sym^3` (`GL_2 -> GL_4`) Z_2-faithful 4D spin-3/2 readout (`Sym^3(-q) == -Sym^3(q)`)."""
+    """Split `m = +/- 3/2` cubic parity readout from Kim-Shahidi `Sym^3` (`Sym^3(-q) == -Sym^3(q)`).
+
+    Matches `Mote.PostFP32TilesMooseLiftsAndWholeBrain2PC.sym3Vec`: preserves Z_2 double-cover
+    sign faithfully in 4 floats with zero transcendentals (note: omits mixed `alpha^2 beta` terms).
+    """
     w, x, y, z = q.unbind(dim=-1)
     return torch.stack(
         (
@@ -412,26 +416,45 @@ def sym3_character_trace(q: Tensor) -> Tensor:
     return 4.0 * w * (2.0 * w * w - norm2)
 
 
-# 48-element signed-permutation monomial subgroup (2O rotational octahedral cover, zero multiplies):
-# Each entry is `(perm4, sign4)` where `out[i] = sign4[i] * v[perm4[i]]`.
+# True 48-element transitive Schur monomial double-cover subgroup <i_L, j_L, c_xyz, tau_yz>
+# isomorphic to GL_2(F_3) inside W^+(B_4) subset SO(4) (exact order 48, det = +1, zero multiplies).
 def _build_octahedral_2o_codebook_48() -> Tuple[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]], ...]:
-    """Build 48 distinct norm-preserving signed 4D monomial permutations (`2O` cold codebook)."""
-    import itertools
+    """Generate the exact 48-element binary-octahedral monomial subgroup (contains Q_8 & monStep)."""
+    from collections import deque
 
-    entries = []
-    # 24 even permutations x 2 sign parities (det = +1) = 48 elements, all pure gather + negate.
-    for perm in itertools.permutations(range(4)):
-        inv_cnt = sum(1 for i in range(4) for j in range(i + 1, 4) if perm[i] > perm[j])
-        perm_parity = 1 if (inv_cnt % 2 == 0) else -1
-        for s0 in (1, -1):
-            for s1 in (1, -1):
-                for s2 in (1, -1):
-                    for s3 in (1, -1):
-                        if s0 * s1 * s2 * s3 == perm_parity:
-                            entries.append((perm, (s0, s1, s2, s3)))
-                            if len(entries) == 48:
-                                return tuple(entries)
-    return tuple(entries)
+    Elem = Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]
+
+    def _compose(a: Elem, b: Elem) -> Elem:
+        pa, sa = a
+        pb, sb = b
+        return (tuple(pb[pa[i]] for i in range(4)), tuple(sa[i] * sb[pa[i]] for i in range(4)))  # type: ignore[return-value]
+
+    # Generators in (perm, sign) convention out[i] = sgn[i] * v[perm[i]]:
+    #   i_L:     (-x,  w, -z,  y)  (exact Lean monStep!)
+    #   j_L:     (-y,  z,  w, -x)
+    #   c_xyz:   ( w,  y,  z,  x)
+    #   tau_yz': ( w, -x, -z, -y)  (det = +1, yields exact 48-element GL_2(F_3) w/ 12 order-8 elems)
+    ident: Elem = ((0, 1, 2, 3), (1, 1, 1, 1))
+    gens: Tuple[Elem, ...] = (
+        ((1, 0, 3, 2), (-1, 1, -1, 1)),
+        ((2, 3, 0, 1), (-1, 1, 1, -1)),
+        ((0, 2, 3, 1), (1, 1, 1, 1)),
+        ((0, 1, 3, 2), (1, -1, -1, -1)),
+    )
+    seen = {ident}
+    ordered = [ident]
+    q: deque[Elem] = deque([ident])
+    while q:
+        cur = q.popleft()
+        for g in gens:
+            for nxt in (_compose(g, cur), _compose(cur, g)):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    ordered.append(nxt)
+                    q.append(nxt)
+    if len(ordered) != 48:
+        raise AssertionError(f"Expected 48-element 2O monomial subgroup, got {len(ordered)}.")
+    return tuple(ordered)
 
 
 OCTAHEDRAL_2O_CODEBOOK_48: Tuple[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]], ...] = (
@@ -485,18 +508,12 @@ def icosahedral_2i_galois_twin_sweep(
     lam_m = a - b * s5
     phi_p = 0.5 * (1.0 + s5)
     phi_m = 0.5 * (1.0 - s5)
-    # Build conjugate unit SU(2) twin rotors along golden-conjugated angles
-    def _twin_rotor(scale: float) -> Tensor:
-        th = 0.25 * scale
-        return torch.tensor(
-            [math.cos(th), math.sin(th) / math.sqrt(3.0), math.sin(th) / math.sqrt(3.0), math.sin(th) / math.sqrt(3.0)],
-            dtype=torch.float64,
-            device=psi_4.device,
-        )
-
+    # Algebraic icosian 2I Galois-conjugate rotors: u_pm = 0.5 * (1, phi_pm, phi_pm - 1, 0) in 2I.
+    # Twin average 0.5 * (u_+ + u_-) = (0.5, 0.25, -0.25, 0.0) in Q^4 cancels sqrt(5) identically
+    # while applying a genuine non-trivial quaternion rotation!
     x = psi_4.detach().to(dtype=torch.float64)
-    rp = _twin_rotor(b * s5).expand_as(x)
-    rm = _twin_rotor(-b * s5).expand_as(x)
+    rp = torch.tensor([0.5, 0.5 * phi_p, 0.5 * (phi_p - 1.0), 0.0], dtype=torch.float64, device=x.device).expand_as(x)
+    rm = torch.tensor([0.5, 0.5 * phi_m, 0.5 * (phi_m - 1.0), 0.0], dtype=torch.float64, device=x.device).expand_as(x)
     xp = _qmul_cd(rp, x)
     xm = _qmul_cd(rm, x)
     recombined = 0.5 * (xp + xm)
@@ -546,6 +563,8 @@ def log_prime_carrier_bank(
     n = int(n_carriers)
     if n <= 0:
         raise ValueError("n_carriers must be positive.")
+    if float(omega_0) <= 0.0 or not math.isfinite(float(omega_0)):
+        raise ValueError(f"omega_0 must be finite and positive, got {omega_0}.")
     primes = FIRST_256_PRIMES[:n] if n <= len(FIRST_256_PRIMES) else _first_n_primes(n)
     return torch.tensor([float(omega_0) * math.log(float(p)) for p in primes], dtype=dtype, device=device)
 
@@ -578,13 +597,17 @@ def oct8_spin8_triality_check(x: Tensor, y: Tensor, z: Tensor, *, tol: float = 1
     xd = x.detach().to(dtype=torch.float64)
     yd = y.detach().to(dtype=torch.float64)
     zd = z.detach().to(dtype=torch.float64)
+    if xd.numel() == 0 or yd.numel() == 0 or zd.numel() == 0:
+        return {"healthy": True, "err_left": 0.0, "err_right": 0.0, "scale": 1.0}
     t0 = (octonion_mul(xd, yd) * zd).sum(dim=-1)
     t1 = (yd * octonion_mul(octonion_conj(xd), zd)).sum(dim=-1)
     t2 = (xd * octonion_mul(zd, octonion_conj(yd))).sum(dim=-1)
     err_l = float((t0 - t1).abs().max().item())
     err_r = float((t0 - t2).abs().max().item())
+    scale = 1.0 + float(t0.abs().max().item())
     return {
-        "healthy": max(err_l, err_r) <= float(tol),
+        "healthy": max(err_l, err_r) <= float(tol) * scale,
         "err_left": err_l,
         "err_right": err_r,
+        "scale": scale,
     }

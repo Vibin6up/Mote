@@ -118,7 +118,15 @@ void mote_laminar_sparse_step_kernel(
     if (b >= K_active) return;
 
     const int col_id = active_ids[b];
-    if (col_id < 0 || col_id >= n_motes) return;
+    if (col_id < 0 || col_id >= n_motes) {
+        if (threadIdx.x == 0) {
+            if (out_phi_mean != nullptr) out_phi_mean[b] = 0.0f;
+            if (out_g_plast != nullptr) out_g_plast[b] = 0.0f;
+            if (out_l23_err != nullptr) out_l23_err[b] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (out_l5_out != nullptr) out_l5_out[b] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        return;
+    }
 
     __shared__ float4 s_psi[256];
     __shared__ float s_pv_e;
@@ -196,7 +204,9 @@ void mote_laminar_sparse_step_kernel(
 
         const float pv_shunt = __frcp_rn(fmaf(g_pv, s_pv_e, 1.0f));
         const float l6_prec = fmaf(0.5f, s_l6_e, 0.75f);
-        g_plast_last = fmaxf(0.0f, s_vip_e - s_sst_e);
+        const float fb_e_cur = s_fb_e;
+        const float sst_e_cur = s_sst_e;
+        g_plast_last = fmaxf(0.0f, s_vip_e - sst_e_cur);
 
         float rx = 0.0f, ry = 0.0f, rz = 0.0f, rw = 0.0f;
         #pragma unroll
@@ -240,14 +250,14 @@ void mote_laminar_sparse_step_kernel(
         }
         // L5 in-register Larkum BAC bilinear apical-basal coincidence
         if (warp_id == 4 && g_bac != 0.0f) {
-            const float bac_s = g_bac * phi_cur * fmaf(3.5f, s_fb_e, 1.0f);
+            const float bac_s = g_bac * phi_cur * fmaf(3.5f, fb_e_cur, 1.0f);
             hx = fmaf(bac_s, fb_drv.x, hx);
             hy = fmaf(bac_s, fb_drv.y, hy);
             hz = fmaf(bac_s, fb_drv.z, hz);
             hw = fmaf(bac_s, fb_drv.w, hw);
         }
         if (warp_id == 4 || warp_id == 5) {
-            const float sst_damp = __frcp_rn(fmaf(0.25f, s_sst_e, 1.0f));
+            const float sst_damp = __frcp_rn(fmaf(0.25f, sst_e_cur, 1.0f));
             hx *= sst_damp;
             hy *= sst_damp;
             hz *= sst_damp;
@@ -441,7 +451,15 @@ void mote_laminar_sparse_step_v2_kernel(
     if (b >= K_active) return;
 
     const int col_id = active_ids[b];
-    if (col_id < 0 || col_id >= n_motes) return;
+    if (col_id < 0 || col_id >= n_motes) {
+        if (threadIdx.x == 0) {
+            if (out_phi_mean != nullptr) out_phi_mean[b] = 0.0f;
+            if (out_g_plast != nullptr) out_g_plast[b] = 0.0f;
+            if (out_l23_err != nullptr) out_l23_err[b] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (out_l5_out != nullptr) out_l5_out[b] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        return;
+    }
 
     __shared__ float4 s_psi[256];
     __shared__ float s_pv_e;
@@ -502,6 +520,13 @@ void mote_laminar_sparse_step_v2_kernel(
         : -1LL;
 
     const bool unit_mode = (d_base == 0.0f && gamma_ahp == 0.0f && phi_max >= 1.0f);
+    // Step-0 sanitization prevents NaN/Inf or extreme BF16 (||psi|| >= 1.85e19) from poisoning reductions.
+    {
+        const float nsq0 = fmaf(psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w)));
+        if (!(nsq0 >= 1e-12f && nsq0 <= 1e24f && isfinite(nsq0))) {
+            psi = unit_mode ? make_float4(1.0f, 0.0f, 0.0f, 0.0f) : make_float4(0.2f, 0.0f, 0.0f, 0.0f);
+        }
+    }
     float g_plast_last = 0.0f;
     const float half_dt_gamma = 0.5f * dt * gamma;
 
@@ -530,7 +555,9 @@ void mote_laminar_sparse_step_v2_kernel(
 
         const float pv_shunt = __frcp_rn(fmaf(g_pv, s_pv_e, 1.0f));
         const float l6_prec = fmaf(0.5f, s_l6_e, 0.75f);
-        g_plast_last = fmaxf(0.0f, s_vip_e - s_sst_e);
+        const float fb_e_cur = s_fb_e;
+        const float sst_e_cur = s_sst_e;
+        g_plast_last = fmaxf(0.0f, s_vip_e - sst_e_cur);
 
         float rx = 0.0f, ry = 0.0f, rz = 0.0f, rw = 0.0f;
         if (j_scale != 0.0f) {
@@ -572,14 +599,14 @@ void mote_laminar_sparse_step_v2_kernel(
             hw = fmaf(l4_g, ff_drv.w, hw);
         }
         if (warp_id == 4 && g_bac != 0.0f) {
-            const float bac_s = g_bac * phi_cur * fmaf(3.5f, s_fb_e, 1.0f);
+            const float bac_s = g_bac * phi_cur * fmaf(3.5f, fb_e_cur, 1.0f);
             hx = fmaf(bac_s, fb_drv.x, hx);
             hy = fmaf(bac_s, fb_drv.y, hy);
             hz = fmaf(bac_s, fb_drv.z, hz);
             hw = fmaf(bac_s, fb_drv.w, hw);
         }
         if (warp_id == 4 || warp_id == 5) {
-            const float sst_damp = __frcp_rn(fmaf(0.25f, s_sst_e, 1.0f));
+            const float sst_damp = __frcp_rn(fmaf(0.25f, sst_e_cur, 1.0f));
             hx *= sst_damp;
             hy *= sst_damp;
             hz *= sst_damp;
@@ -630,12 +657,12 @@ void mote_laminar_sparse_step_v2_kernel(
                 phi_raw = 1.0f;
             }
             if (polish_enabled != 0) {
-                if (phi_raw > 2.75f) {
+                if (phi_raw < 0.5f || phi_raw > 1.5f) {
                     const float rs = rsqrtf(phi_raw);
                     psi = make_float4(psi.x * rs, psi.y * rs, psi.z * rs, psi.w * rs);
                     phi_raw = fmaf(psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w)));
                 }
-                // 1-pass zero-SFU FMA Newton polish: s <- s * (1.5f - 0.5f * ||s||^2)
+                // 1-pass zero-SFU FMA Newton polish strictly inside safe basin [0.5, 1.5]
                 const float pol = fmaf(-0.5f, phi_raw, 1.5f);
                 psi = bf16_round4(make_float4(psi.x * pol, psi.y * pol, psi.z * pol, psi.w * pol));
             }
@@ -677,10 +704,10 @@ void mote_laminar_sparse_step_v2_kernel(
                 psi = make_float4(psi.x * sc3, psi.y * sc3, psi.z * sc3, psi.w * sc3);
             }
             if (polish_enabled != 0) {
-                // 1-pass zero-SFU FMA Newton polish targeted to phi_new radius (clamped safe basin).
+                // 1-pass zero-SFU FMA Newton polish targeted to phi_new strictly inside safe basin [0.5, 1.5].
                 const float nsq = fmaf(psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w)));
                 const float r_ratio = nsq * __frcp_rn(fmaxf(1e-6f, phi_new));
-                const float pol = (isfinite(r_ratio) && r_ratio > 0.05f && r_ratio <= 2.75f)
+                const float pol = (isfinite(r_ratio) && r_ratio >= 0.5f && r_ratio <= 1.5f)
                     ? fmaf(-0.5f, r_ratio, 1.5f)
                     : 1.0f;
                 psi = make_float4(psi.x * pol, psi.y * pol, psi.z * pol, psi.w * pol);

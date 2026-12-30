@@ -201,15 +201,21 @@ def philox_2x32_uniform(
     weyl = 0x9E3779B9
     rk = k
     for _ in range(max(1, int(rounds))):
-        prod = lo * mul_c
-        p_lo = prod & 0xFFFFFFFF
-        p_hi = (prod >> 32) & 0xFFFFFFFF
+        # Split mul_c = 0xD2511F53 into 16-bit halves to avoid signed int64 overflow (C++ UB).
+        prod_lo = lo * 0x1F53
+        prod_hi_mid = lo * 0xD251
+        p_lo = (prod_lo + ((prod_hi_mid & 0xFFFF) << 16)) & 0xFFFFFFFF
+        carry = (prod_lo + ((prod_hi_mid & 0xFFFF) << 16)) >> 32
+        p_hi = ((prod_hi_mid >> 16) + carry) & 0xFFFFFFFF
         lo = (p_hi ^ hi ^ rk) & 0xFFFFFFFF
         hi = p_lo
         rk = (rk + weyl) & 0xFFFFFFFF
     # Map top 24 bits strictly into [0, 1) with exact uniform dyadic spacing 2^-24.
     u24 = (lo >> 8) & 0xFFFFFF
     return (u24.to(torch.float32) * (1.0 / 16_777_216.0)).reshape(shape)
+
+
+_BF16_MAX: float = 3.38953139e38
 
 
 def bf16_philox_stochastic_round(
@@ -220,10 +226,12 @@ def bf16_philox_stochastic_round(
 ) -> Tensor:
     """Unbiased Philox stochastic rounding from FP32 to BF16 using exact `nextafter` bracketing.
 
-    Preserves exact expectation `E[SR(x)] == x` across positive, negative, zero, and
-    power-of-two exponent boundaries while passing NaN/Inf cleanly without corruption.
+    Preserves exact expectation `E[SR(x)] == x` across positive, negative, zero, subnormal,
+    and power-of-two exponent boundaries while keeping finite inputs strictly finite.
     """
-    x = x_fp32.float()
+    x_raw = x_fp32.float()
+    is_fin = torch.isfinite(x_raw)
+    x = torch.clamp(x_raw, min=-_BF16_MAX, max=_BF16_MAX)
     b_near = x.to(torch.bfloat16)
     b_near_f = b_near.float()
     neg_inf_bf = torch.full_like(b_near, float("-inf"))
@@ -233,10 +241,11 @@ def bf16_philox_stochastic_round(
     b_lo = b_lo_bf.float()
     b_hi = b_hi_bf.float()
     span = b_hi - b_lo
-    prob_hi = torch.where(span > 0.0, ((x - b_lo) / span.clamp_min(1e-38)).clamp(0.0, 1.0), torch.zeros_like(x))
+    safe_span = torch.where(span > 0.0, span, torch.ones_like(span))
+    prob_hi = torch.where(span > 0.0, ((x - b_lo) / safe_span).clamp(0.0, 1.0), torch.zeros_like(x))
     u = philox_2x32_uniform(x.shape, device=x.device, step_seed=step_seed, key=key)
     out = torch.where(u < prob_hi, b_hi_bf, b_lo_bf)
-    return torch.where(torch.isfinite(x), out, b_near)
+    return torch.where(is_fin, out, x_raw.to(torch.bfloat16))
 
 
 def bf16_stochastic_add_(
@@ -275,6 +284,7 @@ class AwakePlasticityOverlay:
             device=self.device,
         )
         self.elig_bf16 = torch.zeros_like(self.delta_w_bf16)
+        self._sr_step: int = 0
 
     @property
     def delta_bytes_per_mote(self) -> int:
@@ -297,7 +307,7 @@ class AwakePlasticityOverlay:
         elig_decay: float = 0.85,
         lr: float = 1.0,
         stochastic_round_bf16: bool = False,
-        sr_seed: int = 0,
+        sr_seed: Optional[int] = None,
     ) -> None:
         """Update eligibility trace and apply VIP/SST-gated three-factor BF16 delta.
 
@@ -307,6 +317,14 @@ class AwakePlasticityOverlay:
         valid = awake_slots >= 0
         if not bool(valid.any().item()):
             return
+        if stochastic_round_bf16:
+            if sr_seed is None:
+                eff_seed = self._sr_step
+                self._sr_step += 2
+            else:
+                eff_seed = int(sr_seed)
+        else:
+            eff_seed = 0
         slots = awake_slots[valid].long()
         if int(slots.max().item()) >= self.max_awake:
             raise IndexError(f"awake_slot out of range: max={int(slots.max().item())} >= {self.max_awake}")
@@ -318,7 +336,7 @@ class AwakePlasticityOverlay:
         elig_sub = elig_decay * elig_sub
         elig_sub.index_add_(0, inv, corr)
         self.elig_bf16[uniq_slots] = (
-            bf16_philox_stochastic_round(elig_sub, step_seed=sr_seed)
+            bf16_philox_stochastic_round(elig_sub, step_seed=eff_seed)
             if stochastic_round_bf16
             else elig_sub.to(torch.bfloat16)
         )
@@ -337,7 +355,7 @@ class AwakePlasticityOverlay:
         dw_sub = self.delta_w_bf16[uniq_slots].float()
         dw_sub.index_add_(0, inv, delta_upd)
         self.delta_w_bf16[uniq_slots] = (
-            bf16_philox_stochastic_round(dw_sub, step_seed=sr_seed + 1)
+            bf16_philox_stochastic_round(dw_sub, step_seed=eff_seed + 1)
             if stochastic_round_bf16
             else dw_sub.to(torch.bfloat16)
         )
@@ -354,6 +372,8 @@ class AwakePlasticityOverlay:
         gate_vip_sst: float | Tensor = 1.0,
         elig_decay: float = 0.85,
         lr: float = 1.0,
+        stochastic_round_bf16: bool = False,
+        sr_seed: Optional[int] = None,
     ) -> Dict[str, object]:
         """Gate BF16 awake fast-weight plasticity by the affine shift-stretch commutator defect.
 
@@ -378,6 +398,8 @@ class AwakePlasticityOverlay:
             gate_vip_sst=eff_gate,
             elig_decay=elig_decay,
             lr=lr,
+            stochastic_round_bf16=stochastic_round_bf16,
+            sr_seed=sr_seed,
         )
         return {"applied": True, "comm_mag": comm_mag, "effective_gate": scale_g}
 
@@ -391,6 +413,7 @@ class AwakePlasticityOverlay:
         nullspace_projector: Optional[Tensor] = None,
         stochastic_round: bool = True,
         generator: Optional[torch.Generator] = None,
+        preserve_high_byte: bool = False,
     ) -> float:
         """Fold an awake slot's BF16 fast-weight delta back into NF4 with zero drift when delta == 0."""
         if not (0 <= awake_slot < self.max_awake):
@@ -412,17 +435,20 @@ class AwakePlasticityOverlay:
             stochastic_round=stochastic_round,
             generator=generator,
         )
+        # Preserve upper 8 bits (d_omega on v2_post_fp32 tiles) when requested.
+        old_row = packed_c_s[col_id]
+        new_row = ((new_packed[0] & 0xFFFFFF) | (old_row & ~0xFFFFFF)) if preserve_high_byte else new_packed[0]
         # Keep untouched warps bit-identical (zero absmax scale shrink or requantization drift).
         warp_dirty = delta.view(8, 32, 6).abs().amax(dim=(1, 2)) > 1e-12
         if not bool(warp_dirty.all().item()):
-            old_p = packed_c_s[col_id].view(8, 32)
-            new_p = new_packed[0].view(8, 32)
+            old_p = old_row.view(8, 32)
+            new_p = new_row.view(8, 32)
             out_p = torch.where(warp_dirty.unsqueeze(1), new_p, old_p).reshape(256)
             out_s = torch.where(warp_dirty, new_scales[0], scales_c_8[col_id])
             packed_c_s[col_id] = out_p
             scales_c_8[col_id] = out_s
         else:
-            packed_c_s[col_id] = new_packed[0]
+            packed_c_s[col_id] = new_row
             scales_c_8[col_id] = new_scales[0]
         self.delta_w_bf16[awake_slot].zero_()
         self.elig_bf16[awake_slot].zero_()
