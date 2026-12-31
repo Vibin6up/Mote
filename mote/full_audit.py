@@ -1,13 +1,16 @@
 # Copyright 2026 Michael Rainwater
 # Licensed under the Apache License, Version 2.0
-"""Unified Mote v1.2.0 Full-Puzzle Integration, Hardening & Live Hardware Audit."""
+"""Unified Mote v1.3.0 Full-Puzzle Integration, Hardening & Live Hardware Audit."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -55,44 +58,196 @@ def _resolve_device(device: str) -> str:
     return str(device)
 
 
+_BANNED_LEAN_TOKENS = (
+    "sorry",
+    "admit",
+    "axiom",
+    "unsafe",
+    "extern",
+    "implemented_by",
+    "native_decide",
+    "bv_decide",
+    "csimp",
+    "opaque",
+    "elab",
+    "macro",
+    "macro_rules",
+    "syntax",
+    "set_option",
+    "partial",
+    "initialize",
+    "builtin_initialize",
+)
+
+_BANNED_LEAN_PATTERNS = (
+    r"\blocal\s+instance\b",
+    r"\battribute\s*\[[^\]]*instance[^\]]*\]",
+    r"#eval\b",
+    r"\bimport\s+Lean\b",
+)
+
+_ALLOWED_LEAN_AXIOMS = frozenset({"propext", "Quot.sound", "Classical.choice"})
+
+
 def _strip_lean_comments(text: str) -> str:
-    """Strip nested Lean `/- ... -/` block comments and `--` line comments."""
+    """Strip nested Lean `/- ... -/` block comments and `--` line comments, preserving string literals."""
     out: List[str] = []
     i = 0
     n = len(text)
     depth = 0
+    in_str = False
     while i < n:
-        if depth == 0 and text[i : i + 2] == "--":
-            j = text.find("\n", i + 2)
-            i = n if j < 0 else j
+        ch = text[i]
+        ch2 = text[i : i + 2]
+        if depth == 0 and in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
             continue
-        if text[i : i + 2] == "/-":
+        if depth == 0 and ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch2 == "/-":
             depth += 1
             i += 2
             continue
-        if depth > 0 and text[i : i + 2] == "-/":
+        if depth > 0 and ch2 == "-/":
             depth -= 1
             i += 2
             continue
+        if depth == 0 and ch2 == "--":
+            j = text.find("\n", i + 2)
+            i = n if j < 0 else j
+            continue
         if depth == 0:
-            out.append(text[i])
+            out.append(ch)
         i += 1
     return "".join(out)
 
 
-def _audit_lean_lock() -> Dict[str, Any]:
-    lock_path = _REPO_ROOT / "lean" / "MoteInvariants" / "SPEC_LOCK.json"
+def _find_lake() -> Optional[str]:
+    found = shutil.which("lake")
+    if found:
+        return found
+    elan = Path.home() / ".elan" / "bin" / "lake"
+    return str(elan) if elan.exists() else None
+
+
+def _verify_live_lean_axioms(target_dir: Path, lock: Dict[str, Any]) -> Dict[str, Any]:
+    lake = _find_lake()
+    if lake is None:
+        return {"ok": False, "reason": "lake_not_installed", "audited_theorems": 0}
+    theorems_map = lock.get("theorems", {})
+    lines: List[str] = []
+    expected_count = 0
+    for fname in sorted(theorems_map.keys()):
+        lines.append(f"import {fname.replace('.lean', '')}")
+    for fname in sorted(theorems_map.keys()):
+        mod = fname.replace(".lean", "")
+        for tname in theorems_map[fname]:
+            ns = "Mote" if mod == "ColumnMoEAndClusterTopology" else f"Mote.{mod}"
+            lines.append(f"#print axioms {ns}.{tname}")
+            expected_count += 1
+    env = {**os.environ, "PATH": f"{Path(lake).parent}:{os.environ.get('PATH', '')}"}
+    proc = subprocess.run(
+        [lake, "env", "lean", "--stdin"],
+        cwd=str(target_dir),
+        env=env,
+        input="\n".join(lines) + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {
+            "ok": False,
+            "reason": "axiom_audit_failed",
+            "audited_theorems": 0,
+            "stderr": (proc.stderr or proc.stdout)[:400],
+        }
+    merged: List[str] = []
+    for raw in proc.stdout.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if merged and not s.startswith("'"):
+            merged[-1] = merged[-1] + " " + s
+        else:
+            merged.append(s)
+    bad: List[Dict[str, Any]] = []
+    seen = 0
+    for line in merged:
+        m_dep = re.match(r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]", line)
+        m_none = re.match(r"'([^']+)'\s+does not depend on any axioms", line)
+        if m_dep:
+            seen += 1
+            ax = [a.strip() for a in m_dep.group(2).split(",") if a.strip()]
+            disallowed = [a for a in ax if a not in _ALLOWED_LEAN_AXIOMS]
+            if disallowed:
+                bad.append({"theorem": m_dep.group(1), "disallowed": disallowed})
+        elif m_none:
+            seen += 1
+    if seen != expected_count:
+        return {"ok": False, "reason": f"axiom_count_mismatch:{seen}!={expected_count}", "audited_theorems": seen}
+    if bad:
+        return {"ok": False, "reason": "disallowed_axioms", "bad": bad[:5], "audited_theorems": seen}
+    return {"ok": True, "audited_theorems": seen, "allowed_axioms": sorted(_ALLOWED_LEAN_AXIOMS)}
+
+
+def _audit_lean_lock(lean_dir: Optional[Path] = None, *, check_axioms: bool = True) -> Dict[str, Any]:
+    target_dir = (_REPO_ROOT / "lean" / "MoteInvariants") if lean_dir is None else Path(lean_dir)
+    lock_path = target_dir / "SPEC_LOCK.json"
     if not lock_path.is_file():
         return {"ok": False, "error": "missing_spec_lock"}
     lock = json.loads(lock_path.read_text(encoding="utf-8"))
-    banned_re = re.compile(
-        r"\b(?:sorry|admit|axiom|unsafe|extern|implemented_by|native_decide|bv_decide|set_option|partial)\b"
-    )
+    files_map = lock.get("files", {})
+    theorems_map = lock.get("theorems", {})
+    banned_re = re.compile(r"\b(?:" + "|".join(_BANNED_LEAN_TOKENS) + r")\b")
     banned_hits: List[str] = []
     hash_mismatches: List[str] = []
+    theorem_errors: List[str] = []
+    meta_errors: List[str] = []
+
+    if set(files_map.keys()) != set(theorems_map.keys()):
+        meta_errors.append("files_theorems_key_mismatch")
+
+    meta_files = lock.get("meta_files", {})
+    lf_path = target_dir / "lakefile.lean"
+    if not lf_path.is_file():
+        meta_errors.append("missing_lakefile.lean")
+    else:
+        lf_code = _strip_lean_comments(lf_path.read_text(encoding="utf-8"))
+        m_roots = re.search(r"roots\s*:=\s*#\[([^\]]*)\]", lf_code, flags=re.DOTALL)
+        lake_roots = re.findall(r"`([A-Za-z0-9_]+)", m_roots.group(1)) if m_roots else []
+        expected_roots = {fn.replace(".lean", "") for fn in files_map.keys()}
+        if not lake_roots or set(lake_roots) != expected_roots:
+            meta_errors.append("lakefile_roots_mismatch")
+        for m in banned_re.finditer(lf_code):
+            banned_hits.append(f"lakefile.lean:{m.group(0)}")
+        for pat in _BANNED_LEAN_PATTERNS:
+            if re.search(pat, lf_code):
+                banned_hits.append(f"lakefile.lean:{pat}")
+        if "moreLeanArgs" in lf_code:
+            meta_errors.append("forbidden_moreLeanArgs")
+    for mname in ("lakefile.lean", "lean-toolchain"):
+        mp = target_dir / mname
+        if not mp.is_file():
+            meta_errors.append(f"missing_{mname}")
+        elif mname not in meta_files:
+            meta_errors.append(f"unlocked_{mname}")
+        elif hashlib.sha256(mp.read_bytes()).hexdigest() != meta_files[mname]:
+            hash_mismatches.append(mname)
+
     thm_count = 0
-    for fname, expected_sha in lock.get("files", {}).items():
-        fpath = _REPO_ROOT / "lean" / "MoteInvariants" / fname
+    for fname, expected_sha in files_map.items():
+        fpath = target_dir / fname
         if not fpath.is_file():
             hash_mismatches.append(fname)
             continue
@@ -102,22 +257,49 @@ def _audit_lean_lock() -> Dict[str, Any]:
         stripped = _strip_lean_comments(raw.decode("utf-8"))
         for m in banned_re.finditer(stripped):
             banned_hits.append(f"{fname}:{m.group(0)}")
-        thm_count += len(lock.get("theorems", {}).get(fname, []))
+        for pat in _BANNED_LEAN_PATTERNS:
+            if re.search(pat, stripped):
+                banned_hits.append(f"{fname}:{pat}")
+        expected_thms = [str(t) for t in theorems_map.get(fname, [])]
+        for tname in expected_thms:
+            if not re.search(rf"\btheorem\s+{re.escape(tname)}\b", stripped):
+                theorem_errors.append(f"{fname}:missing:{tname}")
+            thm_count += 1
+        public_thms = re.findall(
+            r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:protected\s+)?theorem\s+([A-Za-z0-9_']+)\b",
+            stripped,
+        )
+        extra = sorted(set(public_thms) - set(expected_thms))
+        if extra:
+            theorem_errors.append(f"{fname}:unlocked:{','.join(extra)}")
+
+    ax_res: Dict[str, Any] = {"ok": True, "skipped": True, "audited_theorems": 0}
+    if check_axioms and len(meta_errors) == 0 and len(hash_mismatches) == 0 and len(banned_hits) == 0 and len(theorem_errors) == 0:
+        ax_res = _verify_live_lean_axioms(target_dir, lock)
+
     ok = (
         not lock.get("mathlib", True)
+        and len(meta_errors) == 0
         and len(hash_mismatches) == 0
         and len(banned_hits) == 0
-        and len(lock.get("files", {})) >= 9
+        and len(theorem_errors) == 0
+        and bool(ax_res.get("ok"))
+        and len(files_map) >= 9
         and thm_count >= 72
     )
     return {
         "ok": ok,
-        "files": len(lock.get("files", {})),
+        "files": len(files_map),
         "theorems": thm_count,
         "lean_version": lock.get("lean_version"),
         "mathlib": bool(lock.get("mathlib", True)),
+        "meta_errors": meta_errors,
         "hash_mismatches": hash_mismatches,
         "banned_hits": banned_hits,
+        "theorem_errors": theorem_errors,
+        "clean_axioms": bool(ax_res.get("ok")),
+        "audited_theorems": int(ax_res.get("audited_theorems", 0)),
+        "axiom_reason": ax_res.get("reason"),
     }
 
 
@@ -143,10 +325,11 @@ def _audit_cuda_kernel(dev_str: str) -> Dict[str, Any]:
 
 def _audit_module27_and_puzzle(dev_str: str, *, quick: bool) -> Dict[str, Any]:
     dev = torch.device(dev_str)
-    # 1. Module 27 combinator tesseract & finite S-algebra seed certificate
+    # 1. Module 27 combinator tesseract & finite S-algebra seed certificate (AST-checked)
     cert_ok = certify_productive_arbor_seed(has_i=True, has_b=True, has_c=True, has_k=False, term_tokens=("S", "T", "T"))
     cert_spiral = certify_productive_arbor_seed(term_tokens=("S", "T"))
     cert_axon = certify_productive_arbor_seed(term_tokens=("S", "T", "n"))
+    cert_nonprod = certify_productive_arbor_seed(term_tokens=("T", ("T", "S")))
     cert_k = certify_productive_arbor_seed(has_i=True, has_b=True, has_c=True, has_k=True, term_tokens=("K", "S"))
     cert_noc = certify_productive_arbor_seed(has_i=True, has_b=True, has_c=False, has_k=False, term_tokens=("S", "B"))
     tesseract_ok = (
@@ -156,6 +339,7 @@ def _audit_module27_and_puzzle(dev_str: str, *, quick: bool) -> Dict[str, Any]:
         and cert_ok.s_algebra_value == 1
         and cert_spiral.morphology == "spiral"
         and cert_axon.morphology == "axon"
+        and cert_nonprod.morphology == "non_productive"
         and cert_k.erasing_collapse
         and not cert_k.reversible_branching_capable
         and not cert_noc.reversible_branching_capable
@@ -279,7 +463,7 @@ def _audit_module27_and_puzzle(dev_str: str, *, quick: bool) -> Dict[str, Any]:
 
 
 def run_full_mote_audit(*, device: str = "auto", quick: bool = False) -> Dict[str, Any]:
-    """Run complete Mote v1.2.0 formal-lock, CUDA spill, Module 27, ToriMind & scale audit."""
+    """Run complete Mote v1.3.0 formal-lock, live axiom, CUDA spill, Module 27, ToriMind & scale audit."""
     dev_str = _resolve_device(device)
     lean = _audit_lean_lock()
     cuda = _audit_cuda_kernel(dev_str)
@@ -307,7 +491,7 @@ def format_full_audit_report(result: Dict[str, Any]) -> str:
     lines = [
         f"[mote full-audit v{result['version']}] ok={result['ok']} device={result['device']} quick={result['quick']}",
         f"  Lean lock: ok={lean['ok']} files={lean.get('files')} theorems={lean.get('theorems')} "
-        f"mathlib={lean.get('mathlib')} banned={len(lean.get('banned_hits', []))}",
+        f"axioms={lean.get('audited_theorems')} mathlib={lean.get('mathlib')} banned={len(lean.get('banned_hits', []))}",
         f"  CUDA SM_86: ok={cuda['ok']} skipped={cuda.get('skipped', False)} "
         f"ptxas_verified={cuda.get('ptxas_verified')} zero_spills={cuda.get('zero_spills')} "
         f"stack={cuda.get('max_stack_bytes')}B regs={cuda.get('max_registers')}",

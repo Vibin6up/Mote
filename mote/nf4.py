@@ -354,12 +354,14 @@ class AwakePlasticityOverlay:
         return self.n_spinors * self.chord_taps * 2
 
     def saturation_fraction(self, ref_scale: float = 0.25) -> float:
-        """Mean tanh(||DeltaW_s||_F / ref_scale) proxy for physical `synaptic_thirst`."""
-        norms = self.delta_w_bf16.float().flatten(1).norm(dim=-1)
+        """Mean tanh(||DeltaW_s||_F / ref_scale) proxy for physical `synaptic_thirst` (zero FP32 full clone)."""
+        norms = torch.linalg.vector_norm(self.delta_w_bf16, ord=2, dim=(1, 2), dtype=torch.float32)
         nz = norms > 0
-        if not bool(nz.any().item()):
-            return 0.0
-        return float(torch.tanh(norms[nz] / max(1e-6, ref_scale)).mean().item())
+        inv_ref = 1.0 / max(1e-6, float(ref_scale))
+        th = torch.where(nz, torch.tanh(norms * inv_ref), torch.zeros_like(norms))
+        stats = torch.stack([th.sum(), nz.to(torch.float32).sum()]).cpu()
+        cnt = float(stats[1].item())
+        return float(stats[0].item() / cnt) if cnt > 0.0 else 0.0
 
     def three_factor_step(
         self,
@@ -371,15 +373,15 @@ class AwakePlasticityOverlay:
         lr: float = 1.0,
         stochastic_round_bf16: bool = False,
         sr_seed: Optional[int] = None,
+        *,
+        validate_slots: bool = True,
+        slots_are_unique: bool = False,
     ) -> None:
         """Update eligibility trace and apply VIP/SST-gated three-factor BF16 delta.
 
         Uses `new_elig` (supporting single-shot BTSP events where `prev_elig == 0`) and
         `index_add_` so duplicate awake slots accumulate cleanly without dropped updates.
         """
-        valid = awake_slots >= 0
-        if not bool(valid.any().item()):
-            return
         if stochastic_round_bf16:
             if sr_seed is None:
                 eff_seed = self._sr_step
@@ -388,8 +390,39 @@ class AwakePlasticityOverlay:
                 eff_seed = int(sr_seed)
         else:
             eff_seed = 0
+
+        if slots_are_unique and not validate_slots:
+            slots = awake_slots.long()
+            corr = pre_post_corr.float()
+            elig_sub = elig_decay * self.elig_bf16[slots].float() + corr
+            self.elig_bf16[slots] = (
+                bf16_philox_stochastic_round(elig_sub, step_seed=eff_seed)
+                if stochastic_round_bf16
+                else elig_sub.to(torch.bfloat16)
+            )
+            if isinstance(mod_gain, Tensor):
+                mg = mod_gain.to(device=self.device, dtype=torch.float32)
+                mg = mg.view(-1, 1, 1) if mg.dim() > 0 else mg
+            else:
+                mg = float(mod_gain)
+            if isinstance(gate_vip_sst, Tensor):
+                gv = gate_vip_sst.to(device=self.device, dtype=torch.float32)
+                gv = gv.view(-1, 1, 1) if gv.dim() > 0 else gv
+            else:
+                gv = float(gate_vip_sst)
+            dw_sub = self.delta_w_bf16[slots].float() + (lr * mg * gv) * elig_sub
+            self.delta_w_bf16[slots] = (
+                bf16_philox_stochastic_round(dw_sub, step_seed=eff_seed + 1)
+                if stochastic_round_bf16
+                else dw_sub.to(torch.bfloat16)
+            )
+            return
+
+        valid = awake_slots >= 0
+        if validate_slots and not bool(valid.any().item()):
+            return
         slots = awake_slots[valid].long()
-        if int(slots.max().item()) >= self.max_awake:
+        if validate_slots and int(slots.max().item()) >= self.max_awake:
             raise IndexError(f"awake_slot out of range: max={int(slots.max().item())} >= {self.max_awake}")
         corr = pre_post_corr[valid].float()
 
@@ -439,18 +472,24 @@ class AwakePlasticityOverlay:
         lr: float = 1.0,
         stochastic_round_bf16: bool = False,
         sr_seed: Optional[int] = None,
+        validate_slots: bool = True,
+        slots_are_unique: bool = False,
     ) -> Dict[str, object]:
         """Gate BF16 awake fast-weight plasticity by the affine shift-stretch commutator defect.
 
         Rejects flat stationary or pure commuting phase-shift noise (0 BF16 mutation, 0 ATP burn)
         when ||(S_p T_b - T_b S_p) x|| <= comm_threshold.
         """
-        comm_defect = affine_shift_stretch_commutator(
-            torch.zeros(1, dtype=torch.float32, device=self.device),
-            float(stretch_p),
-            torch.as_tensor(shift_b, dtype=torch.float32, device=self.device),
-        )
-        comm_mag = float(comm_defect.abs().mean().item())
+        if not isinstance(shift_b, Tensor) or shift_b.device.type == "cpu":
+            sb_mag = float(shift_b.detach().abs().mean().item()) if isinstance(shift_b, Tensor) else abs(float(shift_b))
+            comm_mag = abs(float(stretch_p) - 1.0) * sb_mag
+        else:
+            comm_defect = affine_shift_stretch_commutator(
+                torch.zeros(1, dtype=torch.float32, device=self.device),
+                float(stretch_p),
+                torch.as_tensor(shift_b, dtype=torch.float32, device=self.device),
+            )
+            comm_mag = float(comm_defect.abs().mean().item())
         thr = max(1e-8, float(comm_threshold))
         if comm_mag <= thr:
             return {"applied": False, "comm_mag": comm_mag, "effective_gate": 0.0}
@@ -465,6 +504,8 @@ class AwakePlasticityOverlay:
             lr=lr,
             stochastic_round_bf16=stochastic_round_bf16,
             sr_seed=sr_seed,
+            validate_slots=validate_slots,
+            slots_are_unique=slots_are_unique,
         )
         return {"applied": True, "comm_mag": comm_mag, "effective_gate": scale_g}
 

@@ -48,7 +48,7 @@ theorem c6320p_parallel_imc_valid_counts_and_30_72_partitions :
     11 x 393,216 B ways), Tier-0 pinned control plane <= 3 ways (1,179,648 B), and
     active sparse streaming Motes (<= 2.0 MiB) fit inside the 13 unpinned ways (4.875 MiB). -/
 theorem sparse_mote_active_l2_footprint_independent_of_total_columns
-    (routerBytes kActive moteHotBytes _nTotal : Nat)
+    (routerBytes kActive moteHotBytes : Nat)
     (hRouter : routerBytes ≤ 1048576)
     (hK : kActive ≤ 256)
     (hHot : moteHotBytes ≤ 8192) :

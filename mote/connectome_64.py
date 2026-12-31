@@ -565,22 +565,28 @@ class WhiteMatterConnectome64:
         base_rate: float = 0.002,
         upstream_gate_threshold: float = 0.35,
     ) -> Tensor:
-        """Hierarchical Hensch PNN maturation: `hier > 0` accelerates once `hier - 1` matures."""
+        """Hierarchical Hensch PNN maturation: `hier > 0` accelerates once `hier - 1` matures (0 syncs)."""
         act = area_activity_64.detach().to(device=self.device, dtype=torch.float32).reshape(64).abs().clamp(0.0, 2.0)
         pnn = self.pnn_maturity_fp16.float()
-        hiers = self.hierarchy_u8.long()
-        rates = torch.empty((64,), dtype=torch.float32, device=self.device)
-        for h in range(8):
-            m = (hiers == h)
-            if not bool(m.any().item()):
-                continue
-            if h == 0:
-                gate = 1.0
-            else:
-                prev_m = (hiers == (h - 1))
-                prev_mean = float(pnn[prev_m].mean().item()) if bool(prev_m.any().item()) else 1.0
-                gate = 1.0 if prev_mean >= upstream_gate_threshold else 0.15
-            rates[m] = base_rate * gate
+        hiers = self.hierarchy_u8.long().clamp(0, 7)
+        h_mask = getattr(self, "_pnn_h_mask_8x64", None)
+        if h_mask is None or h_mask.device != self.device:
+            levels = torch.arange(8, dtype=torch.long, device=self.device).unsqueeze(1)
+            h_mask = (hiers.unsqueeze(0) == levels).to(torch.float32)
+            self._pnn_h_mask_8x64 = h_mask
+            self._pnn_h_counts_8 = h_mask.sum(dim=1)
+        counts_8 = self._pnn_h_counts_8
+        level_means = (h_mask @ pnn) / counts_8.clamp_min(1.0)
+        has_level = counts_8 > 0.0
+        # For hierarchy level h > 0, gate = 1.0 if level h-1 mean >= threshold (or empty), else 0.15; h == 0 -> 1.0
+        prev_means = torch.cat([torch.ones((1,), dtype=torch.float32, device=self.device), level_means[:-1]], dim=0)
+        prev_exists = torch.cat([torch.zeros((1,), dtype=torch.bool, device=self.device), has_level[:-1]], dim=0)
+        gate_8 = torch.where(
+            (~prev_exists) | (prev_means >= float(upstream_gate_threshold)),
+            torch.ones((8,), dtype=torch.float32, device=self.device),
+            torch.full((8,), 0.15, dtype=torch.float32, device=self.device),
+        )
+        rates = float(base_rate) * (gate_8 @ h_mask)
         pnn_next = (pnn + float(dt) * rates * act * (1.0 - pnn)).clamp(0.0, 1.0)
         self.pnn_maturity_fp16.copy_(pnn_next.to(torch.float16))
         return pnn_next

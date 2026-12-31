@@ -17,6 +17,8 @@ import torch
 from mote.brain_checkpoint import BrainCheckpointManager
 from mote.column_spec import (
     MOTE_ACTIVE_BYTES,
+    MOTE_V2_ACTIVE_BYTES,
+    TILE_FORMAT_V1,
     VALID_TILE_FORMATS,
     SensoryVocalCradleSpec,
     ToriSeedConfig,
@@ -105,16 +107,20 @@ def compute_dynamic_pool_motes(
     device: str,
     reserve_gib: float = 3.5,
     min_motes: int = 256,
-    max_motes: int = 2_621_440,
+    max_motes: Optional[int] = None,
+    tile_format: Optional[str] = None,
 ) -> int:
     """Size hot VRAM Mote column pool dynamically from `torch.cuda.mem_get_info()`."""
+    fmt = tile_format or ToriSeedConfig().column_spec.tile_format
+    active_bytes = MOTE_ACTIVE_BYTES if fmt == TILE_FORMAT_V1 else MOTE_V2_ACTIVE_BYTES
+    eff_max = (2_621_440 if active_bytes == MOTE_ACTIVE_BYTES else 5_242_880) if max_motes is None else int(max_motes)
     if not device.startswith("cuda") or not torch.cuda.is_available():
         return int(min_motes)
     dev_idx = int(device.split(":")[1]) if ":" in device else 0
     free_b, _ = torch.cuda.mem_get_info(dev_idx)
     usable_b = max(0, int(free_b) - int(float(reserve_gib) * (1024 ** 3)))
-    motes = usable_b // MOTE_ACTIVE_BYTES
-    return int(max(min_motes, min(max_motes, motes)))
+    motes = usable_b // active_bytes
+    return int(max(min_motes, min(eff_max, motes)))
 
 
 def _resolve_device(arg: str) -> str:
@@ -125,8 +131,9 @@ def _resolve_device(arg: str) -> str:
 
 def _cmd_hr_daemon(args: argparse.Namespace) -> int:
     dev = _resolve_device(args.device)
+    tile_fmt = args.tile_format or None
     n_motes = (
-        compute_dynamic_pool_motes(device=dev, reserve_gib=args.vram_reserve_gib)
+        compute_dynamic_pool_motes(device=dev, reserve_gib=args.vram_reserve_gib, tile_format=tile_fmt)
         if args.motes == "auto"
         else max(64, int(args.motes))
     )
@@ -137,7 +144,13 @@ def _cmd_hr_daemon(args: argparse.Namespace) -> int:
         ch1_port=int(args.port1),
         link_gbps=float(args.link_gbps),
     )
-    svc = RightHemisphereCompanionService(cfg, pool_capacity_motes=n_motes, device=dev, persistent_daemon=True)
+    svc = RightHemisphereCompanionService(
+        cfg,
+        pool_capacity_motes=n_motes,
+        device=dev,
+        persistent_daemon=True,
+        tile_format=tile_fmt,
+    )
     p0, p1 = svc.start_background()
     print(f"[mote hr-daemon] listening ch0={args.bind_ch0}:{p0} ch1={args.bind_ch1}:{p1} device={dev} motes={n_motes}")
 
@@ -160,8 +173,9 @@ def _cmd_hr_daemon(args: argparse.Namespace) -> int:
 
 def _cmd_awake(args: argparse.Namespace) -> int:
     dev = _resolve_device(args.device)
+    tile_fmt = args.tile_format or None
     n_motes = (
-        compute_dynamic_pool_motes(device=dev, reserve_gib=args.vram_reserve_gib)
+        compute_dynamic_pool_motes(device=dev, reserve_gib=args.vram_reserve_gib, tile_format=tile_fmt)
         if args.motes == "auto"
         else max(256, int(args.motes))
     )
@@ -297,6 +311,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_hr.add_argument("--device", default="auto")
     p_hr.add_argument("--vram-reserve-gib", type=float, default=3.5)
     p_hr.add_argument("--motes", default="auto")
+    p_hr.add_argument(
+        "--tile-format",
+        choices=VALID_TILE_FORMATS,
+        default="",
+        help="Optional active tile format override (defaults to ToriSeedConfig default)",
+    )
     p_hr.set_defaults(func=_cmd_hr_daemon)
 
     p_aw = sub.add_parser("awake", help="Run PC #1 Tori awake 40 Hz executive loop")
@@ -350,7 +370,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sb.add_argument("--dma-iters", type=int, default=8)
     p_sb.set_defaults(func=_cmd_scale_bench)
 
-    p_fa = sub.add_parser("full-audit", help="Run unified Mote v1.2.0 subsystem, codec, Lean & live GPU audit")
+    p_fa = sub.add_parser("full-audit", help="Run unified Mote v1.3.0 subsystem, codec, Lean & live GPU audit")
     p_fa.add_argument("--device", default="auto")
     p_fa.add_argument("--quick", action="store_true", help="Skip heavy DMA/full-size sweeps for fast CI checks")
     p_fa.set_defaults(func=_cmd_full_audit)

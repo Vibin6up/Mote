@@ -191,7 +191,7 @@ def _comb_table_4(n_max: int = MOSSY_FIBERS_CANONICAL) -> Tuple[Tuple[int, ...],
 _COMB4 = _comb_table_4(MOSSY_FIBERS_CANONICAL)
 
 
-def rank_4claw_tuple(claws: Tensor | Sequence[int]) -> Tensor | int:
+def rank_4claw_tuple(claws: Tensor | Sequence[int], *, validate: bool = True) -> Tensor | int:
     """Rank strictly ascending 4-claw mossy fiber tuples `0 <= c0 < c1 < c2 < c3 < 64`.
 
     Computes exact lexicographic combinadic index `C(c0,1) + C(c1,2) + C(c2,3) + C(c3,4)`
@@ -207,10 +207,11 @@ def rank_4claw_tuple(claws: Tensor | Sequence[int]) -> Tensor | int:
         elif t.dim() != 2 or int(t.shape[1]) != 4:
             raise ValueError(f"Expected shape (4,) or (N, 4), got {tuple(t.shape)}.")
         c0, c1, c2, c3 = t[:, 0], t[:, 1], t[:, 2], t[:, 3]
-        if bool((c0 < 0).any().item()) or bool((c3 >= MOSSY_FIBERS_CANONICAL).any().item()):
-            raise ValueError(f"Claw indices must lie in [0, {MOSSY_FIBERS_CANONICAL - 1}].")
-        if bool(((c0 >= c1) | (c1 >= c2) | (c2 >= c3)).any().item()):
-            raise ValueError("Claw tuples must be strictly ascending (c0 < c1 < c2 < c3).")
+        if validate:
+            if bool((c0 < 0).any().item()) or bool((c3 >= MOSSY_FIBERS_CANONICAL).any().item()):
+                raise ValueError(f"Claw indices must lie in [0, {MOSSY_FIBERS_CANONICAL - 1}].")
+            if bool(((c0 >= c1) | (c1 >= c2) | (c2 >= c3)).any().item()):
+                raise ValueError("Claw tuples must be strictly ascending (c0 < c1 < c2 < c3).")
         idx = (
             c0
             + (c1 * (c1 - 1)) // 2
@@ -446,7 +447,7 @@ class MarrAlbus4ClawCerebellum:
         s_raw = mossy_64[s_idx]
         pos_t = _comb4_pos_table(m, self.device)
         tuples = s_idx[pos_t]
-        g_ids = rank_4claw_tuple(tuples)
+        g_ids = rank_4claw_tuple(tuples, validate=False)
         assert isinstance(g_ids, Tensor)
         # RMS-free conjunctive activity preserves bipolar [+2,+2,-2,-2] magnitude while keeping dominant sign.
         raw_4 = s_raw[pos_t]

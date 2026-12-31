@@ -172,6 +172,7 @@ class ShadowDreamVerifierNode:
         evaluator: Optional[BlindExternalEvaluator] = None,
         inject_corrupt_dream: bool = False,
         seed: int = 2026,
+        adapter_guard: Optional[object] = None,
     ) -> SleepCycleReport:
         # 1. Enforce strict disjointness before touching any shadow buffer
         assert_disjoint_splits(replay_episodes, blind_probes)
@@ -199,6 +200,10 @@ class ShadowDreamVerifierNode:
             if int(dirty_cids.numel()) > 0:
                 base = unpack_mote_taps_nf4_u32(shadow_taps[dirty_cids], shadow_scales[dirty_cids])
                 delta = tori.overlay.delta_w_bf16[dirty_slots].float()
+                if adapter_guard is not None and callable(adapter_guard):
+                    delta, allow_batch = adapter_guard(base, delta)
+                    if not allow_batch:
+                        delta = torch.zeros_like(delta)
                 p_new, s_new = pack_mote_taps_nf4_u32(base + delta, stochastic_round=True, generator=gen)
                 # Preserve upper 8 bits (d_omega on v2_post_fp32 / v3_* tiles) during NREM sleep!
                 old_row = shadow_taps[dirty_cids].view(-1, 8, 32)

@@ -43,7 +43,7 @@ from mote.cortical_plasticity import (
     PostMitosisPKMSpecializer,
     compute_signal_shift_stretch,
 )
-from mote.growth import GyrencephalicGrowthController
+from mote.growth import GyrencephalicGrowthController, okham_dual_band_homeostat
 from mote.holon_store import CoWMerkleCartridgeStore, EntityHolonRegistry, ObliqueNullspaceHolon
 from mote.io_cradle import (
     AuditoryTickOutput,
@@ -232,35 +232,54 @@ class PagingSafeBTSPRing:
         tap_signs_mask: Optional[Tensor] = None,
         mags: Optional[Tensor] = None,
     ) -> None:
+        """Vectorized device-native tick recording (zero per-element .item() / .cpu() syncs)."""
         row = int(tick) % 128
         self.ring_i64[row].fill_(-1)
         n = int(active_ids.numel())
         if n == 0:
             return
-        ids_cpu = active_ids.detach().cpu().reshape(-1)
-        mags_cpu = mags.detach().float().cpu().reshape(-1) if mags is not None else None
-        signs_cpu = tap_signs_mask.detach().cpu().reshape(-1) if tap_signs_mask is not None else None
-        if n > self.MAX_ENTRIES_PER_TICK:
-            if mags_cpu is not None:
-                sel = torch.topk(mags_cpu, self.MAX_ENTRIES_PER_TICK).indices.tolist()
-            else:
-                sel = list(range(self.MAX_ENTRIES_PER_TICK))
-        else:
-            sel = list(range(n))
-
-        packed = []
-        for idx in sel:
-            cid = int(ids_cpu[idx].item())
-            sm = int(signs_cpu[idx].item()) & 0x3F if signs_cpu is not None else 0x3F
-            mag_f = float(mags_cpu[idx].item()) if mags_cpu is not None else 0.5
-            if not math.isfinite(mag_f):
-                mag_f = 0.0
-            mag_q = max(1, min(255, int(round(max(0.0, min(1.0, mag_f)) * 255.0))))
-            packed.append(self._pack_entry(cid, sm, mag_q))
-        if packed:
-            self.ring_i64[row, : len(packed)].copy_(
-                torch.tensor(packed, dtype=torch.int64, device=self.ring_i64.device)
+        dev = self.ring_i64.device
+        ids = active_ids.detach().to(device=dev, dtype=torch.int64).reshape(-1)
+        if mags is not None:
+            mags_f = torch.nan_to_num(
+                mags.detach().to(device=dev, dtype=torch.float32).reshape(-1),
+                nan=0.0,
+                posinf=1.0,
+                neginf=0.0,
             )
+        else:
+            mags_f = None
+        if n > self.MAX_ENTRIES_PER_TICK:
+            if mags_f is not None:
+                sel = torch.topk(mags_f, self.MAX_ENTRIES_PER_TICK).indices
+            else:
+                sel = torch.arange(self.MAX_ENTRIES_PER_TICK, dtype=torch.long, device=dev)
+            ids_sel = ids[sel]
+            mags_sel = mags_f[sel] if mags_f is not None else None
+            signs_sel = (
+                (tap_signs_mask.detach().to(device=dev, dtype=torch.int64).reshape(-1)[sel] & 0x3F)
+                if tap_signs_mask is not None
+                else None
+            )
+            k = self.MAX_ENTRIES_PER_TICK
+        else:
+            ids_sel = ids
+            mags_sel = mags_f
+            signs_sel = (
+                (tap_signs_mask.detach().to(device=dev, dtype=torch.int64).reshape(-1) & 0x3F)
+                if tap_signs_mask is not None
+                else None
+            )
+            k = n
+
+        if mags_sel is not None:
+            mag_q = torch.clamp((mags_sel.clamp(0.0, 1.0) * 255.0).round().to(torch.int64), 1, 255)
+        else:
+            mag_q = torch.full((k,), 128, dtype=torch.int64, device=dev)
+        if signs_sel is None:
+            signs_sel = torch.full((k,), 0x3F, dtype=torch.int64, device=dev)
+        packed = (ids_sel & 0xFFFFFFFFFF) | (signs_sel << 40) | (mag_q << 46)
+        self.ring_i64[row, :k].copy_(packed)
 
     def apply_delayed_btsp(
         self,
@@ -716,6 +735,12 @@ class ToriMind:
         self._last_claustrum_cubature: Optional[Dict[str, object]] = None
         self._last_vorticity_report: Optional[Laminar3DVorticityReport] = None
         self._last_godement_defect: float = 0.0
+        self._last_okham_report: Optional[Dict[str, float]] = None
+        self._last_cerebellum_out: Optional[Tensor] = None
+        self._puzzle_j_damp: float = 1.0
+        self._puzzle_ff_mult: float = 1.0
+        self._puzzle_fb_mult: float = 1.0
+        self._area_portrait_xy = torch.tensor([0.25, 0.0], dtype=torch.float64)
         self.comoving_now = ComovingNowSkewPadeBuffer(n_modes=8, gamma_exit=0.35)
         self.witness_ledger = WitnessPriorRatioLedger(n_channels=64)
         self._witness_overwrite_ablation: bool = False
@@ -898,16 +923,18 @@ class ToriMind:
             active_ids = virtual_active_ids
 
         d_left_base, _ = self.bilateral.hemispheric_d_base(0.5)
+        j_scale_eff = 0.15 * self.growth.exc_gain * (self._puzzle_j_damp if self.enable_full_puzzle else 1.0)
         step_sum = self.pool.step_sparse(
             active_ids,
             areal_ff=ff_band,
             areal_fb=fb_band,
             steps=max(1, int(cortical_inner_steps)),
             dt=dt,
-            j_scale=0.15 * self.growth.exc_gain,
+            j_scale=j_scale_eff,
             d_base=d_left_base,
             use_cuda_kernel=self.use_cuda,
-            clone_outputs=True,
+            validate_ids=False,
+            clone_outputs=False,
         )
         self.btsp_ring.record_tick(self.tick, virtual_active_ids, mags=step_sum.phi_mean)
 
@@ -948,7 +975,7 @@ class ToriMind:
         )
         joint_jac = self.motor_bus.build_joint_jacobian(voc_jac, self._last_visual_jac)
 
-        # Bilateral H_L / H_R step (uses real PC #2 external_hr_chord_16 when connected!)
+        # Consolidate small summary tensors onto CPU in minimal batched transfers
         n_l5 = int(step_sum.l5_out.shape[0])
         if n_l5 == 0:
             hl_l5 = torch.tensor([[0.5, 0.0, 0.0, 0.0]], dtype=torch.float32, device=self.device)
@@ -960,15 +987,41 @@ class ToriMind:
             n_half = n_l5 // 2
             hl_l5 = step_sum.l5_out[:n_half]
             hr_l5 = step_sum.l5_out[n_half:]
-        hl_oct = torch.cat([hl_l5.mean(dim=0), hl_l5.std(dim=0, correction=0)], dim=-1).detach().cpu().to(torch.float64)
+
+        l5_mean_gpu = step_sum.l5_out.mean(dim=0) if n_l5 > 0 else hl_l5[0]
+        hl_mean_gpu = hl_l5.mean(dim=0)
+        hl_std_gpu = hl_l5.std(dim=0, correction=0)
+        hr_mean_gpu = hr_l5.mean(dim=0)
+        hr_std_gpu = hr_l5.std(dim=0, correction=0)
+        l23_64_norm_t = l23_64.norm()
+        l5_64_norm_t = l5_64.norm()
+        # Stack 5x4 = 20 floats + 2 scalar norms -> single tiny D2H copy
+        stats_cpu = torch.cat(
+            [
+                l5_mean_gpu,
+                hl_mean_gpu,
+                hl_std_gpu,
+                hr_mean_gpu,
+                hr_std_gpu,
+                l23_64_norm_t.unsqueeze(0),
+                l5_64_norm_t.unsqueeze(0),
+            ],
+            dim=0,
+        ).detach().float().cpu()
+        l5_mean_4 = stats_cpu[0:4].to(torch.float64)
+        hl_mean_4 = stats_cpu[4:8]
+        hl_oct = stats_cpu[4:12].to(torch.float64)
+        hr_mean_4 = stats_cpu[12:16]
         if external_hr_chord_16 is not None:
             hr_oct = external_hr_chord_16[:8].detach().cpu().to(torch.float64)
         else:
-            hr_oct = torch.cat([hr_l5.mean(dim=0), hr_l5.std(dim=0, correction=0)], dim=-1).detach().cpu().to(torch.float64)
+            hr_oct = stats_cpu[12:20].to(torch.float64)
+        l23_norm_val = float(stats_cpu[20].item())
+        l5_norm_val = float(stats_cpu[21].item())
         th_oct = q126[:8].detach().cpu().to(torch.float64)
         gnw_norm = float(associator_gnw_ignition(hl_oct, hr_oct, th_oct)["associator_norm"].item())
 
-        cur_pred_err = float(aud.cochlear_env_24.norm().item()) if aud.source_tag == SourceTag.OTHER_AGENT else float(l23_64.norm().item() / 8.0)
+        cur_pred_err = float(aud.cochlear_env_24.norm().item()) if aud.source_tag == SourceTag.OTHER_AGENT else (l23_norm_val / 8.0)
         made_progress = (cur_pred_err <= self._prev_pred_err + 0.05) or (aud.source_tag == SourceTag.SELF_VOCAL)
         self._prev_pred_err = cur_pred_err
         stim_e = float(aud.cochlear_env_24.norm().item()) + (float(vis.face_object_vec_128.norm().item()) if vis is not None else 0.0)
@@ -1024,6 +1077,7 @@ class ToriMind:
             da=bilat.neuromod.dopamine_da,
             stretch_p=p_sig,
             shift_b=b_sig,
+            return_metrics=False,
         )
         self.connectome.step_pnn_critical_periods(l23_64.norm(dim=-1), dt=dt)
         if aud.source_tag != SourceTag.QUIET_ROOM:
@@ -1041,8 +1095,9 @@ class ToriMind:
                 pnn_maturity=float(self.connectome.pnn_maturity_fp16[V1_AREA_ID].item()),
             )
         if (self.tick % 4) == 0:
-            ids_list = act_long.detach().cpu().tolist()
-            phi_list = phi_act.detach().cpu().tolist()
+            ids_phi_cpu = torch.stack([act_long.to(torch.float32), phi_act.to(torch.float32)], dim=1).detach().cpu()
+            ids_list = ids_phi_cpu[:, 0].to(torch.int64).tolist()
+            phi_list = ids_phi_cpu[:, 1].tolist()
             self.growth.step_lifecycle(
                 active_ids=ids_list,
                 pred_errors={cid: cur_pred_err for cid in ids_list},
@@ -1081,7 +1136,6 @@ class ToriMind:
         external_active = (aud.source_tag in (SourceTag.OTHER_AGENT, SourceTag.SELF_VOCAL)) or (vis is not None)
         self.clock.step_proper_time(dt, external_active=external_active)
         now_inj = torch.zeros((self.comoving_now.n_modes,), dtype=torch.float64)
-        l5_mean_4 = step_sum.l5_out.detach().cpu().to(torch.float64).mean(dim=0)
         now_inj[:4] = l5_mean_4
         now_inj[4] = float(gnw_norm)
         now_inj[5] = float(bilat.lee_yang_parity_gap)
@@ -1094,12 +1148,9 @@ class ToriMind:
         witness_norm_sq = float((now_state * (now_state + xi_orth)).sum().item())
 
         # Record immutable Witness prior-likelihood log-ratio `ln(Q_t / p_t)` after tick evidence.
-        cav_ff_64 = self.control_plane.areal_cavities[0, :, :64, :].detach().float().cpu().norm(dim=(1, 2))
-        trans_64 = (
-            l23_64.detach().float().cpu()[..., 1:].norm(dim=-1)
-            + 0.5 * l5_64.detach().float().cpu()[..., 1:].norm(dim=-1)
-        )
-        ev_logits_64 = cav_ff_64 + 2.0 * trans_64
+        cav_ff_64 = self.control_plane.areal_cavities[0, :, :64, :].float().norm(dim=(1, 2))
+        trans_64 = l23_64[..., 1:].norm(dim=-1) + 0.5 * l5_64[..., 1:].norm(dim=-1)
+        ev_logits_64 = (cav_ff_64 + 2.0 * trans_64).detach().cpu()
         w_entry = self.witness_ledger.record_posterior(
             self.tick,
             ev_logits_64,
@@ -1109,34 +1160,56 @@ class ToriMind:
         w_log_ratio_max = float(w_entry.sensory_log_ratio.abs().max().item())
         w_kl = float(w_entry.kl_surprise)
 
-        # Opt-in full-puzzle telemetry & consolidation hooks (zero overhead when disabled)
+        # Opt-in full-puzzle closed-loop feedback hooks (zero overhead when disabled)
         if self.enable_full_puzzle:
-            hl_4 = hl_l5.detach().float().cpu().mean(dim=0)
-            hr_4 = hr_l5.detach().float().cpu().mean(dim=0)
             th_4 = q126[:4].detach().float().cpu()
-            # Module 27 3D laminar vorticity governor from (v, omega, symmetric trace-free S)
-            v3 = hl_4[1:4].to(torch.float64).unsqueeze(0)
-            w3 = hr_4[1:4].to(torch.float64).unsqueeze(0)
+            # Module 27 exact checkV4 3D laminar vorticity governor -> feeds back into _puzzle_j_damp
+            v3 = hl_mean_4[1:4].to(torch.float64).unsqueeze(0)
+            w3 = hr_mean_4[1:4].to(torch.float64).unsqueeze(0)
             s_raw = torch.outer(v3[0], w3[0]) + torch.outer(w3[0], v3[0])
             s3 = (0.5 * s_raw - (torch.trace(0.5 * s_raw) / 3.0) * torch.eye(3, dtype=torch.float64)).unsqueeze(0)
             self._last_vorticity_report = compute_laminar_3d_vorticity_governor(v3, s3, w3)
-            # Godement SU(2) interchange defect monitor (non-fatal telemetry)
+            self._puzzle_j_damp = float(self._last_vorticity_report.recommended_damp_scale)
+            # OKHAM d=2 dual-band FF/FB homeostat
+            self._last_okham_report = okham_dual_band_homeostat(l23_norm_val, l5_norm_val)
+            self._puzzle_ff_mult = float(self._last_okham_report["ff_gain_mult"])
+            self._puzzle_fb_mult = float(self._last_okham_report["fb_gain_mult"])
+            # Area phase-portrait Cayley midpoint evolution (zero CUDA syncs)
+            portrait_area = DMN_AREA_ID if aud.source_tag == SourceTag.QUIET_ROOM else A1_AREA_ID
+            self._area_portrait_xy, _ = self.area_portraits.step_cayley_midpoint(
+                self._area_portrait_xy, portrait_area, dt=dt, nonlinear_cap=True
+            )
+            # Godement SU(2) interchange defect monitor (literal octonion_8d_tear_ref=2.0)
             def _unit_q(v: Tensor) -> Tensor:
                 vn = float(v.norm().item())
                 return (v / vn).to(torch.float64) if vn > 1e-8 else torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
-            q_a, q_b, q_c = _unit_q(hl_4), _unit_q(hr_4), _unit_q(th_4)
+            q_a, q_b, q_c = _unit_q(hl_mean_4), _unit_q(hr_mean_4), _unit_q(th_4)
             god = godement_su2_interchange_step(q_a, q_b, q_c)
             self._last_godement_defect = float(god["interchange_defect"])
             if (self.tick % 4) == 0:
                 self._last_claustrum_cubature = claustrum_gnw_s4_cubature_consolidate(
                     q_a, q_b, u_ball_3=th_4[1:4].to(torch.float64), loop_phase_t=float(self.tick) * dt
                 )
+                # Feed consolidated Claustrum S^4 workspace chord back into area_id=43 FB cavity
+                cons_4 = self._last_claustrum_cubature["consolidated_4"]
+                if isinstance(cons_4, Tensor):
+                    c_fb = (cons_4.reshape(-1, 4).mean(dim=0).float() * (0.15 * self._puzzle_fb_mult)).to(self.device)
+                    self.control_plane.areal_cavities[1, 43, :4].copy_(c_fb.unsqueeze(0).expand(4, 4))
         if self.cerebellum is not None and hasattr(self.cerebellum, "forward_sparse"):
+            cb_dev = getattr(self.cerebellum, "device", self.device)
             mossy_in = torch.nn.functional.pad(
                 torch.cat([aud.cochlear_env_24, l5_mean_4.float()], dim=0),
                 (0, max(0, 64 - 28)),
-            )[:64]
-            self.cerebellum.forward_sparse(mossy_in)  # type: ignore[attr-defined]
+            )[:64].to(cb_dev)
+            cb_res = self.cerebellum.forward_sparse(mossy_in)  # type: ignore[attr-defined]
+            dent = cb_res["dentate_out"]
+            self._last_cerebellum_out = dent
+            if self.enable_full_puzzle and int(dent.numel()) >= 12:
+                self._last_vocal_cmd = torch.clamp(
+                    self._last_vocal_cmd + 0.05 * dent[:12].detach().cpu().float(),
+                    -1.0,
+                    1.0,
+                )
 
         # Quiet-room Default-Mode silent inner reflection -> staged strictly as HYPOTHESIS
         dmn_hid: Optional[str] = None

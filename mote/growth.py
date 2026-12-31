@@ -121,10 +121,16 @@ class GyrencephalicGrowthController:
         self._activity_hist: List[float] = []
         self._free_awake_slots: List[int] = []
         self._next_col_id: int = 0
+        self._awake_count: int = 0
+        self.arbor_seed_tokens: Tuple[object, ...] = ("S", "T", "T")
+        self.last_arbor_certificate: Optional[FiniteSAlgebraCertificate] = None
         self.tick: int = 0
 
     def register_neonatal_seed(self, n_motes: int) -> None:
         for cid in range(n_motes):
+            prev = self.records.get(cid)
+            if prev is None or not prev.is_awake:
+                self._awake_count += 1
             self.records[cid] = MoteLifecycleRecord(
                 col_id=cid,
                 generation=0,
@@ -137,11 +143,11 @@ class GyrencephalicGrowthController:
 
     @property
     def awake_count(self) -> int:
-        return sum(1 for r in self.records.values() if r.is_awake)
+        return self._awake_count
 
     @property
     def quiescent_count(self) -> int:
-        return sum(1 for r in self.records.values() if not r.is_awake)
+        return max(0, len(self.records) - self._awake_count)
 
     def hibernate_lru_warm_motes(
         self,
@@ -261,6 +267,8 @@ class GyrencephalicGrowthController:
                         nf4_taps_bx256_i32=nf4_taps_u32[cid : cid + 1],
                     )
                 self.quiescent_blobs[cid] = packed[0].numpy().tobytes()
+            if rec.is_awake:
+                self._awake_count = max(0, self._awake_count - 1)
             rec.is_awake = False
             if router is not None:
                 router.set_residency(cid, False)
@@ -289,44 +297,53 @@ class GyrencephalicGrowthController:
         blob = self.quiescent_blobs.pop(cid, None)
         if blob is None:
             return False
+        is_v2 = bool(getattr(pool, "is_v2", False)) or (omega_pool is None)
         if len(blob) == 768:
             from mote.slab_pager import unpack_mote_batch_from_768b_v3
 
             raw_row = torch.frombuffer(bytearray(blob), dtype=torch.uint8).view(1, 768)
             unpacked = unpack_mote_batch_from_768b_v3(raw_row)
             psi_pool[cid].copy_(unpacked["psi"][0].to(dtype=psi_pool.dtype, device=psi_pool.device))
-            taps_lo = unpacked["nf4_taps_u32"][0].to(nf4_taps_u32.device) & 0xFFFFFF
-            nf4_taps_u32[cid].copy_(taps_lo)
+            if is_v2 and "nf4_domega_u32" in unpacked:
+                nf4_taps_u32[cid].copy_(unpacked["nf4_domega_u32"][0].to(nf4_taps_u32.device))
+            else:
+                nf4_taps_u32[cid].copy_(unpacked["nf4_taps_u32"][0].to(nf4_taps_u32.device) & 0xFFFFFF)
             scales_fp16[cid].copy_(unpacked["scales_fp16"][0].to(scales_fp16.device))
             w_out_scale_fp16[cid] = unpacked["w_out_scale_fp16"][0].to(w_out_scale_fp16.device)
             meta = getattr(pool, "scales_meta_fp16", None)
             if meta is not None:
+                meta[cid, 9] = unpacked["om_min_fp16"][0].to(meta.device)
+                meta[cid, 10] = unpacked["om_span_fp16"][0].to(meta.device)
                 meta[cid, 12:16].view(torch.bfloat16).copy_(unpacked["moose_u_bf16"][0].to(meta.device))
                 meta[cid, 16] = unpacked["moose_f_fp16"][0].to(meta.device)
                 meta[cid, 17:18].view(torch.uint8)[0] = unpacked["two_o_code"][0].to(meta.device)
-            if pool is not None and hasattr(pool, "encode_v2_omega"):
-                pool.encode_v2_omega(cid, unpacked["omega_256"][0].to(nf4_taps_u32.device))  # type: ignore[attr-defined]
-            elif omega_pool is not None:
+            if not is_v2 and omega_pool is not None:
                 omega_pool[cid].copy_(unpacked["omega_256"][0].to(omega_pool.device))
+            elif is_v2 and "nf4_domega_u32" not in unpacked and pool is not None and hasattr(pool, "encode_v2_omega"):
+                pool.encode_v2_omega(cid, unpacked["omega_256"][0].to(nf4_taps_u32.device))  # type: ignore[attr-defined]
         elif len(blob) == 1536:
             from mote.slab_pager import unpack_mote_batch_from_1536b_v2
 
             raw_row = torch.frombuffer(bytearray(blob), dtype=torch.uint8).view(1, 1536)
             unpacked = unpack_mote_batch_from_1536b_v2(raw_row)
             psi_pool[cid].copy_(unpacked["psi"][0].to(dtype=psi_pool.dtype, device=psi_pool.device))
-            taps_lo = unpacked["nf4_taps_u32"][0].to(nf4_taps_u32.device) & 0xFFFFFF
-            nf4_taps_u32[cid].copy_(taps_lo)
+            if is_v2 and "nf4_domega_u32" in unpacked:
+                nf4_taps_u32[cid].copy_(unpacked["nf4_domega_u32"][0].to(nf4_taps_u32.device))
+            else:
+                nf4_taps_u32[cid].copy_(unpacked["nf4_taps_u32"][0].to(nf4_taps_u32.device) & 0xFFFFFF)
             scales_fp16[cid].copy_(unpacked["scales_fp16"][0].to(scales_fp16.device))
             w_out_scale_fp16[cid] = unpacked["w_out_scale_fp16"][0].to(w_out_scale_fp16.device)
             meta = getattr(pool, "scales_meta_fp16", None)
             if meta is not None:
+                meta[cid, 9] = unpacked["om_min_fp16"][0].to(meta.device)
+                meta[cid, 10] = unpacked["om_span_fp16"][0].to(meta.device)
                 meta[cid, 12:16].view(torch.bfloat16).copy_(unpacked["moose_u_bf16"][0].to(meta.device))
                 meta[cid, 16] = unpacked["moose_f_fp16"][0].to(meta.device)
                 meta[cid, 17:18].view(torch.uint8)[0] = unpacked["two_o_code"][0].to(meta.device)
-            if pool is not None and hasattr(pool, "encode_v2_omega"):
-                pool.encode_v2_omega(cid, unpacked["omega_256"][0].to(nf4_taps_u32.device))  # type: ignore[attr-defined]
-            elif omega_pool is not None:
+            if not is_v2 and omega_pool is not None:
                 omega_pool[cid].copy_(unpacked["omega_256"][0].to(omega_pool.device))
+            elif is_v2 and "nf4_domega_u32" not in unpacked and pool is not None and hasattr(pool, "encode_v2_omega"):
+                pool.encode_v2_omega(cid, unpacked["omega_256"][0].to(nf4_taps_u32.device))  # type: ignore[attr-defined]
         else:
             from mote.slab_pager import unpack_mote_batch_from_2560b
 
@@ -347,6 +364,8 @@ class GyrencephalicGrowthController:
         rec = self.records.get(cid)
         if rec is not None:
             rec.generation = int(unpacked["generation"][0].item())
+            if not rec.is_awake:
+                self._awake_count += 1
             rec.is_awake = True
             rec.last_routed_tick = self.tick
         if router is not None:
@@ -394,6 +413,9 @@ class GyrencephalicGrowthController:
                 self._activity_hist.pop(0)
 
         bud_candidates: List[MoteLifecycleRecord] = []
+        turr_cids: List[int] = []
+        turr_phis: List[float] = []
+        n_w_out = int(w_out_scale_fp16.shape[0])
         for cid in active_ids:
             rec = self.records.get(cid)
             if rec is None or not rec.is_awake:
@@ -405,20 +427,12 @@ class GyrencephalicGrowthController:
             rec.err_ema_slow = 0.92 * rec.err_ema_slow + 0.08 * err
             rec.phi_ema = 0.90 * rec.phi_ema + 0.10 * phi
 
-            # Medium-timescale Turrigiano homeostasis on OUTGOING readout scale (keeps local recurrent intact!)
-            if cid < w_out_scale_fp16.shape[0]:
-                w_out_scale_fp16[cid] = turrigiano_scale_step(
-                    w_out_scale_fp16[cid : cid + 1],
-                    torch.tensor([rec.phi_ema], device=w_out_scale_fp16.device),
-                    phi_target=0.35,
-                    kappa=0.04,
-                )[0]
+            if cid < n_w_out:
+                turr_cids.append(cid)
+                turr_phis.append(rec.phi_ema)
 
-            lp = float(
-                compute_learning_progress_curiosity(
-                    torch.tensor(rec.err_ema_slow), torch.tensor(rec.err_ema_fast)
-                ).item()
-            )
+            # Pure-float Learning Progress (matches compute_learning_progress_curiosity with zero GPU allocations)
+            lp = max(0.0, rec.err_ema_slow - rec.err_ema_fast)
             if (
                 rec.age_ticks >= self.mature_age_ticks
                 and rec.err_ema_fast >= self.err_threshold
@@ -426,9 +440,35 @@ class GyrencephalicGrowthController:
             ):
                 bud_candidates.append(rec)
 
+        # Single batched Turrigiano multiplicative homeostasis update across all active Motes
+        if turr_cids:
+            idx_t = torch.tensor(turr_cids, dtype=torch.long, device=w_out_scale_fp16.device)
+            phi_t = torch.tensor(turr_phis, dtype=torch.float32, device=w_out_scale_fp16.device)
+            w_out_scale_fp16[idx_t] = turrigiano_scale_step(
+                w_out_scale_fp16[idx_t],
+                phi_t,
+                phi_target=0.35,
+                kappa=0.04,
+            )
+
         splits = 0
         hibernated = 0
         capacity = psi_pool.shape[0]
+        if bud_candidates:
+            arbor_cert = certify_productive_arbor_seed(
+                has_i=True,
+                has_b=True,
+                has_c=True,
+                has_k=False,
+                term_tokens=self.arbor_seed_tokens,
+            )
+            self.last_arbor_certificate = arbor_cert
+            if not (
+                arbor_cert.reversible_branching_capable
+                and arbor_cert.s_algebra_sound
+                and arbor_cert.morphology == "dendritic"
+            ):
+                bud_candidates = []
         for parent in bud_candidates[:max_splits_per_tick]:
             if self._next_col_id >= capacity:
                 break
@@ -523,6 +563,7 @@ class GyrencephalicGrowthController:
                 is_neonatal_core=False,
                 sst_lateral_decorr=0.0,
             )
+            self._awake_count += 1
             splits += 1
             self.splits_total += 1
 
@@ -804,23 +845,72 @@ class FiniteSAlgebraCertificate:
     s_algebra_value: int = 0
 
 
+def _ast_parse_cterm(node: object) -> object:
+    """Parse nested tuple/list application AST (folding flat tuples left-associatively)."""
+    if isinstance(node, (tuple, list)):
+        if len(node) == 0:
+            raise ValueError("term_tokens must contain at least one symbol.")
+        acc = _ast_parse_cterm(node[0])
+        for item in node[1:]:
+            acc = ("APP", acc, _ast_parse_cterm(item))
+        return acc
+    tok = str(node).strip()
+    if not tok:
+        raise ValueError("term_tokens must not contain empty symbols.")
+    return tok
+
+
+def _ast_collect_leaves(ast: object, out: List[str]) -> None:
+    if isinstance(ast, tuple) and len(ast) == 3 and ast[0] == "APP":
+        _ast_collect_leaves(ast[1], out)
+        _ast_collect_leaves(ast[2], out)
+    else:
+        out.append(str(ast))
+
+
+def _ast_has_leaf(ast: object, target: str) -> bool:
+    if isinstance(ast, tuple) and len(ast) == 3 and ast[0] == "APP":
+        return _ast_has_leaf(ast[1], target) or _ast_has_leaf(ast[2], target)
+    return str(ast) == target
+
+
+def _ast_eval_s_alg(ast: object) -> int:
+    """O(|t|) recursive evaluation on the Fin 2 idempotent semilattice S-algebra (op = |, sVal = 0, T = 1)."""
+    if isinstance(ast, tuple) and len(ast) == 3 and ast[0] == "APP":
+        return _ast_eval_s_alg(ast[1]) | _ast_eval_s_alg(ast[2])
+    return 1 if str(ast) == "T" else 0
+
+
+def _ast_spine(ast: object) -> Tuple[str, List[object]]:
+    args: List[object] = []
+    cur = ast
+    while isinstance(cur, tuple) and len(cur) == 3 and cur[0] == "APP":
+        args.append(cur[2])
+        cur = cur[1]
+    args.reverse()
+    return str(cur), args
+
+
 def certify_productive_arbor_seed(
     *,
     has_i: bool = True,
     has_b: bool = True,
     has_c: bool = True,
     has_k: bool = False,
-    term_tokens: Tuple[str, ...] = ("S", "T", "T"),
+    term_tokens: Tuple[object, ...] | List[object] = ("S", "T", "T"),
 ) -> FiniteSAlgebraCertificate:
-    """Classify a combinator arbor seed on the 16-vertex tesseract and verify `S`-algebra soundness."""
+    """Classify a combinator arbor seed AST on the 16-vertex tesseract and verify `S`-algebra soundness."""
     bi, bb, bc, bk = bool(has_i), bool(has_b), bool(has_c), bool(has_k)
     vbits = (1 if bi else 0) | (2 if bb else 0) | (4 if bc else 0) | (8 if bk else 0)
     # Non-erasing reversible branching requires +C (breaks M3 right-projection wall) and W=0 (no +K).
     reversible_branching = (not bk) and bc and bb and bi
 
-    toks = tuple(str(t).strip() for t in term_tokens if str(t).strip())
-    if not toks:
+    if not term_tokens:
         raise ValueError("term_tokens must contain at least one symbol.")
+    ast = _ast_parse_cterm(term_tokens)
+    leaves: List[str] = []
+    _ast_collect_leaves(ast, leaves)
+
     allowed_base = {"S", "T", "n", "m"}
     if bi:
         allowed_base.add("I")
@@ -830,24 +920,28 @@ def certify_productive_arbor_seed(
         allowed_base.add("C")
     if bk:
         allowed_base.add("K")
-    sound = all(tok in allowed_base for tok in toks)
-    # O(|t|) evaluation on the Fin 2 idempotent semilattice S-algebra (op = |, sVal = 0, T = 1),
-    # which satisfies S x y z = (x z) (y z) identically: x | y | z == (x | z) | (y | z).
-    s_val = 0
-    if sound:
-        for tok in toks:
-            s_val |= 1 if tok == "T" else 0
+    sound = all(tok in allowed_base for tok in leaves)
+    s_val = _ast_eval_s_alg(ast) if sound else 0
 
-    s_count = toks.count("S")
-    t_count = toks.count("T")
+    head, args = _ast_spine(ast)
     if bk:
         morphology = "collapsed_pruned"
-    elif t_count >= 2 and s_count >= 1:
-        morphology = "dendritic"
-    elif s_count == 1 and "n" in toks:
-        morphology = "axon"
+    elif head == "S" and len(args) == 2:
+        if _ast_has_leaf(args[0], "T") and _ast_has_leaf(args[1], "T"):
+            morphology = "dendritic"
+        elif _ast_has_leaf(args[0], "T") and (_ast_has_leaf(args[1], "n") or _ast_has_leaf(args[1], "m")):
+            morphology = "axon"
+        elif _ast_has_leaf(args[0], "T") or _ast_has_leaf(args[1], "T"):
+            morphology = "spiral"
+        else:
+            morphology = "non_productive"
+    elif head == "S" and len(args) <= 1:
+        if len(args) == 0 or _ast_has_leaf(args[0], "T"):
+            morphology = "spiral"
+        else:
+            morphology = "non_productive"
     else:
-        morphology = "spiral"
+        morphology = "non_productive"
 
     return FiniteSAlgebraCertificate(
         vertex_bits=vbits,
@@ -858,7 +952,7 @@ def certify_productive_arbor_seed(
         erasing_collapse=bk,
         reversible_branching_capable=reversible_branching,
         morphology=morphology,
-        term_size=len(toks),
+        term_size=len(leaves),
         s_algebra_sound=sound,
         s_algebra_value=s_val,
     )

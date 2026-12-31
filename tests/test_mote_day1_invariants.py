@@ -69,6 +69,17 @@ class TestMoteFoundationInvariants(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"lake build failed:\n{proc.stdout}\n{proc.stderr}")
 
+        from mote.full_audit import _BANNED_LEAN_PATTERNS, _BANNED_LEAN_TOKENS, _strip_lean_comments
+
+        meta_files = lock.get("meta_files", {})
+        for mname in ("lakefile.lean", "lean-toolchain"):
+            mp = REPO_ROOT / "lean" / "MoteInvariants" / mname
+            self.assertTrue(mp.is_file(), f"Missing {mp}")
+            self.assertIn(mname, meta_files, f"Unlocked {mname}")
+            self.assertEqual(hashlib.sha256(mp.read_bytes()).hexdigest(), meta_files[mname])
+        lf_code = _strip_lean_comments((REPO_ROOT / "lean" / "MoteInvariants" / "lakefile.lean").read_text(encoding="utf-8"))
+        self.assertNotIn("moreLeanArgs", lf_code)
+
         total_theorems = 0
         for filename, expected_hash in lock["files"].items():
             lean_file = REPO_ROOT / "lean" / "MoteInvariants" / filename
@@ -77,45 +88,20 @@ class TestMoteFoundationInvariants(unittest.TestCase):
             digest = hashlib.sha256(raw).hexdigest()
             self.assertEqual(digest, expected_hash, f"SHA-256 mismatch on {filename}")
 
-            text = raw.decode("utf-8")
-            # Nested Lean /- ... -/ comment stripper + -- line comment stripper
-            out_chars: list[str] = []
-            i = 0
-            n = len(text)
-            depth = 0
-            while i < n:
-                if depth == 0 and text[i : i + 2] == "--":
-                    j = text.find("\n", i + 2)
-                    i = n if j < 0 else j
-                    continue
-                if text[i : i + 2] == "/-":
-                    depth += 1
-                    i += 2
-                    continue
-                if depth > 0 and text[i : i + 2] == "-/":
-                    depth -= 1
-                    i += 2
-                    continue
-                if depth == 0:
-                    out_chars.append(text[i])
-                i += 1
-            code_only = "".join(out_chars)
-            for banned in (
-                r"\bsorry\b",
-                r"\badmit\b",
-                r"\baxiom\b",
-                r"\bunsafe\b",
-                r"\bextern\b",
-                r"\bimplemented_by\b",
-                r"\bnative_decide\b",
-                r"\bbv_decide\b",
-                r"\bset_option\b",
-                r"\bpartial\b",
-            ):
-                self.assertNotRegex(code_only, banned)
-            for thm in lock["theorems"][filename]:
-                self.assertIn(f"theorem {thm}", text)
+            code_only = _strip_lean_comments(raw.decode("utf-8"))
+            for banned in _BANNED_LEAN_TOKENS:
+                self.assertNotRegex(code_only, rf"\b{banned}\b")
+            for pat in _BANNED_LEAN_PATTERNS:
+                self.assertNotRegex(code_only, pat)
+            expected_thms = list(lock["theorems"][filename])
+            for thm in expected_thms:
+                self.assertRegex(code_only, rf"\btheorem\s+{re.escape(thm)}\b")
                 total_theorems += 1
+            public_thms = re.findall(
+                r"(?m)^\s*(?:@\[[^\]]*\]\s*)*(?:protected\s+)?theorem\s+([A-Za-z0-9_']+)\b",
+                code_only,
+            )
+            self.assertEqual(sorted(set(public_thms) - set(expected_thms)), [])
         self.assertEqual(total_theorems, 72)
 
     def test_02_c6320p_dual_imc_and_flat_mcdram_rules(self) -> None:

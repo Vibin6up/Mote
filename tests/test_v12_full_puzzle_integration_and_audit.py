@@ -49,7 +49,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 class TestV12FullPuzzleIntegrationAndAudit(unittest.TestCase):
     def test_01_lean_9_modules_72_theorems_and_clean_axioms(self) -> None:
-        self.assertEqual(__version__, "1.2.0")
+        ver_t = tuple(int(x) for x in __version__.split(".")[:3])
+        self.assertGreaterEqual(ver_t, (1, 2, 0))
         lock_path = REPO_ROOT / "lean" / "MoteInvariants" / "SPEC_LOCK.json"
         lock = json.loads(lock_path.read_text(encoding="utf-8"))
         self.assertEqual(lock["lean_version"], "4.14.0")

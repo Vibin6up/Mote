@@ -170,6 +170,7 @@ class RightHemisphereCompanionService:
         self.pool.col_area_ids.copy_(area_lut[idx])
         self.pool.col_archetypes.copy_(arch_lut[idx])
         self._hr_active_count = min(len(r_areas), self.pool.n_motes)
+        self._hr_active_ids = torch.arange(self._hr_active_count, dtype=torch.int32, device=self.device)
         from mote.connectome_64 import WhiteMatterConnectome64
 
         self.connectome = WhiteMatterConnectome64(self.pool.control_plane.white_matter_raw)
@@ -295,7 +296,7 @@ class RightHemisphereCompanionService:
                         hl_4x4 = hl_16.view(4, 4).to(self.device)
                         self.pool.control_plane.areal_cavities[0, 43, :64].copy_(hl_4x4.repeat(16, 1))
                         self.pool.control_plane.areal_cavities[1, 43, :32].copy_(hl_4x4.repeat(8, 1))
-                        active = torch.arange(self._hr_active_count, dtype=torch.int32, device=self.device)
+                        active = self._hr_active_ids
                         hr_step = self.pool.step_sparse(
                             active,
                             areal_ff=self.pool.control_plane.areal_cavities[0],
@@ -303,6 +304,8 @@ class RightHemisphereCompanionService:
                             steps=4,
                             d_base=0.5 + self.d_right,
                             use_cuda_kernel=self.use_cuda_kernel,
+                            validate_ids=False,
+                            clone_outputs=False,
                         )
                         # Propagate Claustrum (43) activity across H_R's 64-area connectome delay ring
                         # normalized by per-area active column count (matches ToriMind.step_awake_tick).
@@ -323,8 +326,11 @@ class RightHemisphereCompanionService:
                             cavity_mix=0.25,
                         )
                         hr_l5_cpu = hr_step.l5_out.detach().cpu()
-                        self._latest_hr_16 = chebyshev_harmonic_chord_16d(hr_l5_cpu).mean(dim=0)
-                        self._latest_orthant_mask = su2_orthant_bitmask(hr_l5_cpu)
+                        new_hr_16 = chebyshev_harmonic_chord_16d(hr_l5_cpu).mean(dim=0)
+                        new_orthant = su2_orthant_bitmask(hr_l5_cpu)
+                        with self._hr_state_lock:
+                            self._latest_hr_16 = new_hr_16
+                            self._latest_orthant_mask = new_orthant
                     elif cmd == _CMD_SHUTDOWN:
                         self.fabric.send_wave_ch0(_CMD_HDR.pack(_CMD_SHUTDOWN))
                         explicit_shutdown = True

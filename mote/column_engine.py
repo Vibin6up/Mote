@@ -1085,6 +1085,9 @@ class AreaPhasePortraitSwitch:
             if tuple(backing_64x2.shape) != (64, 2) or backing_64x2.dtype != torch.float32:
                 raise ValueError(f"Expected (64, 2) float32 tensor, got {tuple(backing_64x2.shape)} {backing_64x2.dtype}.")
             self.tau_delta = backing_64x2
+        td_cpu = self.tau_delta.detach().cpu().tolist()
+        self._tau_cpu: List[float] = [float(r[0]) for r in td_cpu]
+        self._delta_cpu: List[float] = [float(r[1]) for r in td_cpu]
 
     @property
     def nbytes(self) -> int:
@@ -1092,16 +1095,17 @@ class AreaPhasePortraitSwitch:
 
     def set_area_regime(self, area_id: int, tau_tr: float, delta_det: float) -> str:
         idx = int(area_id) & 63
-        self.tau_delta[idx, 0] = float(tau_tr)
-        self.tau_delta[idx, 1] = float(delta_det)
-        return classify_area_phase_portrait(tau_tr, delta_det)
+        tf = float(tau_tr)
+        df = float(delta_det)
+        self._tau_cpu[idx] = tf
+        self._delta_cpu[idx] = df
+        self.tau_delta[idx, 0] = tf
+        self.tau_delta[idx, 1] = df
+        return classify_area_phase_portrait(tf, df)
 
     def get_area_regime(self, area_id: int) -> str:
         idx = int(area_id) & 63
-        return classify_area_phase_portrait(
-            float(self.tau_delta[idx, 0].item()),
-            float(self.tau_delta[idx, 1].item()),
-        )
+        return classify_area_phase_portrait(self._tau_cpu[idx], self._delta_cpu[idx])
 
     def step_cayley_midpoint(
         self,
@@ -1114,8 +1118,8 @@ class AreaPhasePortraitSwitch:
     ) -> Tuple[Tensor, Dict[str, float]]:
         """Step companion matrix A=[[0, 1], [-Delta_a, tau_a]] via exact symplectic Cayley midpoint."""
         idx = int(area_id) & 63
-        t = float(self.tau_delta[idx, 0].item())
-        d = float(self.tau_delta[idx, 1].item())
+        t = self._tau_cpu[idx]
+        d = self._delta_cpu[idx]
         h = 0.5 * float(dt)
         denom = 1.0 - h * t + h * h * d
         if abs(denom) < 1e-12:
@@ -1217,55 +1221,59 @@ def compute_laminar_3d_vorticity_governor(
     nu = max(1e-6, float(viscous_nu))
     c4 = max(1e-6, float(c4_const))
 
+    # Exact algebraic `checkV4` Lamb-helicity ellipse identity (computed in float64):
+    #   A = S_tf + A_skew with mCurl(A) = omega, B = 2*S_tf, G = ||A||_F^2, P = om . (A*om),
+    #   L = |om x (A*om)|^2, D = (2G - W)W^2 - 3P^2 - 4L, H = om . v, x = om x v, X = |x|^2,
+    #   J = W * (x . B*x) + P * X, F = 2W * (x . A*v) - WX - 2H * (x . A*om)
+    #   => J^2 + W * F^2 == X^2 * D identically.
+    a_skew = torch.zeros_like(s_tf)
+    a_skew[:, 2, 1] = 0.5 * om[:, 0]
+    a_skew[:, 1, 2] = -0.5 * om[:, 0]
+    a_skew[:, 0, 2] = 0.5 * om[:, 1]
+    a_skew[:, 2, 0] = -0.5 * om[:, 1]
+    a_skew[:, 1, 0] = 0.5 * om[:, 2]
+    a_skew[:, 0, 1] = -0.5 * om[:, 2]
+    a_mat = s_tf + a_skew
+    b_mat = 2.0 * s_tf
+
     s_om = torch.einsum("bij,bj->bi", s_tf, om)
-    lamb = torch.linalg.cross(v, om, dim=-1)
+    a_om = torch.einsum("bij,bj->bi", a_mat, om)
+    a_v = torch.einsum("bij,bj->bi", a_mat, v)
+    x_vec = torch.linalg.cross(om, v, dim=-1)
     w_sq = (om * om).sum(dim=-1)
     v_sq = (v * v).sum(dim=-1)
-    h_val = (v * om).sum(dim=-1)
-    d_sq = (s_om * s_om).sum(dim=-1)
-    j_val = (lamb * s_om).sum(dim=-1)
-    f_val = (om * s_om).sum(dim=-1)
-    x_val = w_sq * v_sq - h_val * h_val
-
-    # Lamb-helicity ellipse residual: J^2 + W*F^2 = X^2*D? Actually |(v x om) x s_om|^2 form:
-    # For 3D orthogonal frame spanning {om, v x om, om x (v x om)}:
-    # Using exact identity: |(v x om) . s_om|^2 + |om x (v x om) . s_om|^2 / W = ...
-    # Let u = v x om (Lamb vector), then u . om = 0, |u|^2 = W*V - H^2 = X.
-    # Decomposing s_om along {om, u, om x u}:
-    #   (u . s_om)^2 + ((om x u) . s_om)^2 + |u|^2 * (om . s_om)^2 / |om|^2 ... wait:
-    # Exact identity in Lean module: J^2 + W*F^2 = X*D where X = |u|^2 = W*V - H^2,
-    # Wait: define J = (u x om) . s_om, F = om . s_om, or J = det(om, u, s_om):
-    #   J^2 = |om x u|^2 |s_om_perp|^2 = W * X * (D - F^2/W - (u.s_om)^2/X)
-    # Use the exact Lean identity: for q = S*om, k = (v x om) . (S*om) = u . q:
-    #   let c = (om x u) . q (component along 3rd orthogonal axis):
-    #   Wait — project q onto span(om, u): W*(u.q)^2 + X*(om.q)^2 = W*X*(|q|^2 - q_3^2).
-    #   We compute exact normalized Gram residual |X*D - (W*F^2 + (u.q)^2 + c^2/W)| -> actually exact:
-    om_x_u = torch.linalg.cross(om, lamb, dim=-1)
-    c_val = (om_x_u * s_om).sum(dim=-1)
-    # Exact Parseval identity on orthogonal triad {om, u, om x u} with norms {W, X, W*X}:
-    #   X*(om.q)^2 + W*(u.q)^2 + (om x u . q)^2 = W*X*|q|^2
-    lhs = x_val * (f_val * f_val) + w_sq * (j_val * j_val) + (c_val * c_val)
-    rhs = w_sq * x_val * d_sq
-    denom = rhs.abs().clamp_min(1.0)
+    g_sq = (a_mat * a_mat).sum(dim=(-2, -1))
+    p_val = (om * a_om).sum(dim=-1)
+    om_x_aom = torch.linalg.cross(om, a_om, dim=-1)
+    l_val = (om_x_aom * om_x_aom).sum(dim=-1)
+    d_raw = (2.0 * g_sq - w_sq) * (w_sq * w_sq) - 3.0 * (p_val * p_val) - 4.0 * l_val
+    h_val = (om * v).sum(dim=-1)
+    x_val = (x_vec * x_vec).sum(dim=-1)
+    bx_vec = torch.einsum("bij,bj->bi", b_mat, x_vec)
+    j_val = w_sq * (x_vec * bx_vec).sum(dim=-1) + p_val * x_val
+    f_val = 2.0 * w_sq * (x_vec * a_v).sum(dim=-1) - w_sq * x_val - 2.0 * h_val * (x_vec * a_om).sum(dim=-1)
+    lhs = j_val * j_val + w_sq * (f_val * f_val)
+    rhs = (x_val * x_val) * d_raw
+    denom = torch.maximum(lhs.abs(), rhs.abs()).clamp_min(1.0)
     ellipse_res = float(((lhs - rhs).abs() / denom).max().item())
 
     # Krylov chirality discriminant bound in 3D symmetric trace-free eigenframe:
     #   K = det([om, S*om, S^2*om]), Delta = disc(charpoly(S)) = 4*p^3 - 27*q^2 >= 0 for real sym S
     s2_om = torch.einsum("bij,bj->bi", s_tf, s_om)
     k_val = (om * torch.linalg.cross(s_om, s2_om, dim=-1)).sum(dim=-1)
-    # For real symmetric trace-free 3x3 S: p = 0.5*tr(S^2), q = det(S), Delta = 4*p^3 - 27*q^2 >= 0
     s2 = torch.matmul(s_tf, s_tf)
     p_inv = 0.5 * s2.diagonal(dim1=-2, dim2=-1).sum(dim=-1)
     q_inv = torch.linalg.det(s_tf)
     delta_sym = (4.0 * p_inv.pow(3) - 27.0 * q_inv.pow(2)).clamp_min(0.0)
     krylov_ok = bool((27.0 * k_val.pow(2) <= delta_sym * w_sq.pow(3) + 1e-9 * (1.0 + delta_sym * w_sq.pow(3))).all().item())
 
+    d_sq = (s_om * s_om).sum(dim=-1)
     energy_e = float(0.5 * v_sq.mean().item())
     enstrophy_z = float(0.5 * w_sq.mean().item())
-    stretching_s = float(f_val.abs().mean().item())
+    stretching_s = float((om * s_om).sum(dim=-1).abs().mean().item())
     # Finite-horizon proxy palinstrophy Y = |S*om|^2 (dimensionally compatible check)
     palinstrophy_y = float(d_sq.mean().item())
-    absorption_ok = (c4 * energy_e * palinstrophy_y) <= (nu ** 4)
+    absorption_ok = (stretching_s <= nu * enstrophy_z + 1e-12) and ((c4 * energy_e * palinstrophy_y) <= (nu ** 4) + 1e-12)
     damp_scale = 1.0
     if stretching_s > nu * max(enstrophy_z, 1e-12):
         ratio = (nu * max(enstrophy_z, 1e-12)) / max(stretching_s, 1e-12)

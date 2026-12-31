@@ -422,12 +422,19 @@ def compute_signal_shift_stretch(
         return 1.0, 0.0
     else:
         p = prev.detach().float()
-    std_c = float(c.std(unbiased=False).item())
-    std_p = float(p.std(unbiased=False).item())
-    stretch_p = (std_c + eps) / (std_p + eps)
     c_mean = c.mean(dim=0) if c.dim() >= 2 else c.mean()
     p_mean = p.mean(dim=0) if p.dim() >= 2 else p.mean()
-    shift_b = float((c_mean - p_mean).norm().item())
+    stats = torch.stack(
+        [
+            c.std(unbiased=False),
+            p.std(unbiased=False),
+            (c_mean - p_mean).norm(),
+        ]
+    ).cpu()
+    std_c = float(stats[0].item())
+    std_p = float(stats[1].item())
+    stretch_p = (std_c + eps) / (std_p + eps)
+    shift_b = float(stats[2].item())
     return float(stretch_p), float(shift_b)
 
 
@@ -453,6 +460,7 @@ class InterArealTractPlasticity:
         myelin_trim_threshold: float = 1.55,
         max_fan_in: float = 0.85,
         comm_threshold: float = 1e-4,
+        return_metrics: bool = True,
     ) -> Dict[str, float | int | bool]:
         """Update `w_tract_fp16`, `myelin_gain_fp16` & `delay_ticks_u8` using local correlations.
 
@@ -471,8 +479,7 @@ class InterArealTractPlasticity:
             b_eff = float(shift_b)
         self._prev_psi = psi_b.clone()
 
-        comm = affine_shift_stretch_commutator(psi_b, p_eff, b_eff)
-        comm_mag = float(comm.abs().mean().item())
+        comm_mag = abs(p_eff - 1.0) * abs(b_eff)
         if comm_mag <= max(1e-8, float(comm_threshold)):
             return {
                 "applied": False,
@@ -501,7 +508,7 @@ class InterArealTractPlasticity:
         rsum = w_new.sum(dim=1, keepdim=True)
         norm_s = torch.where(rsum > float(max_fan_in), float(max_fan_in) / rsum.clamp_min(1e-6), torch.ones_like(rsum))
         w_new = w_new * norm_s
-        max_dw = float((w_new - w_old).abs().max().item())
+        max_dw = float((w_new - w_old).abs().max().item()) if return_metrics else 0.0
         self.connectome.w_tract_fp16.copy_(w_new.to(torch.float16))
 
         # OMP-1 activity-dependent myelination + axonal delay trimming
@@ -513,12 +520,18 @@ class InterArealTractPlasticity:
         myelin_new = torch.where(mask > 0.5, myelin_new, torch.zeros_like(myelin_new))
         self.connectome.myelin_gain_fp16.copy_(myelin_new.to(torch.float16))
 
-        delays_u8 = self.connectome.delay_ticks_u8.clone()
-        trim_mask = (mask > 0.5) & (myelin_new >= float(myelin_trim_threshold)) & (delays_u8 > 1)
-        delays_trimmed = int(trim_mask.sum().item())
-        if delays_trimmed > 0:
-            delays_u8[trim_mask] = delays_u8[trim_mask] - 1
-            self.connectome.delay_ticks_u8.copy_(delays_u8)
+        trim_mask = (mask > 0.5) & (myelin_new >= float(myelin_trim_threshold)) & (self.connectome.delay_ticks_u8 > 1)
+        if return_metrics:
+            delays_trimmed = int(trim_mask.sum().item())
+            if delays_trimmed > 0:
+                delays_u8 = self.connectome.delay_ticks_u8.clone()
+                delays_u8[trim_mask] = delays_u8[trim_mask] - 1
+                self.connectome.delay_ticks_u8.copy_(delays_u8)
+        else:
+            delays_trimmed = 0
+            self.connectome.delay_ticks_u8.copy_(
+                torch.where(trim_mask, self.connectome.delay_ticks_u8 - 1, self.connectome.delay_ticks_u8)
+            )
 
         return {
             "applied": True,

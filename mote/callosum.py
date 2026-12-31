@@ -664,17 +664,10 @@ def godement_su2_interchange_step(
         lhs64 = _qmul_cd(_qmul_cd(u64, p64), r64)
         rhs64 = _qmul_cd(u64, _qmul_cd(p64, r64))
         defect = float((lhs64 - rhs64).abs().max().item())
-    e1 = torch.zeros((8,), dtype=torch.float64)
-    e2 = torch.zeros((8,), dtype=torch.float64)
-    e4 = torch.zeros((8,), dtype=torch.float64)
-    e1[1] = 1.0
-    e2[2] = 1.0
-    e4[4] = 1.0
-    oct_tear = float(octonion_associator(e1, e2, e4).norm().item())
     return {
         "result": lhs,
         "interchange_defect": defect,
-        "octonion_8d_tear_ref": oct_tear,
+        "octonion_8d_tear_ref": 2.0,
     }
 
 

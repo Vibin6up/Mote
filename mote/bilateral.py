@@ -50,14 +50,16 @@ def chebyshev_harmonic_chord_16d(q: Tensor) -> Tensor:
 
 
 def su2_orthant_bitmask(q: Tensor) -> int:
-    """Compute 16-bit occupancy mask across {+1,-1}^4 Clifford-torus orthants."""
+    """Compute 16-bit occupancy mask across {+1,-1}^4 Clifford-torus orthants (no torch.unique sync)."""
     flat = q.detach().float().reshape(-1, 4)
+    if flat.shape[0] == 0:
+        return 0
     signs = (flat >= 0.0).to(torch.int64)
     idx = (signs[:, 0] << 3) | (signs[:, 1] << 2) | (signs[:, 2] << 1) | signs[:, 3]
-    mask = 0
-    for i in torch.unique(idx).tolist():
-        mask |= 1 << int(i)
-    return mask
+    present = torch.zeros((16,), dtype=torch.int64, device=flat.device)
+    present.scatter_(0, idx, 1)
+    bits = 1 << torch.arange(16, dtype=torch.int64, device=flat.device)
+    return int((present * bits).sum().item())
 
 
 def bilateral_16d_syndrome(x_left_16: Tensor, x_right_16: Tensor) -> Tuple[float, Tensor, Tensor]:

@@ -2,7 +2,7 @@
 
 *Home of **`Tori`** — **Toroidal Omega Resonant Intelligence***
 
-`Mote` (`v1.2.0`, Apache-2.0 — *Whole-Brain Substrate 1.2*) is a clean-room, sparse, growing bilateral neural architecture designed within [LocalRSI](https://github.com/Vibin6up/LocalRSI) (*RSI in every home*). It breaks past the `4.25 MiB` whole-brain cache ceiling of `Holofield v4.6.0` by factorizing cortical tissue into uniform **`256`-spinor 8-warp laminar toroidal microcolumns ("motes")** routed via an **`818 KiB` pinned Tier-0 L2 control plane** (`GA102` `4.125 MiB` max persisting ceiling) — supporting **`v1_fp32` (`8,192 B / 2,560 B`, `k_active = 256`)** default fallback tiles, **`v2_post_fp32` / `v2_full_nf4_86b` (`4,096 B / 1,536 B`, `k_active = 512`, `1,365` Motes/`2 MiB` exact)** tiles, **`v3_genomic_ternary` (`4,096 B / 768 B = 3.0 B/n`, `2,730` Motes/`2 MiB` exact)**, and **`v3_hybrid_pfc_nf4`** unified `2 MiB` slabs paired with the procedural **`69.03B` Marr–Albus 4-claw cerebellum** (`0 B` mossy weights; `2 B/cell` NF4 or **`0.75 B/cell` 6-bit 2-sparse ternary** = **`48.22 GiB`**). Sprints `M0`–`M5` (`Gates M-01..M-06`), **Phase-1 Brain Sprints `B1`–`B5` (`Gates B-01..B-05`)**, **`QCPF v1.3.0` Module 21 (`Gate T-01`)**, **`QCPF v1.4.0` Module 22 (`Gate T-02`)**, **`QCPF v2.0.0` Modules 23–24 (`Gate T-03` / `v1.0.0`)**, **`QCPF v2.1.0` Modules 25–26 (`v1.1.0` Pre-Launch Tori Booster)**, and **`QCPF v2.2.0` Module 27 + Full-Puzzle Audit Hardening (`v1.2.0`)** are complete (`9` Lean modules / `72` zero-`Mathlib` pure-kernel theorems, `0` `native_decide`, live `#print axioms` audited, device-native Half-Address Split `27+27` & `7`-midpoint `v3` codecs, zero-carry unsigned ternary MAC, `Start-Frozen` regulated-adapter parity guard, `Wit-Product` `<=36`-slice streaming verification fold, bilateral `S^4` Quaternionic Hopf + Poincaré `MinCyc S^4` + `84`-node `Delta_5` `Claustrum_GNW` cubature, feedback-safe `N = deg + 2*wt` ZPD rank, Fermat-`65537` CSR jet-ring, `24`-bucket Clifford grade-phase contraction, 4D combinator tesseract arbor certificate, and 3D laminar vorticity / Lamb-helicity governor — clean-room finite-algebraic references only, with zero consciousness, 11D-SUGRA/M-brane/anyon physics, or Clay Millennium regularity claims).
+`Mote` (`v1.3.0`, Apache-2.0 — *Whole-Brain Substrate 1.3*) is a clean-room, sparse, growing bilateral neural architecture designed within [LocalRSI](https://github.com/Vibin6up/LocalRSI) (*RSI in every home*). It breaks past the `4.25 MiB` whole-brain cache ceiling of `Holofield v4.6.0` by factorizing cortical tissue into uniform **`256`-spinor 8-warp laminar toroidal microcolumns ("motes")** routed via an **`818 KiB` pinned Tier-0 L2 control plane** (`GA102` `4.125 MiB` max persisting ceiling) — supporting **`v1_fp32` (`8,192 B / 2,560 B`, `k_active = 256`)** default fallback tiles, **`v2_post_fp32` / `v2_full_nf4_86b` (`4,096 B / 1,536 B`, `k_active = 512`, `1,365` Motes/`2 MiB` exact)** tiles, **`v3_genomic_ternary` (`4,096 B / 768 B = 3.0 B/n`, `2,730` Motes/`2 MiB` exact)**, and **`v3_hybrid_pfc_nf4`** unified `2 MiB` slabs paired with the procedural **`69.03B` Marr–Albus 4-claw cerebellum** (`0 B` mossy weights; `2 B/cell` NF4 or **`0.75 B/cell` 6-bit 2-sparse ternary** = **`48.22 GiB`**). Sprints `M0`–`M5` (`Gates M-01..M-06`), **Phase-1 Brain Sprints `B1`–`B5` (`Gates B-01..B-05`)**, **`QCPF v1.3.0` Module 21 (`Gate T-01`)**, **`QCPF v1.4.0` Module 22 (`Gate T-02`)**, **`QCPF v2.0.0` Modules 23–24 (`Gate T-03` / `v1.0.0`)**, **`QCPF v2.1.0` Modules 25–26 (`v1.1.0` Pre-Launch Tori Booster)**, **`QCPF v2.2.0` Module 27 (`v1.2.0`)**, and **`QCPF v2.3.0` Adversarial Red-Team Hardening & `40 Hz` `RTX 3090` Turbo (`v1.3.0`)** are complete (`9` Lean modules / `72` zero-`Mathlib` pure-kernel theorems, `0` `native_decide`, string-aware `SPEC_LOCK` + `meta_files` lock, live `#print axioms` audited in `full-audit`, GPU `d_omega` prefetch preservation, exact `checkV4` vorticity governor, recursive `CTerm` AST arbor gate, `2×` dynamic hot VRAM sizing, active `enable_full_puzzle` closed-loop feedback, and **`3.026 ms/tick` (`330.4 Hz`)** / **`4.129 ms/tick` (`242.2 Hz`)** live `RTX 3090` `ToriMind` ticks — clean-room finite-algebraic references only, with zero consciousness, 11D-SUGRA/M-brane/anyon physics, or Clay Millennium regularity claims).
 
 ## Special Thanks & Breadcrumbs
 
@@ -16,7 +16,7 @@ Special thanks to **[@cirnosad](https://x.com/cirnosad)** (*Korobochka*) on X fo
 | **2** | **`6.38B`** (Full Macaque) | `v2_full_nf4_86b` / `v3_genomic_ternary` | `20.28 GiB` / `10.14 GiB` | Live on `2×64 GiB + 2×3090` |
 | **3** | **`19.08B`** (Human `17.08B` + `2.0B` cb) | `v2_full_nf4_86b` / `v3_genomic_ternary` | `81.47 GiB` / `41.44 GiB` | Live on `2×64 GiB + 2×3090` |
 | **4** | **`86.11B`** (Whole Human Brain) | **`v3_genomic_ternary` + `6-bit` cb** | **`88.25 GiB`** | **Fits `2×64 GiB + 2×3090` (`~109 GiB` avail, `0` swap!)** |
-| **5** | **`86.11B`** (Full-`NF4` Cortex + `0.75 B` cb) | **`v2_full_nf4_86b` (auto `>= 160 GiB`)** | **`128.30 GiB`** | **Auto-ready for `192 GiB` (`128+64`); solo PC `86.11B` ready on `128 GiB` `6upLabs PC`** |
+| **5** | **`86.11B`** (Full-`NF4` Cortex + `0.75 B` cb) | **`v2_full_nf4_86b` (auto `>= 160 GiB`)** | **`128.30 GiB`** | **Auto-ready for `192 GiB` (`128+64`); solo PC `86.11B` (`1× 3090`, `15.705B` warm) = `92.10 GiB <= 93 GiB` (`20 GiB` free on `128 GiB`)** |
 
 > **Why `Tori` — Toroidal Omega Resonant Intelligence?**
 > - **$\Omega(\cdot)$ (Big-Omega):** Minimal asymptotic arithmetic tensor complexity per step (zero-SFU quaternion/Cayley FMA floor).
@@ -42,11 +42,12 @@ Special thanks to **[@cirnosad](https://x.com/cirnosad)** (*Korobochka*) on X fo
 - [docs/PHASE1_LIVE_HARDWARE_AUDIT.md](docs/PHASE1_LIVE_HARDWARE_AUDIT.md) — Exact read-only hardware audit of PC #1 (`9950X`, dual `RTL8126` `5GbE`) & PC #2 (`HermesPC` `1950X`), direct `10.10.10.0/30` link, and incoming `5GbE` card upgrade notes.
 - [docs/TORI_BRAIN_BLUEPRINT.md](docs/TORI_BRAIN_BLUEPRINT.md) — Complete Phase-1 full-brain blueprint (`64` areas, `34,816 B` white-matter delay bus, 3-scope plasticity, Kelly–Lochbaum vocal tract, flat slab pager, and Sprints `B1–B5`).
 - [ARCHITECTURE_MASTER_PLAN.md](ARCHITECTURE_MASTER_PLAN.md) — `256`-spinor `Mote` tile anatomy, 5-tier hierarchy, gyrencephalic budding/ATP homeostasis, and two-phase roadmap (`M0`–`M6`).
+- [docs/FUTURE_RESEARCH_NOTES.md](docs/FUTURE_RESEARCH_NOTES.md) — Parked mathematical & systems research candidates evaluated for future post-launch sprints.
 - `lean/MoteInvariants/` — Zero-Mathlib Lean `v4.14.0` pure-kernel formal proofs (`9` modules / `72` theorems, `0` `native_decide`, live `#print axioms` audited: `ColumnMoEAndClusterTopology.lean`, `OctonionicAgencyAndCommunicatingCells.lean`, `IsingLayerJSpaceAndWitnessShells.lean`, `PostFP32TilesMooseLiftsAndWholeBrain2PC.lean`, `OzakiGramFreeGenomicTernaryAndGodement.lean`, `HypergridPascalGrayAndAnchoring.lean`, `HalfAddressZeroCarryAndPlasticitySafety.lean`, `QuaternionicHopfMinCycAndFermatJetRing.lean`, and `BiphasicCombinatorTesseractAnd3DLaminarVorticity.lean`; `0` `sorry`/`admit`/`axiom`, SHA-256 locked in `SPEC_LOCK.json`).
-- `mote/` — Full Whole-Brain Substrate `1.2` engine & runtime package (CUDA `SM_86` `v1`/`v2` kernels, `v3_genomic_ternary`/`v3_hybrid_pfc_nf4`/`v2_full_nf4_86b` `2 MiB` slabs, device-native `cerebellum_4claw.py` `2 B`/`0.75 B` modes, `scale_bench.py`, `full_audit.py`, `zpd_dag.py`, `functional_eval.py`, `witness_jspace.py`, `zpd_curriculum.py`, `phase1_cluster.py`, `vocal_waveguide.py`, `live_devices.py`, `observatory.py`, and `python3 -m mote` CLI).
-- `tests/` — Unit & formal-lock verification suite (`unittest`).
+- `mote/` — Full Whole-Brain Substrate `1.3` engine & runtime package (CUDA `SM_86` `v1`/`v2` kernels, `v3_genomic_ternary`/`v3_hybrid_pfc_nf4`/`v2_full_nf4_86b` `2 MiB` slabs, device-native `cerebellum_4claw.py` `2 B`/`0.75 B` modes, `scale_bench.py`, `full_audit.py`, `zpd_dag.py`, `functional_eval.py`, `witness_jspace.py`, `zpd_curriculum.py`, `phase1_cluster.py`, `vocal_waveguide.py`, `live_devices.py`, `observatory.py`, and `python3 -m mote` CLI).
+- `tests/` — Unit & formal-lock verification suite (`unittest`, `107/107` passing).
 
-## Quick Start (`v1.2.0` Verification, Full Audit, Scale Bench & Boot CLI)
+## Quick Start (`v1.3.0` Verification, Full Audit, Scale Bench & Boot CLI)
 
 ```bash
 export CUDA_HOME=/usr/local/cuda
@@ -57,9 +58,9 @@ python3 -m mote zpd-validate
 python3 -m mote scale-bench
 python3 -m mote full-audit --device auto
 # PC #2 (H_R companion daemon, fixed ports 29500/29501):
-python3 -m mote hr-daemon --device auto --motes auto
+python3 -m mote hr-daemon --device auto --motes auto --tile-format v3_genomic_ternary
 # PC #1 (Tori awake 40 Hz executive loop):
-python3 -m mote awake --hr-ch0 10.10.10.2 --hr-ch1 192.168.4.49 --audio pipewire --camera v4l2
+python3 -m mote awake --hr-ch0 10.10.10.2 --hr-ch1 192.168.4.49 --audio pipewire --camera v4l2 --tile-format v3_genomic_ternary --enable-full-puzzle
 ```
 
 ## License & Grounded Framing

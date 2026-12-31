@@ -455,10 +455,11 @@ def pack_mote_batch_to_1536b_v2(
 
 
 def unpack_mote_batch_from_1536b_v2(rows_bx1536_u8: Tensor) -> Dict[str, Tensor]:
-    """Vectorized unpack of `(B, 1536)` `uint8` v2 lossless warm rows back into active fields."""
+    """Device-native vectorized unpack of `(B, 1536)` `uint8` v2 lossless warm rows back into active fields."""
     if rows_bx1536_u8.dim() != 2 or int(rows_bx1536_u8.shape[1]) != MOTE_V2_QUIESCENT_BYTES:
         raise ValueError(f"Expected (B, {MOTE_V2_QUIESCENT_BYTES}) uint8 tensor, got {tuple(rows_bx1536_u8.shape)}.")
-    raw = rows_bx1536_u8.detach().cpu().contiguous()
+    raw = rows_bx1536_u8.detach().contiguous()
+    dev = raw.device
     b = int(raw.shape[0])
     hdr = raw[:, 1472:1536].contiguous()
     if b > 0 and not bool((hdr[:, 60] == _V2_QUIESCENT_MAGIC).all().item()):
@@ -478,7 +479,7 @@ def unpack_mote_batch_from_1536b_v2(rows_bx1536_u8: Tensor) -> Dict[str, Tensor]
     ahp_u8 = hdr[:, 59].clone()
     two_o_u8 = hdr[:, 61].clone()
 
-    lut = nf4_lut16_tensor("cpu")
+    lut = nf4_lut16_tensor(dev)
     b_lo = raw[:, 0:512:2].to(torch.long)
     b_hi = raw[:, 1:512:2].to(torch.long)
     n0, n1 = b_lo & 0xF, (b_lo >> 4) & 0xF
@@ -489,9 +490,19 @@ def unpack_mote_batch_from_1536b_v2(rows_bx1536_u8: Tensor) -> Dict[str, Tensor]
     t0 = raw[:, 512:1280:3].to(torch.int32)
     t1 = raw[:, 513:1280:3].to(torch.int32)
     t2 = raw[:, 514:1280:3].to(torch.int32)
-    taps_i32 = t0 | (t1 << 8) | (t2 << 16)
+    taps_i32 = (t0 | (t1 << 8) | (t2 << 16)) & 0xFFFFFF
 
     om_256 = _unpack_u6_256(raw[:, 1280:1472].contiguous(), om_min_f16, om_span_f16)
+    if b > 0:
+        d_om_u8 = torch.clamp(
+            ((om_256 - om_min_f16.float().unsqueeze(-1)) / om_span_f16.float().clamp_min(1e-6).unsqueeze(-1) * 255.0).round(),
+            0,
+            255,
+        ).to(torch.int32)
+        nf4_domega_u32 = taps_i32 | (d_om_u8 << 24)
+    else:
+        d_om_u8 = torch.empty((0, 256), dtype=torch.int32, device=dev)
+        nf4_domega_u32 = torch.empty((0, 256), dtype=torch.int32, device=dev)
     return {
         "psi": psi,
         "scales_fp16": sc_f16,
@@ -505,6 +516,8 @@ def unpack_mote_batch_from_1536b_v2(rows_bx1536_u8: Tensor) -> Dict[str, Tensor]
         "generation": gen_i32,
         "ahp_mask": ahp_u8,
         "nf4_taps_u32": taps_i32,
+        "d_omega_u8": d_om_u8,
+        "nf4_domega_u32": nf4_domega_u32,
         "moose_u_bf16": moose_u_bf16,
         "moose_f_fp16": moose_f_f16,
         "two_o_code": two_o_u8,
@@ -783,13 +796,23 @@ def unpack_mote_batch_from_768b_v3(rows_bx768_u8: Tensor) -> Dict[str, Tensor]:
 
     om_warp = om_min_fp16.float().unsqueeze(-1) + (d_om_warp_u8.float() / 255.0) * om_span_fp16.float().unsqueeze(-1)
     om_256 = om_warp.unsqueeze(-1).expand(b, 8, 32).reshape(b, 256).contiguous()
+    if b > 0:
+        d_om_u8 = d_om_warp_u8.to(torch.int32).unsqueeze(-1).expand(b, 8, 32).reshape(b, 256).contiguous()
+        nf4_taps_lo = nf4_taps_i32 & 0xFFFFFF
+        nf4_domega_u32 = nf4_taps_lo | (d_om_u8 << 24)
+    else:
+        d_om_u8 = torch.empty((0, 256), dtype=torch.int32, device=dev)
+        nf4_taps_lo = torch.empty((0, 256), dtype=torch.int32, device=dev)
+        nf4_domega_u32 = torch.empty((0, 256), dtype=torch.int32, device=dev)
     return {
         "psi": psi,
         "weights_256x6": w_recon,
         "ternary_deltas": t_del,
         "alpha_scales_fp16": alpha_fp16,
         "scales_fp16": nf4_scales_fp16,
-        "nf4_taps_u32": nf4_taps_i32,
+        "nf4_taps_u32": nf4_taps_lo,
+        "d_omega_u8": d_om_u8,
+        "nf4_domega_u32": nf4_domega_u32,
         "w_out_scale_fp16": wo_fp16,
         "omega_mean": om_256.mean(dim=-1) if b > 0 else torch.empty((0,), dtype=torch.float32, device=dev),
         "omega_256": om_256,
@@ -1352,6 +1375,7 @@ class MultiTierSlabPager:
 
         slots_out: List[int] = []
         deferred: List[int] = []
+        staged_by_width: Dict[int, List[Tuple[int, int, Tensor]]] = {}
 
         for gid in gids:
             if not (0 <= gid < self.max_virtual_motes):
@@ -1403,76 +1427,12 @@ class MultiTierSlabPager:
                 self.page_table_warm_width_u8[gid] = 0
                 self._free_warm_stack.append(from_warm_slot)
 
-            row_len = int(row.shape[1])
-            if row_len == MOTE_V3_QUIESCENT_BYTES:
-                unpacked = unpack_mote_batch_from_768b_v3(row)
-            elif row_len == MOTE_V2_QUIESCENT_BYTES:
-                unpacked = unpack_mote_batch_from_1536b_v2(row)
-            else:
-                unpacked = unpack_mote_batch_from_2560b(row)
-            dev = self.pool.device
             self.pool.release_awake_slot(target_vs, overlay=overlay)
             self.pool.acquire_awake_slot(target_vs, overlay=overlay)
-            if self.is_post_fp32 and self.prefetch_stream is not None:
-                with torch.cuda.stream(self.prefetch_stream):
-                    self.pool.psi_pool_bf16[target_vs].copy_(unpacked["psi"][0].to(dev, dtype=torch.bfloat16, non_blocking=True))
-                    self.pool.scales_meta_fp16[target_vs, :8].copy_(unpacked["scales_fp16"][0].to(dev, non_blocking=True))
-                    self.pool.scales_meta_fp16[target_vs, 8].copy_(unpacked["w_out_scale_fp16"][0].to(dev, non_blocking=True))
-                    self.pool.scales_meta_fp16[target_vs, 9].copy_(unpacked["om_min_fp16"][0].to(dev, non_blocking=True))
-                    self.pool.scales_meta_fp16[target_vs, 10].copy_(unpacked["om_span_fp16"][0].to(dev, non_blocking=True))
-                    self.pool.scales_meta_fp16[target_vs, 12:16].view(torch.bfloat16).copy_(
-                        unpacked["moose_u_bf16"][0].to(dev, non_blocking=True)
-                    )
-                    self.pool.scales_meta_fp16[target_vs, 16].copy_(unpacked["moose_f_fp16"][0].to(dev, non_blocking=True))
-                    two_o_val = int(unpacked["two_o_code"][0].item()) & 0xFF
-                    self.pool.scales_meta_fp16[target_vs, 17:18].view(torch.uint8)[0] = two_o_val
-                    self.pool.nf4_domega_u32[target_vs].copy_(unpacked["nf4_taps_u32"][0].to(dev, non_blocking=True))
-                    self.pool.col_area_ids[target_vs].copy_(unpacked["area_id"][0].to(dev, non_blocking=True))
-                    self.pool.col_archetypes[target_vs].copy_(unpacked["archetype"][0].to(dev, non_blocking=True))
-                    self.pool.col_ahp_mask[target_vs].copy_(unpacked["ahp_mask"][0].to(dev, non_blocking=True))
-                # Encode unpacked omega_256 outside stream-copy block only if missing from metadata.
-                if "om_min_fp16" not in unpacked:
-                    self.pool.encode_v2_omega(target_vs, unpacked["omega_256"][0])
-            elif self.is_post_fp32:
-                self.pool.psi_pool_bf16[target_vs].copy_(unpacked["psi"][0].to(dev, dtype=torch.bfloat16))
-                self.pool.scales_meta_fp16[target_vs, :8].copy_(unpacked["scales_fp16"][0].to(dev))
-                self.pool.scales_meta_fp16[target_vs, 8].copy_(unpacked["w_out_scale_fp16"][0].to(dev))
-                self.pool.scales_meta_fp16[target_vs, 9].copy_(unpacked["om_min_fp16"][0].to(dev))
-                self.pool.scales_meta_fp16[target_vs, 10].copy_(unpacked["om_span_fp16"][0].to(dev))
-                self.pool.scales_meta_fp16[target_vs, 12:16].view(torch.bfloat16).copy_(
-                    unpacked["moose_u_bf16"][0].to(dev)
-                )
-                self.pool.scales_meta_fp16[target_vs, 16].copy_(unpacked["moose_f_fp16"][0].to(dev))
-                two_o_val = int(unpacked["two_o_code"][0].item()) & 0xFF
-                self.pool.scales_meta_fp16[target_vs, 17:18].view(torch.uint8)[0] = two_o_val
-                self.pool.nf4_domega_u32[target_vs].copy_(unpacked["nf4_taps_u32"][0].to(dev))
-                self.pool.encode_v2_omega(target_vs, unpacked["omega_256"][0])
-                self.pool.col_area_ids[target_vs].copy_(unpacked["area_id"][0].to(dev))
-                self.pool.col_archetypes[target_vs].copy_(unpacked["archetype"][0].to(dev))
-                self.pool.col_ahp_mask[target_vs].copy_(unpacked["ahp_mask"][0].to(dev))
-            elif self.prefetch_stream is not None:
-                with torch.cuda.stream(self.prefetch_stream):
-                    self.pool.psi_pool[target_vs].copy_(unpacked["psi"][0].to(dev, non_blocking=True))
-                    self.pool.scales_fp16[target_vs].copy_(unpacked["scales_fp16"][0].to(dev, non_blocking=True))
-                    self.pool.w_out_scale_fp16[target_vs].copy_(unpacked["w_out_scale_fp16"][0].to(dev, non_blocking=True))
-                    self.pool.omega_pool[target_vs].copy_(unpacked["omega_256"][0].to(dev, non_blocking=True))
-                    self.pool.col_area_ids[target_vs].copy_(unpacked["area_id"][0].to(dev, non_blocking=True))
-                    self.pool.col_archetypes[target_vs].copy_(unpacked["archetype"][0].to(dev, non_blocking=True))
-                    self.pool.col_ahp_mask[target_vs].copy_(unpacked["ahp_mask"][0].to(dev, non_blocking=True))
-                    self.pool.nf4_taps_u32[target_vs].copy_(unpacked["nf4_taps_u32"][0].to(dev, non_blocking=True))
-            else:
-                self.pool.psi_pool[target_vs].copy_(unpacked["psi"][0].to(dev))
-                self.pool.scales_fp16[target_vs].copy_(unpacked["scales_fp16"][0].to(dev))
-                self.pool.w_out_scale_fp16[target_vs].copy_(unpacked["w_out_scale_fp16"][0].to(dev))
-                self.pool.omega_pool[target_vs].copy_(unpacked["omega_256"][0].to(dev))
-                self.pool.col_area_ids[target_vs].copy_(unpacked["area_id"][0].to(dev))
-                self.pool.col_archetypes[target_vs].copy_(unpacked["archetype"][0].to(dev))
-                self.pool.col_ahp_mask[target_vs].copy_(unpacked["ahp_mask"][0].to(dev))
-                self.pool.nf4_taps_u32[target_vs].copy_(unpacked["nf4_taps_u32"][0].to(dev))
+            staged_by_width.setdefault(int(row.shape[1]), []).append((gid, target_vs, row))
 
-            # Invalidate stale cold page ref once promoted to mutable VRAM.
+            # Update residency bookkeeping immediately so subsequent IDs in the same burst see accurate ownership.
             self.page_table_cold[gid] = -1
-            self.mote_generation[gid] = unpacked["generation"][0]
             self.page_table_vram[gid] = target_vs
             self.vram_owner[target_vs] = self._enc_gid(gid)
             self.vram_loaded_tick[target_vs] = int(current_tick)
@@ -1481,6 +1441,73 @@ class MultiTierSlabPager:
                 router.set_residency(gid, True)  # type: ignore[attr-defined]
             self.prefetches_total += 1
             slots_out.append(target_vs)
+
+        # Group same-width staged rows -> 1 async H2D transfer -> 1 batched unpack -> scatter on device.
+        dev = self.pool.device
+        for row_len, items in staged_by_width.items():
+            batch_rows_cpu = torch.cat([it[2] for it in items], dim=0)
+            gids_batch = [it[0] for it in items]
+            vs_list = [it[1] for it in items]
+            vs_t = torch.tensor(vs_list, dtype=torch.long, device=dev)
+
+            def _apply_unpacked(unpacked_d: Dict[str, Tensor], *, non_blocking: bool) -> None:
+                if self.is_post_fp32:
+                    self.pool.psi_pool_bf16[vs_t] = unpacked_d["psi"].to(dev, dtype=torch.bfloat16, non_blocking=non_blocking)
+                    self.pool.scales_meta_fp16[vs_t, :8] = unpacked_d["scales_fp16"].to(dev, non_blocking=non_blocking)
+                    self.pool.scales_meta_fp16[vs_t, 8] = unpacked_d["w_out_scale_fp16"].to(dev, non_blocking=non_blocking)
+                    self.pool.scales_meta_fp16[vs_t, 9] = unpacked_d["om_min_fp16"].to(dev, non_blocking=non_blocking)
+                    self.pool.scales_meta_fp16[vs_t, 10] = unpacked_d["om_span_fp16"].to(dev, non_blocking=non_blocking)
+                    moose_u_dev = unpacked_d["moose_u_bf16"].to(dev, non_blocking=non_blocking)
+                    self.pool.scales_meta_fp16[vs_t, 12:16] = moose_u_dev.view(torch.float16)
+                    self.pool.scales_meta_fp16[vs_t, 16] = unpacked_d["moose_f_fp16"].to(dev, non_blocking=non_blocking)
+                    two_o_dev = unpacked_d["two_o_code"].to(dev, non_blocking=non_blocking)
+                    self.pool.scales_meta_fp16[vs_t, 17:18] = torch.stack(
+                        [two_o_dev, torch.zeros_like(two_o_dev)], dim=-1
+                    ).contiguous().view(torch.float16)
+                    if "nf4_domega_u32" in unpacked_d:
+                        self.pool.nf4_domega_u32[vs_t] = unpacked_d["nf4_domega_u32"].to(dev, non_blocking=non_blocking)
+                    else:
+                        self.pool.nf4_domega_u32[vs_t] = unpacked_d["nf4_taps_u32"].to(dev, non_blocking=non_blocking)
+                        for idx_b, vs_i in enumerate(vs_list):
+                            self.pool.encode_v2_omega(vs_i, unpacked_d["omega_256"][idx_b])
+                    self.pool.col_area_ids[vs_t] = unpacked_d["area_id"].to(dev, non_blocking=non_blocking)
+                    self.pool.col_archetypes[vs_t] = unpacked_d["archetype"].to(dev, non_blocking=non_blocking)
+                    self.pool.col_ahp_mask[vs_t] = unpacked_d["ahp_mask"].to(dev, non_blocking=non_blocking)
+                else:
+                    self.pool.psi_pool[vs_t] = unpacked_d["psi"].to(dev, non_blocking=non_blocking)
+                    self.pool.scales_fp16[vs_t] = unpacked_d["scales_fp16"].to(dev, non_blocking=non_blocking)
+                    self.pool.w_out_scale_fp16[vs_t] = unpacked_d["w_out_scale_fp16"].to(dev, non_blocking=non_blocking)
+                    self.pool.omega_pool[vs_t] = unpacked_d["omega_256"].to(dev, non_blocking=non_blocking)
+                    self.pool.col_area_ids[vs_t] = unpacked_d["area_id"].to(dev, non_blocking=non_blocking)
+                    self.pool.col_archetypes[vs_t] = unpacked_d["archetype"].to(dev, non_blocking=non_blocking)
+                    self.pool.col_ahp_mask[vs_t] = unpacked_d["ahp_mask"].to(dev, non_blocking=non_blocking)
+                    self.pool.nf4_taps_u32[vs_t] = unpacked_d["nf4_taps_u32"].to(dev, non_blocking=non_blocking)
+
+            if self.prefetch_stream is not None and row_len in (MOTE_V3_QUIESCENT_BYTES, MOTE_V2_QUIESCENT_BYTES):
+                with torch.cuda.stream(self.prefetch_stream):
+                    rows_dev = batch_rows_cpu.to(dev, non_blocking=True)
+                    unpacked = (
+                        unpack_mote_batch_from_768b_v3(rows_dev)
+                        if row_len == MOTE_V3_QUIESCENT_BYTES
+                        else unpack_mote_batch_from_1536b_v2(rows_dev)
+                    )
+                    _apply_unpacked(unpacked, non_blocking=True)
+            else:
+                if row_len == MOTE_V3_QUIESCENT_BYTES:
+                    unpacked = unpack_mote_batch_from_768b_v3(batch_rows_cpu)
+                elif row_len == MOTE_V2_QUIESCENT_BYTES:
+                    unpacked = unpack_mote_batch_from_1536b_v2(batch_rows_cpu)
+                else:
+                    unpacked = unpack_mote_batch_from_2560b(batch_rows_cpu)
+                if self.prefetch_stream is not None:
+                    with torch.cuda.stream(self.prefetch_stream):
+                        _apply_unpacked(unpacked, non_blocking=True)
+                else:
+                    _apply_unpacked(unpacked, non_blocking=False)
+
+            gens_cpu = unpacked["generation"].detach().cpu()
+            for idx_b, gid_i in enumerate(gids_batch):
+                self.mote_generation[gid_i] = gens_cpu[idx_b]
 
         if self.prefetch_stream is not None:
             torch.cuda.current_stream(self.pool.device).wait_stream(self.prefetch_stream)
