@@ -17,7 +17,7 @@ from __future__ import annotations
 import math
 import struct
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor
@@ -191,14 +191,19 @@ def _unpack_omega_256x12b(tail_bx384: Tensor, om_min_fp16: Tensor, om_span_fp16:
     return om_min_fp16.float().unsqueeze(-1) + q12 * om_span_fp16.float().unsqueeze(-1)
 
 
-def _row_bytes_cpu(t: Tensor, b: int, dtype: torch.dtype, cols: int, width_b: int) -> Tensor:
-    """Force stride(-1) == 1 even on (1, 1) strided views before byte reinterpretation."""
-    x = t.detach().cpu().to(dtype).reshape(b, cols).clone(memory_format=torch.contiguous_format)
+def _row_bytes_dev(t: Tensor, b: int, dtype: torch.dtype, cols: int, width_b: int, device: torch.device) -> Tensor:
+    """Force stride(-1) == 1 on target device even on (1, 1) strided views before byte view."""
+    x = t.detach().to(device=device, dtype=dtype).reshape(b, cols).clone(memory_format=torch.contiguous_format)
     if x.stride(-1) != 1:
-        buf = torch.empty((b, cols), dtype=dtype)
+        buf = torch.empty((b, cols), dtype=dtype, device=device)
         buf.copy_(x)
         x = buf
     return x.view(torch.uint8).reshape(b, width_b)
+
+
+def _row_bytes_cpu(t: Tensor, b: int, dtype: torch.dtype, cols: int, width_b: int) -> Tensor:
+    """Force stride(-1) == 1 even on (1, 1) strided views before byte reinterpretation."""
+    return _row_bytes_dev(t, b, dtype, cols, width_b, torch.device("cpu"))
 
 
 def pack_mote_batch_to_2560b(
@@ -610,7 +615,7 @@ def pack_mote_batch_to_768b_v3(
     moose_f_b_fp16: Optional[Tensor] = None,
     two_o_code_b: Optional[Tensor] = None,
 ) -> Tensor:
-    """Vectorized pack of B v3 Genomic-Ternary Motes into exact `(B, 768)` `uint8` (`3.0 B/n`).
+    """Device-native vectorized pack of B v3 Genomic-Ternary Motes into `(B, 768)` `uint8` (`3.0 B/n`).
 
     Layout (exact 768 B = 320 + 384 + 64, packing 2,730 Motes + 512 B header = 2 MiB exact):
       [0:320]   320 B  base-3 6-tap 10-bit ternary plastic deltas over 0 B Philox w_DNA prior
@@ -618,31 +623,32 @@ def pack_mote_batch_to_768b_v3(
       [704:768]  64 B  header (alpha_scales, psi_scales, w_out_scale, om_min/span, Moose U/f,
                        generation, 8x per-warp d_omega, magic=0xD3, two_o_code, area_id, flags)
     """
+    dev = psi_bx256x4.device
     b = int(psi_bx256x4.shape[0])
-    out = torch.zeros((b, MOTE_V3_QUIESCENT_BYTES), dtype=torch.uint8)
+    out = torch.zeros((b, MOTE_V3_QUIESCENT_BYTES), dtype=torch.uint8, device=dev)
     if b == 0:
         return out
 
-    area_i32 = area_id_b.detach().cpu().to(torch.int32).reshape(b)
-    arch_u8 = archetype_b.detach().cpu().to(torch.uint8).reshape(b)
+    area_i32 = area_id_b.detach().to(device=dev, dtype=torch.int32).reshape(b)
+    arch_u8 = archetype_b.detach().to(device=dev, dtype=torch.uint8).reshape(b)
 
     if ternary_deltas_bx256x6 is not None:
-        t_del = ternary_deltas_bx256x6.detach().cpu().to(torch.int8).reshape(b, 256, 6)
+        t_del = ternary_deltas_bx256x6.detach().to(device=dev, dtype=torch.int8).reshape(b, 256, 6)
         if alpha_scales_bx8_fp16 is not None:
-            alpha_fp16 = alpha_scales_bx8_fp16.detach().cpu().to(torch.float16).reshape(b, 8)
+            alpha_fp16 = alpha_scales_bx8_fp16.detach().to(device=dev, dtype=torch.float16).reshape(b, 8)
         else:
-            alpha_fp16 = torch.full((b, 8), 0.05, dtype=torch.float16)
+            alpha_fp16 = torch.full((b, 8), 0.05, dtype=torch.float16, device=dev)
     else:
         if weights_bx256x6 is not None:
-            w_act = weights_bx256x6.detach().cpu().float().reshape(b, 256, 6)
+            w_act = weights_bx256x6.detach().to(device=dev, dtype=torch.float32).reshape(b, 256, 6)
         elif nf4_taps_bx256_i32 is not None and scales_bx8_fp16 is not None:
             w_act = unpack_mote_taps_nf4_u32(
-                nf4_taps_bx256_i32.detach().cpu().reshape(b, 256),
-                scales_bx8_fp16.detach().cpu().reshape(b, 8),
+                nf4_taps_bx256_i32.detach().to(device=dev).reshape(b, 256),
+                scales_bx8_fp16.detach().to(device=dev).reshape(b, 8),
             )
         else:
             raise ValueError("Provide ternary_deltas_bx256x6, weights_bx256x6, or (nf4_taps, scales).")
-        w_dna = genomic_w_dna_prior(area_i32, arch_u8, device="cpu")
+        w_dna = genomic_w_dna_prior(area_i32, arch_u8, device=dev)
         diff_w = (w_act - w_dna).view(b, 8, 32, 6)
         # Snap directly in raw diff units (exact |diff| < tau -> 0) and set alpha_fp16 to the
         # L2-optimal mean magnitude over active taps (eliminates amax outlier inflation & ratcheting).
@@ -662,7 +668,7 @@ def pack_mote_batch_to_768b_v3(
     psi_384, psi_sc_fp16 = pack_spinors_nf3_384b(psi_bx256x4)
     out[:, 320:704] = psi_384
 
-    om_full = omega_bx256.detach().float().cpu().reshape(b, 256)
+    om_full = omega_bx256.detach().to(device=dev, dtype=torch.float32).reshape(b, 256)
     om_warp = om_full.view(b, 8, 32).mean(dim=-1)
     om_min = om_warp.amin(dim=-1)
     om_span = (om_warp.amax(dim=-1) - om_min).clamp_min(1e-6)
@@ -675,32 +681,32 @@ def pack_mote_batch_to_768b_v3(
     ).to(torch.uint8)
 
     hdr = out[:, 704:768]
-    hdr[:, 0:16] = _row_bytes_cpu(alpha_fp16, b, torch.float16, 8, 16)
-    hdr[:, 16:32] = _row_bytes_cpu(psi_sc_fp16, b, torch.float16, 8, 16)
-    hdr[:, 32:34] = _row_bytes_cpu(w_out_scale_b_fp16, b, torch.float16, 1, 2)
-    hdr[:, 34:36] = _row_bytes_cpu(om_min_f16, b, torch.float16, 1, 2)
-    hdr[:, 36:38] = _row_bytes_cpu(om_span_f16, b, torch.float16, 1, 2)
+    hdr[:, 0:16] = _row_bytes_dev(alpha_fp16, b, torch.float16, 8, 16, dev)
+    hdr[:, 16:32] = _row_bytes_dev(psi_sc_fp16, b, torch.float16, 8, 16, dev)
+    hdr[:, 32:34] = _row_bytes_dev(w_out_scale_b_fp16, b, torch.float16, 1, 2, dev)
+    hdr[:, 34:36] = _row_bytes_dev(om_min_f16, b, torch.float16, 1, 2, dev)
+    hdr[:, 36:38] = _row_bytes_dev(om_span_f16, b, torch.float16, 1, 2, dev)
     if moose_f_b_fp16 is not None:
-        hdr[:, 38:40] = _row_bytes_cpu(moose_f_b_fp16, b, torch.float16, 1, 2)
+        hdr[:, 38:40] = _row_bytes_dev(moose_f_b_fp16, b, torch.float16, 1, 2, dev)
     else:
-        hdr[:, 38:40] = torch.ones((b, 1), dtype=torch.float16).view(torch.uint8).reshape(b, 2)
+        hdr[:, 38:40] = torch.ones((b, 1), dtype=torch.float16, device=dev).view(torch.uint8).reshape(b, 2)
     if moose_u_bx4_bf16 is not None:
-        hdr[:, 40:48] = _row_bytes_cpu(moose_u_bx4_bf16, b, torch.bfloat16, 4, 8)
+        hdr[:, 40:48] = _row_bytes_dev(moose_u_bx4_bf16, b, torch.bfloat16, 4, 8, dev)
     else:
-        ident = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.bfloat16).unsqueeze(0).expand(b, 4).contiguous()
+        ident = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.bfloat16, device=dev).unsqueeze(0).expand(b, 4).contiguous()
         hdr[:, 40:48] = ident.view(torch.uint8).reshape(b, 8)
-    hdr[:, 48:52] = _row_bytes_cpu(generation_b, b, torch.int32, 1, 4)
+    hdr[:, 48:52] = _row_bytes_dev(generation_b, b, torch.int32, 1, 4, dev)
     hdr[:, 52:60] = d_om_warp_u8
     hdr[:, 60] = _V3_GENOMIC_MAGIC
     hdr[:, 61] = (
-        two_o_code_b.detach().cpu().to(torch.uint8).reshape(b)
+        two_o_code_b.detach().to(device=dev, dtype=torch.uint8).reshape(b)
         if two_o_code_b is not None
-        else torch.zeros((b,), dtype=torch.uint8)
+        else torch.zeros((b,), dtype=torch.uint8, device=dev)
     )
     ahp_u8 = (
-        ahp_mask_b.detach().cpu().to(torch.uint8).reshape(b)
+        ahp_mask_b.detach().to(device=dev, dtype=torch.uint8).reshape(b)
         if ahp_mask_b is not None
-        else torch.zeros((b,), dtype=torch.uint8)
+        else torch.zeros((b,), dtype=torch.uint8, device=dev)
     )
     # Full 8-bit ahp_mask: low 6 bits in hdr[63] bits 2..7, high 2 bits in hdr[62] bits 6..7.
     hdr[:, 62] = (area_i32 & 63).to(torch.uint8) | ((ahp_u8 >> 6) << 6)
@@ -709,10 +715,11 @@ def pack_mote_batch_to_768b_v3(
 
 
 def unpack_mote_batch_from_768b_v3(rows_bx768_u8: Tensor) -> Dict[str, Tensor]:
-    """Vectorized unpack of `(B, 768)` `uint8` v3 Genomic-Ternary rows back into active fields."""
+    """Device-native vectorized unpack of `(B, 768)` `uint8` v3 Genomic-Ternary rows."""
     if rows_bx768_u8.dim() != 2 or int(rows_bx768_u8.shape[1]) != MOTE_V3_QUIESCENT_BYTES:
         raise ValueError(f"Expected (B, {MOTE_V3_QUIESCENT_BYTES}) uint8 tensor, got {tuple(rows_bx768_u8.shape)}.")
-    raw = rows_bx768_u8.detach().cpu().contiguous()
+    raw = rows_bx768_u8.detach().contiguous()
+    dev = raw.device
     b = int(raw.shape[0])
     hdr = raw[:, 704:768].contiguous()
     if b > 0 and not bool((hdr[:, 60] == _V3_GENOMIC_MAGIC).all().item()):
@@ -736,12 +743,15 @@ def unpack_mote_batch_from_768b_v3(rows_bx768_u8: Tensor) -> Dict[str, Tensor]:
     t_del = unpack_base3_6tap_10bit(raw[:, 0:320])
     psi = unpack_spinors_nf3_384b(raw[:, 320:704], psi_sc_fp16)
 
-    w_dna = genomic_w_dna_prior(area_i32, arch_u8, device="cpu")
+    w_dna = genomic_w_dna_prior(area_i32, arch_u8, device=dev)
     w_recon = w_dna + t_del.float() * alpha_fp16.float().view(b, 8, 1, 1).expand(b, 8, 32, 6).reshape(b, 256, 6)
     nf4_taps_i32, nf4_scales_fp16 = (
         pack_mote_taps_nf4_u32(w_recon)
         if b > 0
-        else (torch.empty((0, 256), dtype=torch.int32), torch.empty((0, 8), dtype=torch.float16))
+        else (
+            torch.empty((0, 256), dtype=torch.int32, device=dev),
+            torch.empty((0, 8), dtype=torch.float16, device=dev),
+        )
     )
 
     om_warp = om_min_fp16.float().unsqueeze(-1) + (d_om_warp_u8.float() / 255.0) * om_span_fp16.float().unsqueeze(-1)
@@ -754,7 +764,7 @@ def unpack_mote_batch_from_768b_v3(rows_bx768_u8: Tensor) -> Dict[str, Tensor]:
         "scales_fp16": nf4_scales_fp16,
         "nf4_taps_u32": nf4_taps_i32,
         "w_out_scale_fp16": wo_fp16,
-        "omega_mean": om_256.mean(dim=-1) if b > 0 else torch.empty((0,), dtype=torch.float32),
+        "omega_mean": om_256.mean(dim=-1) if b > 0 else torch.empty((0,), dtype=torch.float32, device=dev),
         "omega_256": om_256,
         "om_min_fp16": om_min_fp16,
         "om_span_fp16": om_span_fp16,
@@ -1561,3 +1571,135 @@ class MultiTierSlabPager:
             "awake_nvme_write_count": int(self.awake_nvme_write_count),
             "dwell_blocks_total": int(self.dwell_blocks_total),
         }
+
+    def verify_warm_slab_streaming_fold(
+        self,
+        warm_slots: Sequence[int],
+        rhs_weights: Optional[Tensor] = None,
+        *,
+        slice_width: int = 36,
+        expected: Optional[Tensor] = None,
+        tol: float = 1e-4,
+    ) -> Dict[str, object]:
+        """Verify warm slab bytes via `Wit-Product` `<=36`-slice suffix-checkpoint streaming fold.
+
+        Holds at most 1 slice (`<= 36` Motes) + 1 running accumulator live at any instant.
+        """
+        slots = [int(s) for s in warm_slots]
+        cap = int(self.warm_slab_u8.shape[0])
+        for s in slots:
+            if not (0 <= s < cap):
+                raise IndexError(f"warm_slot {s} out of range [0, {cap}).")
+        n_slots = len(slots)
+        if n_slots == 0:
+            rhs = torch.empty((0,), dtype=torch.float64)
+            return wit_product_streaming_verify_fold(
+                lambda _s, _e: torch.empty((self._warm_storage_bytes_per_slot, 0), dtype=torch.float64),
+                rhs,
+                n_cols=0,
+                slice_width=slice_width,
+                expected=expected,
+                tol=tol,
+            )
+        rhs = (
+            torch.ones((n_slots,), dtype=torch.float64)
+            if rhs_weights is None
+            else rhs_weights.detach().cpu().to(torch.float64).reshape(n_slots)
+        )
+
+        def _load_slice(start: int, end: int) -> Tensor:
+            idx = torch.tensor(slots[start:end], dtype=torch.long, device=self.warm_slab_u8.device)
+            # Returns (slot_bytes, slice_len) float64 view for exact streaming fold
+            return self.warm_slab_u8[idx].detach().cpu().to(torch.float64).T.contiguous()
+
+        return wit_product_streaming_verify_fold(
+            _load_slice,
+            rhs,
+            n_cols=n_slots,
+            slice_width=slice_width,
+            expected=expected,
+            tol=tol,
+        )
+
+
+# ---------------------------------------------------------------------------
+# QCPF v2.1.0 Module 25 (I8): Wit-Product <=36-Slice Streaming Verify Fold
+# ---------------------------------------------------------------------------
+
+WIT_PRODUCT_MAX_SLICE: int = 36
+
+
+def wit_product_streaming_verify_fold(
+    block_source: Tensor | Callable[[int, int], Tensor],
+    rhs_vec: Tensor,
+    *,
+    n_cols: Optional[int] = None,
+    slice_width: int = WIT_PRODUCT_MAX_SLICE,
+    expected: Optional[Tensor] = None,
+    tol: float = 1e-5,
+) -> Dict[str, object]:
+    """`Wit-Product` `<=36`-slice suffix-checkpoint streaming verification fold.
+
+    Sweeps backward from `total_cols` down to `0` in blocks of width `<= 36`, holding ONLY
+    `1` live slice block + `1` running accumulator in memory (constant peak VRAM/RAM).
+    """
+    w = int(slice_width)
+    if not (1 <= w <= WIT_PRODUCT_MAX_SLICE):
+        raise ValueError(f"slice_width must lie in [1, {WIT_PRODUCT_MAX_SLICE}], got {slice_width}.")
+    rhs = rhs_vec.detach()
+    if rhs.dim() != 1:
+        raise ValueError(f"Expected 1D rhs_vec, got {tuple(rhs.shape)}.")
+    if callable(block_source):
+        total_cols = int(rhs.shape[0]) if n_cols is None else int(n_cols)
+        if total_cols != int(rhs.shape[0]):
+            raise ValueError(f"n_cols={total_cols} != len(rhs_vec)={int(rhs.shape[0])}.")
+        loader: Callable[[int, int], Tensor] = block_source
+    else:
+        if block_source.dim() != 2:
+            raise ValueError(f"Expected 2D matrix block_source, got {tuple(block_source.shape)}.")
+        total_cols = int(block_source.shape[1]) if n_cols is None else int(n_cols)
+        if total_cols != int(rhs.shape[0]) or total_cols > int(block_source.shape[1]):
+            raise ValueError(f"block_source cols {int(block_source.shape[1])} incompatible with rhs len {int(rhs.shape[0])}.")
+        mat_ref = block_source.detach()
+        loader = lambda s, e: mat_ref[:, s:e]
+
+    acc: Optional[Tensor] = None
+    suffix_norms: List[float] = []
+    n_slices = 0
+    max_slice_cols = 0
+    for end in range(total_cols, 0, -w):
+        start = max(0, end - w)
+        blk = loader(start, end)
+        if blk.dim() != 2 or int(blk.shape[1]) != (end - start):
+            raise ValueError(
+                f"Loader slice [{start}:{end}] returned shape {tuple(blk.shape)}, expected cols={end - start}."
+            )
+        blk_d = blk.to(dtype=torch.float64)
+        rhs_s = rhs[start:end].to(device=blk_d.device, dtype=torch.float64)
+        contrib = torch.matmul(blk_d, rhs_s)
+        acc = contrib if acc is None else (acc + contrib)
+        suffix_norms.append(float(acc.norm().item()))
+        max_slice_cols = max(max_slice_cols, end - start)
+        n_slices += 1
+        del blk, blk_d, contrib
+
+    if acc is None:
+        empty_blk = loader(0, 0)
+        acc = torch.zeros((int(empty_blk.shape[0]),), dtype=torch.float64, device=rhs.device)
+
+    max_abs_err = 0.0
+    verified = True
+    if expected is not None:
+        exp_d = expected.detach().to(device=acc.device, dtype=torch.float64).reshape_as(acc)
+        max_abs_err = float((acc - exp_d).abs().max().item()) if acc.numel() > 0 else 0.0
+        verified = max_abs_err <= float(tol)
+
+    return {
+        "accumulator": acc,
+        "n_slices": n_slices,
+        "max_slice_cols": max_slice_cols,
+        "peak_live_blocks": 1 if n_slices > 0 else 0,
+        "suffix_checkpoints": suffix_norms,
+        "max_abs_err": max_abs_err,
+        "verified": verified,
+    }

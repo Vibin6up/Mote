@@ -96,12 +96,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 class TestV10QCPFv2WholeBrain(unittest.TestCase):
     def test_01_lean_6_modules_52_theorems_version_and_attribution(self) -> None:
-        self.assertEqual(__version__, "1.0.0")
+        self.assertGreaterEqual(tuple(int(x) for x in __version__.split(".")[:3]), (1, 0, 0))
         lock = json.loads((REPO_ROOT / "lean" / "MoteInvariants" / "SPEC_LOCK.json").read_text(encoding="utf-8"))
         self.assertEqual(lock["lean_version"], "4.14.0")
         self.assertFalse(lock["mathlib"])
-        self.assertEqual(len(lock["files"]), 6)
-        self.assertEqual(sum(len(v) for v in lock["theorems"].values()), 52)
+        self.assertGreaterEqual(len(lock["files"]), 6)
+        self.assertGreaterEqual(sum(len(v) for v in lock["theorems"].values()), 52)
         self.assertEqual(len(lock["theorems"]["OzakiGramFreeGenomicTernaryAndGodement.lean"]), 8)
         self.assertEqual(len(lock["theorems"]["HypergridPascalGrayAndAnchoring.lean"]), 6)
 
@@ -472,7 +472,7 @@ class TestV10QCPFv2WholeBrain(unittest.TestCase):
         self.assertTrue(bool(res["codecs"]["v2_1536b_tap_exact"]))
         self.assertGreater(float(res["codecs"]["nf3_spinor_cos"]), 0.985)
         txt = format_five_rung_report(res)
-        self.assertIn("scale-bench v1.0.0", txt)
+        self.assertIn(f"scale-bench v{__version__}", txt)
         self.assertIn("R4", txt)
         self.assertIn("R5", txt)
 

@@ -53,7 +53,7 @@ class TestMoteFoundationInvariants(unittest.TestCase):
         self.assertEqual(lock["package"], "MoteInvariants")
         self.assertEqual(lock["lean_version"], "4.14.0")
         self.assertFalse(lock["mathlib"])
-        self.assertEqual(len(lock["files"]), 6)
+        self.assertEqual(len(lock["files"]), 8)
 
         lake_bin = shutil.which("lake")
         if lake_bin is None:
@@ -86,7 +86,7 @@ class TestMoteFoundationInvariants(unittest.TestCase):
             for thm in lock["theorems"][filename]:
                 self.assertIn(f"theorem {thm}", text)
                 total_theorems += 1
-        self.assertEqual(total_theorems, 52)
+        self.assertEqual(total_theorems, 64)
 
     def test_02_c6320p_dual_imc_and_flat_mcdram_rules(self) -> None:
         for invalid in (0, 3, 5, 7):

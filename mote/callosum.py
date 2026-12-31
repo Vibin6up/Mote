@@ -9,7 +9,7 @@ import struct
 import threading
 import zlib
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 import torch
 from torch import Tensor
@@ -784,3 +784,299 @@ def sparse_zero_bias_linear(
     if active.numel() == 0:
         return torch.zeros((int(w.shape[0]), *x.shape[1:]), dtype=out_dtype, device=w.device)
     return w[:, active] @ x[active]
+
+
+# ---------------------------------------------------------------------------
+# QCPF v2.1.0 Modules 25-26: Bilateral S^4 Callosum, MinCyc S^4 & Delta_5 84-Node Cubature
+# ---------------------------------------------------------------------------
+
+CLAUSTRUM_GNW_AREA_ID: int = 43
+SIMPLEX_DELTA5_CUBATURE_NODE_COUNT: int = 84  # 1 + 6 + 21 + 56 = 84 <= 3 * 32 warps
+
+_DELTA5_NODE_CACHE: Dict[Tuple[str, Optional[int], torch.dtype, bool], Tuple[Tensor, Tensor]] = {}
+
+
+def quaternionic_hopf_s4_bilateral_readout(
+    psi_left_4: Tensor,
+    psi_right_4: Tensor,
+    *,
+    eps: float = 1e-12,
+) -> Tensor:
+    """Zero-SFU bilateral Quaternionic Hopf `S^3_L x S^3_R -> S^4` callosal readout.
+
+    Maps `(psi_L, psi_R) -> (2 * qMul(qConj(psi_L), psi_R) / denom, (||psi_L||^2 - ||psi_R||^2) / denom)`
+    on unit `S^4` (`(..., 5)`), pinning vacuum (`denom <= eps`) to north pole `(0, 0, 0, 0, 1)`.
+    Common-mode left-`SU(2)` invariant while retaining relative `Z_2` spinor sign (`-psi_R -> (-v4, x5)`).
+    """
+    if psi_left_4.dim() < 1 or int(psi_left_4.shape[-1]) != 4:
+        raise ValueError(f"Expected psi_left_4 trailing dim == 4, got {tuple(psi_left_4.shape)}.")
+    if psi_right_4.dim() < 1 or int(psi_right_4.shape[-1]) != 4:
+        raise ValueError(f"Expected psi_right_4 trailing dim == 4, got {tuple(psi_right_4.shape)}.")
+    pl = psi_left_4.detach()
+    pr = psi_right_4.detach().to(device=pl.device)
+    out_dtype = torch.promote_types(pl.dtype, pr.dtype)
+    if out_dtype not in (torch.float32, torch.float64):
+        out_dtype = torch.float32
+    pl_w = pl.to(torch.float64)
+    pr_w = pr.to(torch.float64)
+    if (pl_w.numel() > 0 and not bool(torch.isfinite(pl_w).all().item())) or (
+        pr_w.numel() > 0 and not bool(torch.isfinite(pr_w).all().item())
+    ):
+        raise ValueError("Non-finite NaN/Inf spinors in quaternionic_hopf_s4_bilateral_readout.")
+    phi_l = (pl_w * pl_w).sum(dim=-1, keepdim=True)
+    phi_r = (pr_w * pr_w).sum(dim=-1, keepdim=True)
+    denom = phi_l + phi_r
+    safe_d = torch.where(denom > float(eps), denom, torch.ones_like(denom))
+    v4 = 2.0 * _qmul_cd(_qconj_cd(pl_w), pr_w) / safe_d
+    x5 = (phi_l - phi_r) / safe_d
+    pt = torch.cat((v4, x5), dim=-1)
+    pole = torch.zeros_like(pt)
+    pole[..., 4] = 1.0
+    out = torch.where(denom > float(eps), pt, pole)
+    return out.to(dtype=out_dtype)
+
+
+def heisenberg_bilateral_order_commutator(
+    seq_a_4: Tensor,
+    seq_b_4: Tensor,
+    *,
+    odd_level_m: int = 0,
+) -> Dict[str, object]:
+    """Measure non-Abelian callosal order sensitivity `[A, B]` & odd-torsion `mod 12 / mod 120` non-split."""
+    if seq_a_4.dim() < 1 or int(seq_a_4.shape[-1]) != 4 or seq_b_4.dim() < 1 or int(seq_b_4.shape[-1]) != 4:
+        raise ValueError("Expected trailing dim == 4 quaternions for seq_a_4 and seq_b_4.")
+    a = seq_a_4.detach().to(torch.float64)
+    b = seq_b_4.detach().to(device=a.device, dtype=torch.float64)
+    comm = _qmul_cd(a, b) - _qmul_cd(b, a)
+    odd_val = 2 * int(odd_level_m) + 1
+    mod12 = odd_val % 12
+    mod120 = odd_val % 120
+    return {
+        "commutator": comm,
+        "commutator_norm_max": float(comm.norm(dim=-1).max().item()) if comm.numel() > 0 else 0.0,
+        "odd_value": odd_val,
+        "mod12_residue": mod12,
+        "mod120_residue": mod120,
+        "non_split_mod12": mod12 != 0,
+        "non_split_mod120": mod120 != 0,
+    }
+
+
+def real_branch_transport_consolidate(
+    psi_left_4: Tensor,
+    psi_right_4: Tensor,
+    *,
+    link_u_lr_4: Optional[Tensor] = None,
+    weight_right: float = 0.5,
+) -> Dict[str, object]:
+    """`Real-Branch` transport-before-averaging bilateral consolidation (zero naive gauge shear).
+
+    Parallel-transports `psi_right_4` through unit link rotor `link_u_lr_4` into `H_L`'s frame
+    *before* convex averaging `(1 - w) * psi_L + w * (U_{LR} * psi_R)`.
+    """
+    if psi_left_4.dim() < 1 or int(psi_left_4.shape[-1]) != 4 or psi_right_4.dim() < 1 or int(psi_right_4.shape[-1]) != 4:
+        raise ValueError("Expected trailing dim == 4 spinors for psi_left_4 and psi_right_4.")
+    w = float(weight_right)
+    if not math.isfinite(w) or not (0.0 <= w <= 1.0):
+        raise ValueError(f"weight_right must lie in [0, 1], got {weight_right}.")
+    pl = psi_left_4.detach().to(torch.float64)
+    pr = psi_right_4.detach().to(device=pl.device, dtype=torch.float64)
+    if link_u_lr_4 is None:
+        u = torch.zeros_like(pr)
+        u[..., 0] = 1.0
+    else:
+        u_raw = link_u_lr_4.detach().to(device=pl.device, dtype=torch.float64)
+        if int(u_raw.shape[-1]) != 4:
+            raise ValueError(f"Expected link_u_lr_4 trailing dim == 4, got {tuple(u_raw.shape)}.")
+        unrm = u_raw.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        u = u_raw / unrm
+    pr_trans = _qmul_cd(u, pr)
+    consolidated = (1.0 - w) * pl + w * pr_trans
+    trans_def = float((pl - pr_trans).norm(dim=-1).max().item()) if pl.numel() > 0 else 0.0
+    naive_def = float((pl - pr).norm(dim=-1).max().item()) if pl.numel() > 0 else 0.0
+    out_dtype = psi_left_4.dtype if psi_left_4.dtype in (torch.float32, torch.float64) else torch.float32
+    return {
+        "consolidated": consolidated.to(out_dtype),
+        "transported_psi_right": pr_trans.to(out_dtype),
+        "transported_defect": trans_def,
+        "naive_untransported_defect": naive_def,
+    }
+
+
+def poincare_mincyc_s4_loop(
+    u_ball_3: Tensor,
+    loop_phase_t: Tensor | float,
+    *,
+    radius_m: float = 1.0,
+    pin_exterior_to_pole: bool = True,
+) -> Tensor:
+    """Zero-SFU rational Poincaré-ball `MinCyc S^4` loop map with single-pole vacuum pin.
+
+    Maps `(u in B^3(m), t in R) -> S^4 subset R^5` with zero `sqrt`/`sin`/`cos` SFUs.
+    Every boundary or saturated state (`||u|| == m`, or `||u|| >= m` when `pin_exterior_to_pole=True`)
+    collapses across ALL loop phases `t` to the single north pole `(0, 0, 0, 0, 1)`, preventing
+    factor-of-2 Bott doubling into `Claustrum_GNW`.
+    """
+    if u_ball_3.dim() < 1 or int(u_ball_3.shape[-1]) != 3:
+        raise ValueError(f"Expected u_ball_3 trailing dim == 3, got {tuple(u_ball_3.shape)}.")
+    m = float(radius_m)
+    if not math.isfinite(m) or m <= 0.0:
+        raise ValueError(f"radius_m must be finite and strictly positive, got {radius_m}.")
+    out_dtype = u_ball_3.dtype if u_ball_3.dtype in (torch.float32, torch.float64) else torch.float32
+    u = u_ball_3.detach().to(torch.float64)
+    t = torch.as_tensor(loop_phase_t, dtype=torch.float64, device=u.device)
+    if (u.numel() > 0 and not bool(torch.isfinite(u).all().item())) or (
+        t.numel() > 0 and not bool(torch.isfinite(t).all().item())
+    ):
+        raise ValueError("Non-finite NaN/Inf input in poincare_mincyc_s4_loop.")
+    if t.dim() < u.dim():
+        t = t.unsqueeze(-1)
+    u2 = (u * u).sum(dim=-1, keepdim=True)
+    m2 = m * m
+    if pin_exterior_to_pole:
+        is_bdry = u2 >= m2
+        a = torch.where(is_bdry, torch.zeros_like(u2), m2 - u2)
+        b = torch.where(is_bdry, torch.full_like(u2, 2.0 * m2), m2 + u2)
+    else:
+        a = m2 - u2
+        b = m2 + u2
+    t2 = t * t
+    denom = (b * b) * (1.0 + t2)
+    safe_d = torch.where(denom.abs() > 1e-30, denom, torch.ones_like(denom))
+    x0 = (2.0 * t * a * b) / safe_d
+    x123 = (4.0 * t2 * m * a * u) / safe_d
+    x4 = (b * b + t2 * (b * b - 2.0 * a * a)) / safe_d
+    out = torch.cat((x0, x123, x4), dim=-1)
+    pole = torch.zeros_like(out)
+    pole[..., 4] = 1.0
+    out = torch.where(denom.abs() > 1e-30, out, pole)
+    return out.to(out_dtype)
+
+
+def augmentation_ideal_vacuum_guard(
+    workspace_signal: Tensor,
+    *,
+    dim: int = -1,
+    vacuum_ref: Optional[Tensor] = None,
+) -> Tensor:
+    """`A-Positive` augmentation-ideal projector (`P_aug = I - e`) annihilating DC vacuum idle states."""
+    x = workspace_signal.detach()
+    if vacuum_ref is not None:
+        x = x - vacuum_ref.detach().to(device=x.device, dtype=x.dtype)
+    if x.numel() == 0:
+        return x
+    return x - x.mean(dim=dim, keepdim=True)
+
+
+def simplex_delta5_84_nodes_and_weights(
+    *,
+    device: torch.device | str = "cpu",
+    dtype: torch.dtype = torch.float64,
+    pad_to_3warps: bool = False,
+) -> Tuple[Tensor, Tensor]:
+    """Generate the exact 84-node (`1+6+21+56 <= 3x32`) degree-7 `Delta_5` 5-simplex cubature rule."""
+    dev = torch.device(device)
+    ck = (dev.type, dev.index, dtype, bool(pad_to_3warps))
+    cached = _DELTA5_NODE_CACHE.get(ck)
+    if cached is not None:
+        return cached
+    c_map = {0: -220.0, 1: 66.0, 2: -12.0, 3: 1.0}
+    denom_norm = 64.0 * math.factorial(12) / math.factorial(5)  # 64 * 12! / 5!
+    nodes_list = []
+    weights_list = []
+
+    def _gen_comp(rem: int, depth: int, cur: list[int], d_ord: int) -> None:
+        if depth == 5:
+            ks = cur + [rem]
+            side = float(2 * d_ord + 6)
+            nodes_list.append([float(2 * k + 1) / side for k in ks])
+            weights_list.append(c_map[d_ord] * (side ** 7) / denom_norm)
+            return
+        for k in range(rem + 1):
+            _gen_comp(rem - k, depth + 1, cur + [k], d_ord)
+
+    for d_ord in range(4):
+        _gen_comp(d_ord, 0, [], d_ord)
+    assert len(nodes_list) == SIMPLEX_DELTA5_CUBATURE_NODE_COUNT
+    if pad_to_3warps:
+        pad_n = 96 - len(nodes_list)
+        nodes_list.extend([[1.0 / 6.0] * 6] * pad_n)
+        weights_list.extend([0.0] * pad_n)
+    nodes_t = torch.tensor(nodes_list, dtype=dtype, device=dev)
+    weights_t = torch.tensor(weights_list, dtype=dtype, device=dev)
+    _DELTA5_NODE_CACHE[ck] = (nodes_t, weights_t)
+    return nodes_t, weights_t
+
+
+def integrate_simplex_delta5_degree7(
+    fn_or_node_values: Callable[[Tensor], Tensor] | Tensor,
+    *,
+    device: torch.device | str = "cpu",
+    dtype: torch.dtype = torch.float64,
+) -> Tensor:
+    """Evaluate exact degree-7 `Delta_5` simplex expectation via the 84-node 3-warp cubature rule."""
+    nodes, weights = simplex_delta5_84_nodes_and_weights(device=device, dtype=dtype, pad_to_3warps=False)
+    if callable(fn_or_node_values):
+        vals = fn_or_node_values(nodes)
+    else:
+        vals = fn_or_node_values.detach().to(device=nodes.device, dtype=dtype)
+        if int(vals.shape[0]) != SIMPLEX_DELTA5_CUBATURE_NODE_COUNT:
+            raise ValueError(
+                f"Expected leading dim {SIMPLEX_DELTA5_CUBATURE_NODE_COUNT}, got {tuple(vals.shape)}."
+            )
+    if vals.dim() == 1:
+        return (weights * vals).sum()
+    w_view = weights.view(SIMPLEX_DELTA5_CUBATURE_NODE_COUNT, *([1] * (vals.dim() - 1)))
+    return (w_view * vals).sum(dim=0)
+
+
+def claustrum_gnw_s4_cubature_consolidate(
+    psi_left_4: Tensor,
+    psi_right_4: Tensor,
+    *,
+    u_ball_3: Optional[Tensor] = None,
+    loop_phase_t: float = 1.0,
+    link_u_lr_4: Optional[Tensor] = None,
+    weight_right: float = 0.5,
+) -> Dict[str, object]:
+    """End-to-end `Claustrum_GNW` (`area_id=43`) bilateral `S^4` & 84-node `Delta_5` consolidation."""
+    if psi_left_4.numel() == 0 or psi_right_4.numel() == 0:
+        raise ValueError("psi_left_4 and psi_right_4 must be non-empty.")
+    hopf_s4 = quaternionic_hopf_s4_bilateral_readout(psi_left_4, psi_right_4)
+    rb = real_branch_transport_consolidate(
+        psi_left_4, psi_right_4, link_u_lr_4=link_u_lr_4, weight_right=weight_right
+    )
+    cons_4 = rb["consolidated"]
+    # Derive 3D Poincare-ball vector from transported imaginary triad if not provided explicitly
+    if u_ball_3 is None:
+        cons_d = cons_4.to(torch.float64)
+        nrm = cons_d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        u_in = (cons_d[..., 1:4] / (1.0 + nrm)).to(cons_4.dtype)
+    else:
+        u_in = u_ball_3
+    mincyc_s4 = poincare_mincyc_s4_loop(u_in, loop_phase_t)
+    # Center the 6-channel workspace vector (4D consolidated + 2D S^4 boundary/loop channels)
+    # through the A-Positive augmentation-ideal vacuum guard before 84-node Delta_5 cubature.
+    c_flat = cons_4.reshape(-1, 4).mean(dim=0).to(torch.float64)
+    h_flat = hopf_s4.reshape(-1, 5).mean(dim=0).to(torch.float64)
+    m_flat = mincyc_s4.reshape(-1, 5).mean(dim=0).to(torch.float64)
+    coalition_6 = torch.cat((c_flat, h_flat[4:5], m_flat[4:5]), dim=0)
+    guarded_6 = augmentation_ideal_vacuum_guard(coalition_6)
+    # Evaluate 84-node exact degree-7 expectation of weighted linear-quadratic coalition energy
+    g_d = guarded_6.to(torch.float64)
+    cub_val = integrate_simplex_delta5_degree7(
+        lambda x_n: (x_n @ g_d) + 0.5 * ((x_n @ g_d) ** 2),
+        device=g_d.device,
+        dtype=torch.float64,
+    )
+    return {
+        "area_id": CLAUSTRUM_GNW_AREA_ID,
+        "hopf_s4": hopf_s4,
+        "mincyc_s4": mincyc_s4,
+        "consolidated_4": cons_4,
+        "guarded_coalition_6": guarded_6,
+        "cubature_node_count": SIMPLEX_DELTA5_CUBATURE_NODE_COUNT,
+        "cubature_energy": float(cub_val.item()),
+        "transported_defect": rb["transported_defect"],
+        "naive_untransported_defect": rb["naive_untransported_defect"],
+    }

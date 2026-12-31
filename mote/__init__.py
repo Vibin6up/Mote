@@ -11,16 +11,22 @@ from mote.bilateral import (
     transverse_steering_cmi_bits,
 )
 from mote.callosum import (
+    CLAUSTRUM_GNW_AREA_ID,
     FIRST_256_PRIMES,
     ICOSA_2I_PLANCHEREL_SUM,
     OCTAHEDRAL_2O_CODEBOOK_48,
     PYTHAGOREAN_COMMA_DEN,
     PYTHAGOREAN_COMMA_GAP,
     PYTHAGOREAN_COMMA_NUM,
+    SIMPLEX_DELTA5_CUBATURE_NODE_COUNT,
     FanoCallosalFrameSync,
+    augmentation_ideal_vacuum_guard,
+    claustrum_gnw_s4_cubature_consolidate,
     godement_su2_interchange_step,
+    heisenberg_bilateral_order_commutator,
     hopf_project_s2,
     icosahedral_2i_galois_twin_sweep,
+    integrate_simplex_delta5_degree7,
     log_prime_carrier_bank,
     oct8_spin8_triality_check,
     octahedral_2o_zero_mul_apply,
@@ -30,8 +36,12 @@ from mote.callosum import (
     octonion_cross7,
     octonion_mul,
     pack_sparse_maybe_spinors,
+    poincare_mincyc_s4_loop,
     pythagorean_comma_lock_metric,
+    quaternionic_hopf_s4_bilateral_readout,
     raychaudhuri_vorticity_rate,
+    real_branch_transport_consolidate,
+    simplex_delta5_84_nodes_and_weights,
     sparse_zero_bias_linear,
     sym3_character_trace,
     sym3_spin32_readout,
@@ -85,12 +95,20 @@ from mote.growth import (
     pascal_lax_gray_unfuse,
 )
 from mote.nf4 import (
+    INT32_L1_SAFE_MAX_TERNARY_MACS,
+    INT32_MAX_SIGNED,
     NF3_LUT8_LIST,
+    NF3_MIDPOINTS_7,
+    NF4_MIDPOINTS_15,
     affine_shift_stretch_commutator,
     bf16_philox_stochastic_round,
     bf16_stochastic_add_,
+    check_16384_mac_int32_l1_guard,
     genomic_w_dna_prior,
+    half_address_xor_parity_recover,
     nf3_lut8_tensor,
+    nf4_lut16_tensor,
+    offset_balanced_unsigned_ternary_mac,
     pack_base3_6tap_10bit,
     pack_spinors_nf3_384b,
     philox_2x32_uniform,
@@ -99,9 +117,17 @@ from mote.nf4 import (
     unpack_spinors_nf3_384b,
 )
 from mote.pkm_router import (
+    CLIFFORD_GRADE_PHASE_BUCKETS,
+    FERMAT_PRIME_65537,
+    Fermat65537CSRJetRing,
     Hypergrid2DAnchorSkeleton,
     Hypergrid3DPairwiseAnchorRouter,
+    build_packed_modular_right_inverse_certificate,
+    clifford_24bucket_grade_phase_sandwich,
     compute_astra_future_obligation_debt,
+    fermat_65537_reduce,
+    koszul_quat_jacobi_defect,
+    verify_packed_modular_right_inverse_certificate,
 )
 from mote.scale_bench import (
     ScaleRungReport,
@@ -109,7 +135,10 @@ from mote.scale_bench import (
     run_five_rung_scale_benchmark,
 )
 from mote.zpd_dag import (
+    ZPDFeedbackRankError,
     ZPDUnanchoredComponentError,
+    compute_feedback_termination_rank,
+    validate_feedback_safe_weighted_rank,
     validate_source_positive_dag_anchoring,
 )
 from mote.witness_jspace import (
@@ -168,6 +197,7 @@ from mote.column_spec import (
     MICROCIRCUIT_ARCHETYPES,
     MOTE_ACTIVE_BYTES,
     MOTE_QUIESCENT_BYTES,
+    MOTE_SUBSTRATE_VERSION,
     MOTE_V2_ACTIVE_BYTES,
     MOTE_V2_K_ACTIVE_MAX,
     MOTE_V2_QUIESCENT_BYTES,
@@ -233,6 +263,8 @@ from mote.cortical_plasticity import (
     LocalPredictiveCodingDictionary,
     NaturalityPrismCategorizer,
     PostMitosisPKMSpecializer,
+    StartFrozenRegulatedAdapterGuard,
+    apply_regulated_adapter_counterterm,
     bf16_self_correcting_inv_sqrt,
     compute_signal_shift_stretch,
     marchenko_pastur_noise_edge,
@@ -260,6 +292,7 @@ from mote.slab_pager import (
     MOTES_PER_COLD_EXTENT,
     MOTES_PER_COLD_EXTENT_V2,
     MOTES_PER_COLD_EXTENT_V3,
+    WIT_PRODUCT_MAX_SLICE,
     MultiTierSlabPager,
     decode_cold_extent_ref,
     detect_host_simd_isa,
@@ -275,6 +308,7 @@ from mote.slab_pager import (
     unpack_mote_batch_from_1536b_v2,
     unpack_mote_batch_from_2560b,
     unpack_mote_batch_from_4096b_v2,
+    wit_product_streaming_verify_fold,
 )
 from mote.live_devices import (
     DeviceProbeReport,
@@ -327,7 +361,7 @@ from mote.topology import (
     WorkstationNodeSpec,
 )
 
-__version__ = "1.0.0"
+__version__ = MOTE_SUBSTRATE_VERSION
 
 __all__ = [
     "__version__",
@@ -605,4 +639,39 @@ __all__ = [
     "unpack_sparse_maybe_spinors",
     "unpack_spinors_nf3_384b",
     "validate_source_positive_dag_anchoring",
+    # v1.1.0 / QCPF v2.1.0 Whole-Brain Substrate 1.1 (I8 / CQTS Pre-Launch Booster)
+    "CLAUSTRUM_GNW_AREA_ID",
+    "CLIFFORD_GRADE_PHASE_BUCKETS",
+    "FERMAT_PRIME_65537",
+    "Fermat65537CSRJetRing",
+    "INT32_L1_SAFE_MAX_TERNARY_MACS",
+    "INT32_MAX_SIGNED",
+    "MOTE_SUBSTRATE_VERSION",
+    "NF3_MIDPOINTS_7",
+    "NF4_MIDPOINTS_15",
+    "SIMPLEX_DELTA5_CUBATURE_NODE_COUNT",
+    "StartFrozenRegulatedAdapterGuard",
+    "WIT_PRODUCT_MAX_SLICE",
+    "ZPDFeedbackRankError",
+    "apply_regulated_adapter_counterterm",
+    "augmentation_ideal_vacuum_guard",
+    "build_packed_modular_right_inverse_certificate",
+    "check_16384_mac_int32_l1_guard",
+    "claustrum_gnw_s4_cubature_consolidate",
+    "clifford_24bucket_grade_phase_sandwich",
+    "compute_feedback_termination_rank",
+    "fermat_65537_reduce",
+    "half_address_xor_parity_recover",
+    "heisenberg_bilateral_order_commutator",
+    "integrate_simplex_delta5_degree7",
+    "koszul_quat_jacobi_defect",
+    "nf4_lut16_tensor",
+    "offset_balanced_unsigned_ternary_mac",
+    "poincare_mincyc_s4_loop",
+    "quaternionic_hopf_s4_bilateral_readout",
+    "real_branch_transport_consolidate",
+    "simplex_delta5_84_nodes_and_weights",
+    "validate_feedback_safe_weighted_rank",
+    "verify_packed_modular_right_inverse_certificate",
+    "wit_product_streaming_verify_fold",
 ]

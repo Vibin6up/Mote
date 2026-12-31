@@ -10,6 +10,8 @@ from typing import Optional, Tuple
 
 import torch
 
+MOTE_SUBSTRATE_VERSION: str = "1.1.0"
+
 # GA102 (RTX 3090 SM_86) hardware L2 limits (verified live on silicon):
 # Total L2 = 6.000 MiB (16 ways x 393,216 B); MaxPersistingL2CacheSize = 4.125 MiB (11 ways).
 GA102_L2_WAY_BYTES: int = 393_216

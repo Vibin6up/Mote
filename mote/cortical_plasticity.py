@@ -726,3 +726,113 @@ class CorticalPredictiveDictionarySuite:
 
     def step_vocal_sidetone(self, cmd12_and_env24: Tensor, **kwargs: float) -> Dict[str, float | bool]:
         return self.diva_sidetone_dict.learn_local(cmd12_and_env24, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# QCPF v2.1.0 Module 25 (I8): Start-Frozen Regulated-Adapter Parity Guard
+# ---------------------------------------------------------------------------
+
+
+def apply_regulated_adapter_counterterm(
+    plastic_delta: Tensor,
+    anchor_counterterm: Tensor,
+    *,
+    eta: float = 1e-4,
+) -> Dict[str, object]:
+    """Pass active plastic cores & anchor counterterms through identical transport `T_eta`.
+
+    Eliminates unregulated `-C` phantom unlearning at warm/quiescent boundaries:
+      `((c / eta + a) * T_eta - (c / eta) * T_eta) == a * T_eta`,
+    whereas dropping `T_eta` on the counterterm leaves a phantom drift `-c`.
+    """
+    eta_f = float(eta)
+    if not math.isfinite(eta_f) or eta_f <= 0.0:
+        raise ValueError(f"Regulator eta must be finite and strictly positive, got {eta}.")
+    a_f = plastic_delta.detach().to(torch.float64)
+    c_f = anchor_counterterm.detach().to(device=a_f.device, dtype=torch.float64)
+    if tuple(a_f.shape) != tuple(c_f.shape):
+        raise ValueError(f"plastic_delta shape {tuple(a_f.shape)} != anchor_counterterm shape {tuple(c_f.shape)}.")
+    if not bool(torch.isfinite(a_f).all().item()) or not bool(torch.isfinite(c_f).all().item()):
+        raise ValueError("Non-finite NaN/Inf values in apply_regulated_adapter_counterterm.")
+
+    t_eta = 1.0 / (1.0 + eta_f)
+    # Explicit dual-branch regulated cancellation verification in float64 (zero phantom -C drift).
+    active_branch = (c_f + eta_f * a_f) * t_eta
+    counter_branch = c_f * t_eta
+    dual_res = (active_branch - counter_branch) / eta_f
+    regulated_delta = (a_f * t_eta).to(dtype=plastic_delta.dtype)
+    # Unregulated counterterm mismatch would inject phantom bias `eta * (a - c) / eta - a = -c`.
+    unregulated_err = float((dual_res - (a_f * t_eta)).abs().max().item()) if a_f.numel() > 0 else 0.0
+    phantom_prevented = float((c_f * t_eta).norm().item()) if c_f.numel() > 0 else 0.0
+    zero_ok = bool(regulated_delta.abs().max().item() == 0.0) if (a_f.numel() > 0 and float(a_f.abs().max().item()) == 0.0) else True
+    return {
+        "regulated_delta": regulated_delta,
+        "regulator_eta": eta_f,
+        "transport_gain": t_eta,
+        "cancellation_err": unregulated_err,
+        "phantom_drift_prevented_norm": phantom_prevented,
+        "zero_unlearning_at_zero_delta": zero_ok,
+    }
+
+
+class StartFrozenRegulatedAdapterGuard:
+    """Warm/quiescent boundary guard enforcing identical `T_eta` transport on anchors & adapters."""
+
+    def __init__(self, *, default_eta: float = 1e-4) -> None:
+        eta_f = float(default_eta)
+        if not math.isfinite(eta_f) or eta_f <= 0.0:
+            raise ValueError(f"default_eta must be finite and strictly positive, got {default_eta}.")
+        self.default_eta = eta_f
+        self._anchors: Dict[int, Tensor] = {}
+
+    def snapshot_quiescent_anchor(self, col_id: int, anchor_weights: Tensor) -> None:
+        w = anchor_weights.detach().clone()
+        if w.is_floating_point() and not bool(torch.isfinite(w).all().item()):
+            raise ValueError("Cannot snapshot non-finite quiescent anchor weights.")
+        self._anchors[int(col_id)] = w
+
+    def has_anchor(self, col_id: int) -> bool:
+        return int(col_id) in self._anchors
+
+    def consolidate_regulated_boundary(
+        self,
+        col_id: int,
+        active_weights: Tensor,
+        *,
+        eta_plastic: Optional[float] = None,
+        eta_counterterm: Optional[float] = None,
+    ) -> Dict[str, object]:
+        """Consolidate `active_weights` against frozen anchor with strict `T_eta` parity.
+
+        Raises `ValueError` if `eta_counterterm` differs from `eta_plastic` (blocking `-C`
+        unregulated replay/anchor phantom unlearning).
+        """
+        cid = int(col_id)
+        if cid not in self._anchors:
+            raise KeyError(f"No frozen quiescent anchor registered for col_id={cid}.")
+        eta_p = self.default_eta if eta_plastic is None else float(eta_plastic)
+        eta_c = eta_p if eta_counterterm is None else float(eta_counterterm)
+        if not math.isfinite(eta_p) or eta_p <= 0.0 or not math.isfinite(eta_c) or eta_c <= 0.0:
+            raise ValueError("eta_plastic and eta_counterterm must be finite and strictly positive.")
+        if eta_c != eta_p:
+            raise ValueError(
+                f"Start-Frozen regulator mismatch: eta_plastic={eta_p} != eta_counterterm={eta_c} "
+                "(would inject unregulated -C phantom unlearning)."
+            )
+        anchor = self._anchors[cid].to(device=active_weights.device, dtype=active_weights.dtype)
+        if tuple(active_weights.shape) != tuple(anchor.shape):
+            raise ValueError(
+                f"Active weights shape {tuple(active_weights.shape)} != anchor shape {tuple(anchor.shape)}."
+            )
+        delta = active_weights.detach() - anchor
+        res = apply_regulated_adapter_counterterm(delta, anchor, eta=eta_p)
+        consolidated = anchor + res["regulated_delta"]  # type: ignore[operator]
+        return {
+            "consolidated_weights": consolidated,
+            "delta_norm_in": float(delta.float().norm().item()) if delta.numel() > 0 else 0.0,
+            "delta_norm_out": float(res["regulated_delta"].float().norm().item()) if delta.numel() > 0 else 0.0,  # type: ignore[union-attr]
+            "regulator_eta": eta_p,
+            "cancellation_err": res["cancellation_err"],
+            "phantom_drift_prevented_norm": res["phantom_drift_prevented_norm"],
+            "zero_unlearning_at_zero_delta": res["zero_unlearning_at_zero_delta"],
+        }

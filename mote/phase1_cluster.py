@@ -28,6 +28,7 @@ from mote.callosum import (
     CallosumSnapshot,
     EpistemicQuestion,
     FanoCallosalFrameSync,
+    claustrum_gnw_s4_cubature_consolidate,
     pack_sparse_maybe_spinors,
     unpack_sparse_maybe_spinors,
 )
@@ -326,6 +327,22 @@ class RightHemisphereCompanionService:
                 return unpack_sparse_maybe_spinors(blob, device=device)
         return None
 
+    def consolidate_claustrum_gnw_s4(
+        self,
+        psi_left_4: Tensor,
+        *,
+        u_ball_3: Optional[Tensor] = None,
+        loop_phase_t: float = 1.0,
+        link_u_lr_4: Optional[Tensor] = None,
+    ) -> Dict[str, object]:
+        """Consolidate `H_L` chord with `H_R`'s live `Claustrum_GNW` (`area_id=43`) state on `S^4`."""
+        hr_4 = self._latest_hr_16[:4].to(device=psi_left_4.device, dtype=psi_left_4.dtype)
+        if psi_left_4.dim() > 1:
+            hr_4 = hr_4.unsqueeze(0).expand_as(psi_left_4)
+        return claustrum_gnw_s4_cubature_consolidate(
+            psi_left_4, hr_4, u_ball_3=u_ball_3, loop_phase_t=loop_phase_t, link_u_lr_4=link_u_lr_4
+        )
+
     def stop(self) -> None:
         self._stop_evt.set()
         self.fabric.close()
@@ -540,6 +557,29 @@ class Phase1BilateralClusterRunner:
         pkt = pack_sparse_maybe_spinors(spinors_nx4, active_eps=active_eps, use_bf16=use_bf16)
         q = self.replicate_quiescent_slab_ch1(pkt, col_id=col_id)
         return q, len(pkt)
+
+    def consolidate_claustrum_gnw_s4(
+        self,
+        psi_left_4: Tensor,
+        *,
+        psi_right_4: Optional[Tensor] = None,
+        u_ball_3: Optional[Tensor] = None,
+        loop_phase_t: float = 1.0,
+        link_u_lr_4: Optional[Tensor] = None,
+    ) -> Dict[str, object]:
+        """Run bilateral `S^4` + `MinCyc S^4` + 84-node `Delta_5` `Claustrum_GNW` consolidation."""
+        if psi_right_4 is None:
+            if self.last_remote_hr_16 is not None:
+                pr = self.last_remote_hr_16[:4].to(device=psi_left_4.device, dtype=psi_left_4.dtype)
+                if psi_left_4.dim() > 1:
+                    pr = pr.unsqueeze(0).expand_as(psi_left_4)
+            else:
+                pr = psi_left_4
+        else:
+            pr = psi_right_4
+        return claustrum_gnw_s4_cubature_consolidate(
+            psi_left_4, pr, u_ball_3=u_ball_3, loop_phase_t=loop_phase_t, link_u_lr_4=link_u_lr_4
+        )
 
     def close(self) -> None:
         if self.connected:

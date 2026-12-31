@@ -25,6 +25,7 @@ from mote.column_engine import SparseMoteColumnPool
 from mote.column_spec import (
     HUMAN_CEREBELLUM_NEURONS,
     HUMAN_WHOLE_BRAIN_86_11B_NEURONS,
+    MOTE_SUBSTRATE_VERSION,
     MOTE_V2_K_ACTIVE_MAX,
     PHASE1_TARGET_BRAIN_NEURONS,
     TILE_FORMAT_V2_FULL_NF4_86B,
@@ -151,8 +152,10 @@ def _bench_k512_step(device: torch.device, *, steps_inner: int = 8, n_iters: int
         pool.control_plane.close()
 
 
-def _bench_codecs(batch_motes: int = 64) -> Dict[str, object]:
+def _bench_codecs(batch_motes: int = 64, *, device: torch.device | str = "cpu") -> Dict[str, object]:
     """Measure live pack/unpack throughput & precision across v2 1,536 B, v3 768 B & 6-bit cb."""
+    dev = torch.device(device)
+    use_cuda = dev.type == "cuda" and torch.cuda.is_available()
     gen = torch.Generator().manual_seed(20261231)
     b = int(batch_motes)
     psi = torch.randn((b, 256, 4), generator=gen, dtype=torch.float32)
@@ -165,12 +168,29 @@ def _bench_codecs(batch_motes: int = 64) -> Dict[str, object]:
     arch = torch.zeros((b,), dtype=torch.uint8)
     gens = torch.zeros((b,), dtype=torch.int32)
 
-    # NF3 spinor cosine similarity
-    p_nf3, sc_nf3 = pack_spinors_nf3_384b(psi)
-    u_nf3 = unpack_spinors_nf3_384b(p_nf3, sc_nf3)
-    nf3_cos = float(torch.nn.functional.cosine_similarity(psi.reshape(-1, 4), u_nf3.reshape(-1, 4), dim=-1).mean().item())
+    # Device-native tensors for v3 Half-Address Split + 7-midpoint codec
+    psi_d = psi.to(dev)
+    taps_d = taps.to(dev)
+    scales_d = scales.to(dev)
+    wo_d = wo.to(dev)
+    om_d = om.to(dev)
+    area_d = area.to(dev)
+    arch_d = arch.to(dev)
+    gens_d = gens.to(dev)
 
-    # v2 1,536 B round-trip
+    # NF3 spinor cosine similarity (device-native)
+    p_nf3, sc_nf3 = pack_spinors_nf3_384b(psi_d)
+    u_nf3 = unpack_spinors_nf3_384b(p_nf3, sc_nf3)
+    nf3_cos = float(torch.nn.functional.cosine_similarity(psi_d.reshape(-1, 4), u_nf3.reshape(-1, 4), dim=-1).mean().item())
+
+    # v2 1,536 B round-trip (warm-up + timed)
+    _ = unpack_mote_batch_from_1536b_v2(
+        pack_mote_batch_to_1536b_v2(
+            psi_bx256x4=psi, scales_bx8_fp16=scales, w_out_scale_b_fp16=wo,
+            omega_bx256=om, area_id_b=area, archetype_b=arch, generation_b=gens,
+            nf4_taps_bx256_i32=taps,
+        )
+    )
     t0 = time.perf_counter()
     raw_v2 = pack_mote_batch_to_1536b_v2(
         psi_bx256x4=psi,
@@ -186,20 +206,62 @@ def _bench_codecs(batch_motes: int = 64) -> Dict[str, object]:
     dt_v2 = max(1e-9, time.perf_counter() - t0)
     v2_tap_exact = bool(torch.equal(unp_v2["nf4_taps_u32"], taps))
 
-    # v3 768 B round-trip
-    t1 = time.perf_counter()
-    raw_v3 = pack_mote_batch_to_768b_v3(
-        psi_bx256x4=psi,
-        area_id_b=area,
-        archetype_b=arch,
-        generation_b=gens,
-        w_out_scale_b_fp16=wo,
-        omega_bx256=om,
-        scales_bx8_fp16=scales,
-        nf4_taps_bx256_i32=taps,
+    # v3 768 B device-native round-trip (warm-up + synced timing)
+    _ = unpack_mote_batch_from_768b_v3(
+        pack_mote_batch_to_768b_v3(
+            psi_bx256x4=psi_d, area_id_b=area_d, archetype_b=arch_d,
+            generation_b=gens_d, w_out_scale_b_fp16=wo_d, omega_bx256=om_d,
+            scales_bx8_fp16=scales_d, nf4_taps_bx256_i32=taps_d,
+        )
     )
-    _ = unpack_mote_batch_from_768b_v3(raw_v3)
-    dt_v3 = max(1e-9, time.perf_counter() - t1)
+    if use_cuda:
+        torch.cuda.synchronize(dev)
+    t1 = time.perf_counter()
+    v3_iters = 8 if use_cuda else 2
+    for _ in range(v3_iters):
+        raw_v3 = pack_mote_batch_to_768b_v3(
+            psi_bx256x4=psi_d,
+            area_id_b=area_d,
+            archetype_b=arch_d,
+            generation_b=gens_d,
+            w_out_scale_b_fp16=wo_d,
+            omega_bx256=om_d,
+            scales_bx8_fp16=scales_d,
+            nf4_taps_bx256_i32=taps_d,
+        )
+        _ = unpack_mote_batch_from_768b_v3(raw_v3)
+    if use_cuda:
+        torch.cuda.synchronize(dev)
+    dt_v3 = max(1e-9, (time.perf_counter() - t1) / v3_iters)
+
+    # Full 2 MiB v3 slab (2,730 Motes) round-trip throughput
+    bs = MOTES_PER_COLD_EXTENT_V3
+    psi_s = torch.randn((bs, 256, 4), generator=gen, dtype=torch.float32)
+    psi_s = (psi_s / psi_s.norm(dim=-1, keepdim=True).clamp_min(1e-6) * math.sqrt(0.5)).to(dev)
+    taps_s = torch.randint(0, 0x1000000, (bs, 256), generator=gen, dtype=torch.int32).to(dev)
+    scales_s = torch.full((bs, 8), 0.25, dtype=torch.float16, device=dev)
+    wo_s = torch.ones((bs,), dtype=torch.float16, device=dev)
+    om_s = torch.linspace(0.6, 1.8, 256, device=dev).unsqueeze(0).expand(bs, 256).contiguous()
+    area_s = (torch.arange(bs, dtype=torch.int32, device=dev) % 64)
+    arch_s = torch.zeros((bs,), dtype=torch.uint8, device=dev)
+    gens_s = torch.zeros((bs,), dtype=torch.int32, device=dev)
+    _ = unpack_mote_batch_from_768b_v3(
+        pack_mote_batch_to_768b_v3(
+            psi_bx256x4=psi_s, area_id_b=area_s, archetype_b=arch_s, generation_b=gens_s,
+            w_out_scale_b_fp16=wo_s, omega_bx256=om_s, scales_bx8_fp16=scales_s, nf4_taps_bx256_i32=taps_s,
+        )
+    )
+    if use_cuda:
+        torch.cuda.synchronize(dev)
+    ts0 = time.perf_counter()
+    raw_v3_s = pack_mote_batch_to_768b_v3(
+        psi_bx256x4=psi_s, area_id_b=area_s, archetype_b=arch_s, generation_b=gens_s,
+        w_out_scale_b_fp16=wo_s, omega_bx256=om_s, scales_bx8_fp16=scales_s, nf4_taps_bx256_i32=taps_s,
+    )
+    _ = unpack_mote_batch_from_768b_v3(raw_v3_s)
+    if use_cuda:
+        torch.cuda.synchronize(dev)
+    dt_v3_slab = max(1e-9, time.perf_counter() - ts0)
 
     # 6-bit cerebellar pass
     cb = MarrAlbus4ClawCerebellum(n_cells=65_536, cerebellum_mode=CEREBELLUM_MODE_SPARSE_TERNARY_6BIT)
@@ -212,6 +274,8 @@ def _bench_codecs(batch_motes: int = 64) -> Dict[str, object]:
         "v2_1536b_tap_exact": v2_tap_exact,
         "v2_1536b_mb_s": round((raw_v2.numel() * 2) / dt_v2 / 1e6, 1),
         "v3_768b_mb_s": round((raw_v3.numel() * 2) / dt_v3 / 1e6, 1),
+        "v3_768b_slab_2mib_mb_s": round((raw_v3_s.numel() * 2) / dt_v3_slab / 1e6, 1),
+        "v3_codec_device": str(dev),
         "v2_motes_per_2mib": MOTES_PER_COLD_EXTENT_V2,
         "v3_motes_per_2mib": MOTES_PER_COLD_EXTENT_V3,
         "cb_6bit_bytes_per_cell": cb.bytes_per_cell,
@@ -363,7 +427,7 @@ def run_five_rung_scale_benchmark(
 
     dma = _bench_pinned_2mib_dma(dev, iters=dma_iters)
     step = _bench_k512_step(dev, n_iters=step_iters)
-    codecs = _bench_codecs(batch_motes=codec_batch_motes)
+    codecs = _bench_codecs(batch_motes=codec_batch_motes, device=dev)
     rungs = _compute_five_rungs(float(dma["h2d_gb_s"]))
 
     return {
@@ -392,13 +456,14 @@ def format_five_rung_report(result: Dict[str, object]) -> str:
     step = result["step_k512"]
     cod = result["codecs"]
     lines = [
-        f"[mote scale-bench v1.0.0] device={result['device']} "
+        f"[mote scale-bench v{MOTE_SUBSTRATE_VERSION}] device={result['device']} "
         f"RAM={ram['available_gib']:.1f}/{ram['total_gib']:.1f} GiB "
         f"VRAM={vram['free_gib']:.1f}/{vram['total_gib']:.1f} GiB",
         f"  DMA 2 MiB ({dma['backend']}): H2D={dma['h2d_gb_s']:.2f} GB/s D2H={dma['d2h_gb_s']:.2f} GB/s",
         f"  Step k=512 ({step['backend']}): {step['ms_per_tick']:.3f} ms/tick ({step['hz']:.1f} Hz, rc={step['launch_rc']})",
         f"  Codecs: NF3_cos={cod['nf3_spinor_cos']:.5f} v2_tap_exact={cod['v2_1536b_tap_exact']} "
-        f"v2={cod['v2_1536b_mb_s']:.1f} MB/s v3={cod['v3_768b_mb_s']:.1f} MB/s "
+        f"v2={cod['v2_1536b_mb_s']:.1f} MB/s v3_b64={cod['v3_768b_mb_s']:.1f} MB/s "
+        f"v3_2mib={cod['v3_768b_slab_2mib_mb_s']:.1f} MB/s "
         f"cb_6b={cod['cb_6bit_bytes_per_cell']} B/cell ({cod['cb_6bit_fwd_ms']:.2f} ms)",
         "  rung | name | warm_GiB | 2x64 | 128+64 | solo128 | mode",
     ]

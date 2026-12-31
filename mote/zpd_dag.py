@@ -111,3 +111,88 @@ def validate_source_positive_dag_anchoring(
         "wavefront_layers": wavefronts,
         "ranks_u16": ranks,
     }
+
+
+# ---------------------------------------------------------------------------
+# QCPF v2.1.0 Module 26: Feedback-Safe Weighted Termination Rank N = deg + 2*wt
+# ---------------------------------------------------------------------------
+
+
+class ZPDFeedbackRankError(ValueError):
+    """Raised when a top-down context modulation feedback edge fails strict `N = deg + 2*wt` drop."""
+
+
+def compute_feedback_termination_rank(deg: int, wt: int) -> int:
+    """Compute weighted termination rank `N = deg + 2 * wt` for feedback-safe modulation loops."""
+    d, w = int(deg), int(wt)
+    if d < 0 or w < 0:
+        raise ValueError(f"deg and wt must be non-negative integers, got deg={d}, wt={w}.")
+    return d + 2 * w
+
+
+def validate_feedback_safe_weighted_rank(
+    node_ids: Sequence[str],
+    hard_edges: Sequence[Tuple[str, str]],
+    feedback_edges: Sequence[Tuple[str, str] | Tuple[str, str, int, int]],
+    *,
+    root_anchors: Optional[Sequence[str]] = None,
+    initial_weight: int = 4,
+) -> Dict[str, object]:
+    """Verify source-positive feedforward spine + strictly decreasing `N = deg + 2*wt` feedback edges.
+
+    Each feedback edge is either `(src, dst)` (default `delta_deg = +1, delta_wt = -1 -> delta_rank = -1`)
+    or `(src, dst, delta_deg, delta_wt)`. Every feedback modulation edge MUST consume positive jet weight
+    (`delta_wt <= -1`) and strictly lower `N = deg + 2 * wt` (`delta_deg + 2 * delta_wt <= -1`),
+    guaranteeing finite loop termination even under top-down context modulation.
+    """
+    init_w = int(initial_weight)
+    if init_w < 0:
+        raise ValueError(f"initial_weight must be non-negative, got {initial_weight}.")
+    base = validate_source_positive_dag_anchoring(node_ids, hard_edges, root_anchors=root_anchors)
+    node_set: Set[str] = {str(n) for n in node_ids}
+    layers: Dict[str, int] = base["layers"]  # type: ignore[assignment]
+    init_ranks = {n: compute_feedback_termination_rank(layers[n], init_w) for n in sorted(node_set)}
+
+    edge_deltas: List[Dict[str, object]] = []
+    for edge in feedback_edges:
+        if len(edge) == 2:
+            src, dst = str(edge[0]), str(edge[1])
+            d_deg, d_wt = 1, -1
+        elif len(edge) == 4:
+            src, dst = str(edge[0]), str(edge[1])
+            d_deg, d_wt = int(edge[2]), int(edge[3])
+        else:
+            raise ValueError(f"Feedback edge must be a 2-tuple or 4-tuple, got {edge!r}.")
+        if src not in node_set or dst not in node_set:
+            raise ValueError(f"Unknown feedback edge endpoint: ({src!r}, {dst!r}).")
+        d_rank = d_deg + 2 * d_wt
+        if d_wt > -1:
+            raise ZPDFeedbackRankError(
+                f"Feedback edge ({src!r} -> {dst!r}) does not consume weight (delta_wt={d_wt} > -1)."
+            )
+        if d_rank >= 0:
+            raise ZPDFeedbackRankError(
+                f"Feedback edge ({src!r} -> {dst!r}) fails strict N = deg + 2*wt decrease "
+                f"(delta_deg={d_deg}, delta_wt={d_wt}, delta_rank={d_rank} >= 0)."
+            )
+        edge_deltas.append(
+            {
+                "src": src,
+                "dst": dst,
+                "delta_deg": d_deg,
+                "delta_wt": d_wt,
+                "delta_rank": d_rank,
+            }
+        )
+
+    out = dict(base)
+    out.update(
+        {
+            "initial_weight": init_w,
+            "initial_ranks": init_ranks,
+            "feedback_edge_deltas": edge_deltas,
+            "max_feedback_steps": init_w,
+            "feedback_safe": True,
+        }
+    )
+    return out

@@ -619,3 +619,349 @@ class Hypergrid3DPairwiseAnchorRouter:
         return self.skel_01.recover_additive(i0, i1) + (
             self.skel_12.rowlast_col[i2_c] - self.skel_12.row_col0[k1]
         )
+
+
+# ---------------------------------------------------------------------------
+# QCPF v2.1.0 Modules 25-26: Fermat-65537 CSR Jet-Ring, 24-Bucket Clifford &
+# Base-2^32 Packed Modular Right-Inverse Rank Certificate
+# ---------------------------------------------------------------------------
+
+FERMAT_PRIME_65537: int = 65_537
+CLIFFORD_GRADE_PHASE_BUCKETS: int = 24  # 6 grades (0..5) x 4 Z_4 phases
+
+
+def _is_small_prime(p: int) -> bool:
+    if p < 2:
+        return False
+    if p in (2, 3):
+        return True
+    if p % 2 == 0 or p % 3 == 0:
+        return False
+    d = 5
+    while d * d <= p:
+        if p % d == 0 or p % (d + 2) == 0:
+            return False
+        d += 6
+    return True
+
+
+def fermat_65537_reduce(val: Tensor | int) -> Tensor | int:
+    """Division-free modular reduction mod `F_4 = 65,537 = 2^16 + 1` (0 `/` or `%` ops).
+
+    Uses exact alternating 16-bit limb folding `(lo - mid1 + mid2 - hi) mod 65537` because
+    `2^16 == -1 (mod 65537)`, `2^32 == +1`, `2^48 == -1`.
+    """
+    p = FERMAT_PRIME_65537
+    if isinstance(val, int):
+        v = int(val)
+        if v < 0:
+            r = -fermat_65537_reduce(-v)  # type: ignore[operator]
+            return r + p if r < 0 else r
+        # Iteratively fold arbitrary-precision ints in O(log v) steps (zero O(v/2^64) loop!)
+        cur = v
+        while cur >= (1 << 64):
+            nxt = (cur & 0xFFFFFFFFFFFFFFFF)
+            hi = cur >> 64
+            # 2^64 == (-1)^4 == +1 (mod 65537)
+            cur = nxt + hi
+        r = (cur & 0xFFFF) - ((cur >> 16) & 0xFFFF) + ((cur >> 32) & 0xFFFF) - (cur >> 48)
+        while r < 0:
+            r += p
+        while r >= p:
+            r -= p
+        return r
+    v = val.detach().to(torch.int64)
+    int64_min = -(1 << 63)
+    is_min = v == int64_min
+    neg = v < 0
+    # Avoid signed INT64_MIN negation overflow: handle it explicitly (INT64_MIN mod 65537 == 32768)
+    va = torch.where(is_min, torch.zeros_like(v), torch.where(neg, -v, v))
+    r = (va & 0xFFFF) - ((va >> 16) & 0xFFFF) + ((va >> 32) & 0xFFFF) - (va >> 48)
+    # Two branchless normalize passes cover all 0 <= va < 2^62 (|r| < 2 * 65537)
+    r = torch.where(r < 0, r + p, r)
+    r = torch.where(r < 0, r + p, r)
+    r = torch.where(r >= p, r - p, r)
+    r = torch.where(r >= p, r - p, r)
+    r = torch.where(neg & (r != 0), p - r, r)
+    return torch.where(is_min, torch.full_like(r, 32_768), r)
+
+
+class Fermat65537CSRJetRing:
+    """Bounded Weil truncated jet ring `(Z / 65537 Z)[eps] / (eps^{K+1})` in CSR form.
+
+    Guarantees fixed `O(nnz <= B * (K + 1))` state (zero unbounded KV-cache growth) and
+    executes division-free Cauchy jet products via `fermat_65537_reduce`.
+    """
+
+    def __init__(
+        self,
+        n_rows: int,
+        max_degree: int,
+        row_ptr: list[int],
+        degrees: list[int],
+        coeffs: list[int],
+    ) -> None:
+        nr = int(n_rows)
+        md = int(max_degree)
+        if nr < 0 or md < 0:
+            raise ValueError("n_rows and max_degree must be non-negative.")
+        if len(row_ptr) != nr + 1 or len(degrees) != len(coeffs):
+            raise ValueError("Invalid CSR row_ptr/degrees/coeffs lengths.")
+        self.n_rows = nr
+        self.max_degree = md
+        self.row_ptr = [int(x) for x in row_ptr]
+        self.degrees = [int(d) for d in degrees]
+        self.coeffs = [int(fermat_65537_reduce(int(c))) for c in coeffs]
+
+    @classmethod
+    def from_dense(cls, coeffs_bxk: Tensor | Sequence[Sequence[int]], *, max_degree: int = 2) -> "Fermat65537CSRJetRing":
+        md = int(max_degree)
+        if md < 0:
+            raise ValueError(f"max_degree must be non-negative, got {max_degree}.")
+        arr = torch.as_tensor(coeffs_bxk, dtype=torch.int64).detach().cpu()
+        if arr.dim() == 1:
+            arr = arr.unsqueeze(0)
+        if arr.dim() != 2:
+            raise ValueError(f"Expected 1D or 2D coefficients tensor, got {tuple(arr.shape)}.")
+        n_rows = int(arr.shape[0])
+        k_in = min(int(arr.shape[1]), md + 1)
+        row_ptr = [0]
+        degrees: list[int] = []
+        vals: list[int] = []
+        red = fermat_65537_reduce(arr[:, :k_in])
+        for r in range(n_rows):
+            row_r = red[r].tolist()
+            for d_idx, c_val in enumerate(row_r):
+                if c_val != 0:
+                    degrees.append(d_idx)
+                    vals.append(int(c_val))
+            row_ptr.append(len(vals))
+        return cls(n_rows, md, row_ptr, degrees, vals)
+
+    @property
+    def nnz(self) -> int:
+        return len(self.coeffs)
+
+    @property
+    def storage_bytes(self) -> int:
+        # 4 B per row_ptr + 1 B per degree + 4 B per coeff (bounded O(nnz <= B * (K+1)))
+        return len(self.row_ptr) * 4 + len(self.degrees) + len(self.coeffs) * 4
+
+    def to_dense(self, *, device: torch.device | str = "cpu") -> Tensor:
+        out = torch.zeros((self.n_rows, self.max_degree + 1), dtype=torch.int64, device=device)
+        for r in range(self.n_rows):
+            for idx in range(self.row_ptr[r], self.row_ptr[r + 1]):
+                d = self.degrees[idx]
+                if 0 <= d <= self.max_degree:
+                    out[r, d] = int(fermat_65537_reduce(int(out[r, d].item()) + self.coeffs[idx]))
+        return out
+
+    def cauchy_mul(self, other: "Fermat65537CSRJetRing") -> "Fermat65537CSRJetRing":
+        """Division-free truncated CSR Cauchy product modulo `(eps^{K+1}, 65537)`."""
+        if self.n_rows != other.n_rows:
+            raise ValueError(f"Row count mismatch: {self.n_rows} != {other.n_rows}.")
+        md = min(self.max_degree, other.max_degree)
+        row_ptr = [0]
+        degrees: list[int] = []
+        vals: list[int] = []
+        for r in range(self.n_rows):
+            acc = [0] * (md + 1)
+            sa, ea = self.row_ptr[r], self.row_ptr[r + 1]
+            sb, eb = other.row_ptr[r], other.row_ptr[r + 1]
+            for ia in range(sa, ea):
+                da = self.degrees[ia]
+                ca = self.coeffs[ia]
+                for ib in range(sb, eb):
+                    dc = da + other.degrees[ib]
+                    if dc <= md:
+                        prod = int(fermat_65537_reduce(ca * other.coeffs[ib]))
+                        acc[dc] = int(fermat_65537_reduce(acc[dc] + prod))
+            for d_idx, c_val in enumerate(acc):
+                if c_val != 0:
+                    degrees.append(d_idx)
+                    vals.append(c_val)
+            row_ptr.append(len(vals))
+        return Fermat65537CSRJetRing(self.n_rows, md, row_ptr, degrees, vals)
+
+
+def clifford_24bucket_grade_phase_sandwich(
+    x_16: Tensor,
+    y_16: Tensor,
+    *,
+    blade_mask: int = 0,
+    grade_phase_weights_6x4: Optional[Tensor] = None,
+) -> Dict[str, object]:
+    """Materialization-free 24-bucket `(6 grades x 4 Z_4 phases)` `Cl(1,3)` blade sandwich.
+
+    Computes `<x, W(Gamma_mask) y>` directly via XOR-permutation and sign/phase bucketing
+    with ZERO `16 x 16` matrix allocation (`24 * 42 < 1,024`).
+    """
+    if int(x_16.shape[-1]) != 16 or int(y_16.shape[-1]) != 16:
+        raise ValueError(f"Expected trailing dim == 16 for Cl(1,3) inputs, got {tuple(x_16.shape)} and {tuple(y_16.shape)}.")
+    mask = int(blade_mask) & 0xF
+    x = x_16.detach().to(torch.float64)
+    y = y_16.detach().to(device=x.device, dtype=torch.float64)
+    buckets = torch.zeros((6, 4), dtype=torch.float64, device=x.device)
+    for b in range(16):
+        swaps = 0
+        for i in range(4):
+            if (mask >> i) & 1:
+                for j in range(i):
+                    if (b >> j) & 1:
+                        swaps += 1
+        neg_metric = 0
+        for k in (1, 2, 3):
+            if ((mask >> k) & 1) and ((b >> k) & 1):
+                neg_metric += 1
+        phase_q = (2 * (swaps + neg_metric)) & 3  # +1 -> phase 0, -1 -> phase 2 in Z_4
+        grade = bin(mask ^ b).count("1")  # 0..4 (fits cleanly inside 0..5 grade slots)
+        contrib = (x[..., mask ^ b] * y[..., b]).sum()
+        buckets[grade, phase_q] = buckets[grade, phase_q] + contrib
+
+    if grade_phase_weights_6x4 is None:
+        w = torch.zeros((6, 4), dtype=torch.float64, device=x.device)
+        w[:, 0] = 1.0
+        w[:, 2] = -1.0
+    else:
+        w = grade_phase_weights_6x4.detach().to(device=x.device, dtype=torch.float64)
+        if tuple(w.shape) != (6, 4):
+            raise ValueError(f"Expected (6, 4) weights, got {tuple(w.shape)}.")
+    val = float((w * buckets).sum().item())
+    return {
+        "value": val,
+        "buckets_6x4": buckets,
+        "n_buckets": CLIFFORD_GRADE_PHASE_BUCKETS,
+        "matrix_materialized": False,
+    }
+
+
+def koszul_quat_jacobi_defect(a_4: Tensor, b_4: Tensor, c_4: Tensor) -> float:
+    """Compute Koszul binary quaternion commutator Jacobi defect `max |[a,[b,c]]+cyc|`."""
+    a = a_4.detach().to(torch.float64)
+    b = b_4.detach().to(device=a.device, dtype=torch.float64)
+    c = c_4.detach().to(device=a.device, dtype=torch.float64)
+    qcomm = lambda u, v: _hg_qmul(u, v) - _hg_qmul(v, u)
+    jac = qcomm(a, qcomm(b, c)) + qcomm(b, qcomm(c, a)) + qcomm(c, qcomm(a, b))
+    return float(jac.abs().max().item()) if jac.numel() > 0 else 0.0
+
+
+def build_packed_modular_right_inverse_certificate(
+    mat_int: Tensor | Sequence[Sequence[int]],
+    *,
+    prime: int = 1009,
+) -> Dict[str, object]:
+    """Build base-`2^32` packed modular right-inverse full-row-rank certificate (0 `FP64` `SVD`).
+
+    Verifies `A_red @ B == I_m (mod p)` via pure integer Gauss-Jordan over `F_p` and packs
+    each row of `B` and quotient `Q = (A_red @ B - I_m) // p` into Python bigints in base `2^32`.
+    """
+    p = int(prime)
+    if p <= 2 or p > 1024 or not _is_small_prime(p):
+        raise ValueError(f"prime must be a prime integer in [3, 1024] for zero-carry 32-bit packing, got {prime}.")
+    if isinstance(mat_int, Tensor):
+        rows = [[int(v) for v in r] for r in mat_int.detach().cpu().to(torch.int64).tolist()]
+    else:
+        rows = [[int(v) for v in r] for r in mat_int]
+    if not rows or not rows[0]:
+        raise ValueError("mat_int must be a non-empty 2D matrix.")
+    m = len(rows)
+    n = len(rows[0])
+    if any(len(r) != n for r in rows):
+        raise ValueError("mat_int rows must have uniform length.")
+    if m > n or n > 2048:
+        raise ValueError(f"Require 1 <= m <= n <= 2048 for full row rank, got ({m}, {n}).")
+    if n * ((p - 1) ** 2) >= (1 << 32):
+        raise ValueError(f"Packing overflow risk: n*(p-1)^2 = {n * (p - 1) ** 2} >= 2^32.")
+
+    a_red = [[v % p for v in r] for r in rows]
+    # Gauss-Jordan over F_p on augmented [A_red | I_m] tracking pivot columns for m <= n
+    aug = [a_red[i] + [1 if i == j else 0 for j in range(m)] for i in range(m)]
+    piv_cols: list[int] = []
+    cur_r = 0
+    for col in range(n):
+        if cur_r >= m:
+            break
+        piv = next((r for r in range(cur_r, m) if aug[r][col] != 0), None)
+        if piv is None:
+            continue
+        aug[cur_r], aug[piv] = aug[piv], aug[cur_r]
+        inv_p = pow(aug[cur_r][col], p - 2, p)
+        aug[cur_r] = [(val * inv_p) % p for val in aug[cur_r]]
+        for r in range(m):
+            if r != cur_r and aug[r][col] != 0:
+                f = aug[r][col]
+                aug[r] = [(aug[r][c] - f * aug[cur_r][c]) % p for c in range(n + m)]
+        piv_cols.append(col)
+        cur_r += 1
+    if len(piv_cols) != m:
+        raise ValueError(f"Matrix is rank-deficient mod {p}: rank={len(piv_cols)} < m={m}.")
+
+    # Construct n x m right-inverse B with non-zero rows placed at pivot column indices
+    b_mat = [[0] * m for _ in range(n)]
+    for i, pcol in enumerate(piv_cols):
+        b_mat[pcol] = [aug[i][n + j] for j in range(m)]
+
+    base = 1 << 32
+    b_packed = [sum(b_mat[k][j] * (base ** j) for j in range(m)) for k in range(n)]
+    q_packed: list[int] = []
+    for i in range(m):
+        q_row = [
+            (sum(a_red[i][k] * b_mat[k][j] for k in range(n)) - (1 if i == j else 0)) // p
+            for j in range(m)
+        ]
+        q_packed.append(sum(q_row[j] * (base ** j) for j in range(m)))
+    return {
+        "prime": p,
+        "shape": (m, n),
+        "rank": m,
+        "base": base,
+        "pivot_cols": piv_cols,
+        "b_packed": b_packed,
+        "q_packed": q_packed,
+    }
+
+
+def verify_packed_modular_right_inverse_certificate(
+    mat_int: Tensor | Sequence[Sequence[int]],
+    cert: Dict[str, object],
+) -> bool:
+    """Verify `sum_k A_red[i, k] * b_pack[k] == (1 << (32*i)) + p * q_pack[i]` (0 FP64)."""
+    p = int(cert["prime"])  # type: ignore[arg-type]
+    m, n = cert["shape"]  # type: ignore[misc]
+    base = int(cert["base"])  # type: ignore[arg-type]
+    b_packed: list[int] = cert["b_packed"]  # type: ignore[assignment]
+    q_packed: list[int] = cert["q_packed"]  # type: ignore[assignment]
+    if base != (1 << 32) or not (3 <= p <= 1024) or not _is_small_prime(p):
+        return False
+    if m <= 0 or n < m or n > 2048 or n * ((p - 1) ** 2) >= base:
+        return False
+    if len(b_packed) != n or len(q_packed) != m:
+        return False
+    if isinstance(mat_int, Tensor):
+        rows = [[int(v) for v in r] for r in mat_int.detach().cpu().to(torch.int64).tolist()]
+    else:
+        rows = [[int(v) for v in r] for r in mat_int]
+    if len(rows) != m or any(len(r) != n for r in rows):
+        return False
+    if any(b_v < 0 for b_v in b_packed) or any(q_v < 0 for q_v in q_packed):
+        return False
+    # Guard against limb overflow/carry smuggling inside packed rows
+    max_b = sum((p - 1) * (base ** j) for j in range(m))
+    if any(b_v > max_b for b_v in b_packed):
+        return False
+    # Check each 32-bit limb of every b_packed entry lies in [0, p-1]
+    for b_v in b_packed:
+        tmp = b_v
+        for _ in range(m):
+            if (tmp & 0xFFFFFFFF) >= p:
+                return False
+            tmp >>= 32
+        if tmp != 0:
+            return False
+    for i in range(m):
+        a_red_i = [v % p for v in rows[i]]
+        lhs = sum(a_red_i[k] * b_packed[k] for k in range(n))
+        rhs = (base ** i) + p * q_packed[i]
+        if lhs != rhs:
+            return False
+    return True
