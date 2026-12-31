@@ -294,12 +294,17 @@ def decompose_jspace_cone_triad(
     g_raw = generic_dir.detach().to(dtype=torch.float64).reshape(d)
     g_u = g_raw / g_raw.norm().clamp_min(1e-12)
 
-    # Non-negative ridge-projected cone activation (exact zero-drift remainder R_automatic)
-    proj = b_u @ xv
-    alphas = torch.clamp_min(proj, 0.0)
-    gram_norm = float(torch.linalg.matrix_norm(b_u @ b_u.T, ord=2).item())
-    if gram_norm > 1.0:
-        alphas = alphas / gram_norm
+    # Exact 16x16 projected Gauss-Seidel NNLS solver for min_{alpha >= 0} 0.5 ||B_u^T alpha - x||^2
+    # satisfying Lean Theorem 8 KKT complementarity |alpha_i * <b_{u,i}, x - J'_c>| -> 0.
+    gram = b_u @ b_u.T  # (16, 16) float64
+    rhs = b_u @ xv      # (16,) float64
+    alphas = torch.zeros((16,), dtype=torch.float64, device=xv.device)
+    for _ in range(64):
+        for i in range(16):
+            g_ii = float(gram[i, i].item())
+            if g_ii > 1e-15:
+                grad_i = float((gram[i] @ alphas - rhs[i]).item())
+                alphas[i] = max(0.0, float(alphas[i].item()) - grad_i / g_ii)
     j_content = alphas @ b_u
     rem = xv - j_content
     g_generic = float((rem * g_u).sum().item()) * g_u

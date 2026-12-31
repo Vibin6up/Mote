@@ -173,6 +173,7 @@ class NeuromodulatorOutput:
     k_active_budget: int
     can_solicit_social: bool
     epistemic_debt: float = 0.0
+    epistemic_coherence_drive: float = 0.0
 
 
 class ToriMotivationalHomeostat:
@@ -479,4 +480,5 @@ class ToriMotivationalHomeostat:
             k_active_budget=k_budget,
             can_solicit_social=can_solicit,
             epistemic_debt=debt_v,
+            epistemic_coherence_drive=float(st.epistemic_coherence_drive),
         )

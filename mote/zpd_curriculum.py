@@ -549,6 +549,9 @@ class UniversalZPDCurriculumScheduler:
         self.ranks_u16 = tarjan_scc_and_toposort(list(self.nodes.keys()), hard_edges)
         self.mastered: Set[str] = set()
         self.lp_scores: Dict[str, float] = {nid: 0.5 for nid in self.nodes}
+        self._node_obs_counts: Dict[str, int] = {nid: 0 for nid in self.nodes}
+        self._node_pos_lp_counts: Dict[str, int] = {nid: 0 for nid in self.nodes}
+        self._node_cum_lp: Dict[str, float] = {nid: 0.0 for nid in self.nodes}
         self.misconception_questions: List[EpistemicQuestion] = []
 
     @property
@@ -571,8 +574,24 @@ class UniversalZPDCurriculumScheduler:
         return [t[2] for t in out]
 
     def update_lp(self, node_id: str, lp_value: float) -> None:
-        if node_id in self.nodes:
-            self.lp_scores[node_id] = max(0.0, float(lp_value))
+        if node_id not in self.nodes:
+            return
+        lp_clamped = max(0.0, float(lp_value))
+        self.lp_scores[node_id] = lp_clamped
+        self._node_obs_counts[node_id] = self._node_obs_counts.get(node_id, 0) + 1
+        if lp_clamped > 1e-6:
+            self._node_pos_lp_counts[node_id] = self._node_pos_lp_counts.get(node_id, 0) + 1
+            self._node_cum_lp[node_id] = self._node_cum_lp.get(node_id, 0.0) + lp_clamped
+        if node_id not in self.mastered:
+            node = self.nodes[node_id]
+            hard_ok = all((pr not in self.nodes) or (pr in self.mastered) for pr in node.hard_prereqs)
+            if (
+                hard_ok
+                and self._node_obs_counts[node_id] >= 8
+                and self._node_pos_lp_counts.get(node_id, 0) >= 3
+                and self._node_cum_lp.get(node_id, 0.0) >= 1e-4
+            ):
+                self.mark_mastered(node_id, verified=True)
 
     def probe_misconception(
         self,

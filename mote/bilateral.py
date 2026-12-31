@@ -226,6 +226,7 @@ class BilateralStepResult:
     neuromod: NeuromodulatorOutput
     ahp_reset_fired: bool
     lee_yang_parity_gap: float = 0.0
+    chord_left_16: Optional[Tensor] = None
 
 
 class BilateralHemisphereController:
@@ -441,4 +442,5 @@ class BilateralHemisphereController:
             neuromod=nm,
             ahp_reset_fired=ahp_reset,
             lee_yang_parity_gap=float(ly_split["lee_yang_parity_gap"]),
+            chord_left_16=l16_cpu.detach().clone(),
         )

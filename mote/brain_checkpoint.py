@@ -20,13 +20,14 @@ import struct
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 from torch import Tensor
 
-from mote.holon_store import EntityFile, _write_all_fsync_0600, merkle_radix_root
-from mote.tori import RRNSAutobiographicalClock, ToriMind, WordHypothesis
+from mote.holon_store import EXTENT_ALIGN_BYTES, EntityFile, _write_all_fsync_0600, merkle_radix_root
+from mote.io_cradle import SourceTag
+from mote.tori import PendingHypothesis, RRNSAutobiographicalClock, ToriMind, WitnessPriorRatioEntry, WordHypothesis
 
 
 _STREAM_MAGIC = b"MTCK0800"
@@ -119,6 +120,83 @@ def _verify_file_sha256_streaming(path: Path, expected_sha256: str, *, chunk_byt
 
 
 _MAX_MANIFEST_BYTES: int = 16 * 1024 * 1024
+
+
+def _verify_streaming_tensor_shard_specs(
+    path: Path,
+    expected_sha256: str,
+    destinations: Dict[str, Tensor],
+    *,
+    chunk_bytes: int = _STREAM_CHUNK_BYTES,
+    required_keys: Optional[set[str]] = None,
+    capture_keys: Optional[set[str]] = None,
+) -> Dict[str, Tensor]:
+    """Read-only Phase-1 pre-validation of an MTCK0800 shard (ZERO destination mutation)."""
+    h = hashlib.sha256()
+    captured: Dict[str, Tensor] = {}
+    cap_set = set(capture_keys or ())
+    with path.open("rb") as fh:
+        prefix = fh.read(_HDR_LEN_STRUCT.size)
+        if len(prefix) != _HDR_LEN_STRUCT.size:
+            raise ValueError(f"Truncated streaming shard header: {path.name}")
+        magic, mlen = _HDR_LEN_STRUCT.unpack(prefix)
+        if magic != _STREAM_MAGIC:
+            raise ValueError(f"Bad streaming shard magic in {path.name}")
+        if mlen > _MAX_MANIFEST_BYTES:
+            raise ValueError(f"Manifest length {mlen} exceeds safety cap {_MAX_MANIFEST_BYTES} in {path.name}")
+        h.update(prefix)
+        manifest_raw = fh.read(mlen)
+        if len(manifest_raw) != mlen:
+            raise ValueError(f"Truncated streaming shard manifest: {path.name}")
+        h.update(manifest_raw)
+        manifest = json.loads(manifest_raw.decode("utf-8"))
+        specs: Dict[str, Dict[str, Any]] = manifest["tensors"]
+        if required_keys:
+            missing = sorted(set(required_keys) - set(specs.keys()))
+            if missing:
+                raise ValueError(f"Streaming shard {path.name} missing required tensors: {missing}")
+
+        for name, spec in specs.items():
+            nbytes = int(spec["nbytes"])
+            dtype = getattr(torch, str(spec["dtype"]))
+            shape = tuple(int(d) for d in spec["shape"])
+            dst = destinations.get(name)
+            if dst is not None and (tuple(dst.shape) != shape or dst.dtype != dtype):
+                raise ValueError(
+                    f"Shape/dtype mismatch restoring {name!r}: expected {shape}/{dtype}, got {tuple(dst.shape)}/{dst.dtype}."
+                )
+            if name in cap_set:
+                chunks: List[bytes] = []
+                bytes_left = nbytes
+                while bytes_left > 0:
+                    take = min(bytes_left, int(chunk_bytes))
+                    buf = fh.read(take)
+                    if len(buf) != take:
+                        raise ValueError(f"Truncated tensor payload for {name!r} in {path.name}")
+                    h.update(buf)
+                    chunks.append(buf)
+                    bytes_left -= take
+                joined = b"".join(chunks)
+                captured[name] = torch.frombuffer(bytearray(joined), dtype=torch.uint8).view(dtype).reshape(shape).clone()
+            else:
+                bytes_left = nbytes
+                while bytes_left > 0:
+                    take = min(bytes_left, int(chunk_bytes))
+                    buf = fh.read(take)
+                    if len(buf) != take:
+                        raise ValueError(f"Truncated tensor payload for {name!r} in {path.name}")
+                    h.update(buf)
+                    bytes_left -= take
+
+        while True:
+            extra = fh.read(int(chunk_bytes))
+            if not extra:
+                break
+            h.update(extra)
+
+    if h.hexdigest() != expected_sha256:
+        raise ValueError(f"Shard {path.name} SHA-256 integrity mismatch.")
+    return captured
 
 
 def _read_streaming_tensor_shard(
@@ -227,13 +305,14 @@ def _deserialize_torch_payload(data: bytes) -> Dict[str, Any]:
 class BrainCheckpointManager:
     """Double-buffered 0600 atomic Merkle brain save/resume manager."""
 
-    def __init__(self, ckpt_dir: str | Path) -> None:
+    def __init__(self, ckpt_dir: str | Path, *, clock_fn: Callable[[], float] = time.time) -> None:
         self.ckpt_dir = Path(ckpt_dir)
         self.ckpt_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.ckpt_dir, 0o700)
         self.shards_dir = self.ckpt_dir / "shards"
         self.shards_dir.mkdir(exist_ok=True)
         os.chmod(self.shards_dir, 0o700)
+        self._clock_fn: Callable[[], float] = clock_fn
         self.epoch: int = self._detect_latest_epoch()
 
     def _sb_path(self, slot: int) -> Path:
@@ -285,9 +364,20 @@ class BrainCheckpointManager:
         """Stream full brain state in <= 64 MiB chunks with 0600 perms, SHA-256 Merkle & pruning."""
         if not allow_sleep_transition:
             raise RuntimeError("Awake checkpoint write blocked (allow_sleep_transition=False).")
+        if (
+            getattr(tori, "_in_flight_tick", None) is not None
+            or getattr(tori.witness_ledger, "_pending_tick", None) is not None
+        ):
+            raise RuntimeError(
+                f"Refusing to checkpoint torn/in-flight tick "
+                f"(tick={tori.tick}, clock={tori.clock.tick_count}, "
+                f"in_flight={getattr(tori, '_in_flight_tick', None)}, "
+                f"pending={getattr(tori.witness_ledger, '_pending_tick', None)})."
+            )
 
         new_epoch = self.epoch + 1
-        saved_wall_s = float(time.time() if wall_unix_s is None else wall_unix_s)
+        saved_wall_s = float(self._clock_fn() if wall_unix_s is None else wall_unix_s)
+        pager_obj = pager if pager is not None else getattr(tori, "pager", None)
         shard_files: Dict[str, str] = {}
         shard_hashes: Dict[int, str] = {}
         shard_formats: Dict[str, str] = {}
@@ -375,10 +465,103 @@ class BrainCheckpointManager:
             extra_plastic["cerebellum"] = {
                 "cerebellum_mode": str(cb_obj.cerebellum_mode),
                 "n_cells": int(cb_obj.n_cells),
+                "n_outputs": int(cb_obj.n_outputs),
                 "sr_step": int(getattr(cb_obj, "_sr_step", 0)),
-                "zone_scales_fp16": cb_obj.zone_scales_fp16.detach().cpu(),
-                "cell_6bit_packed_u8": cb_obj.cell_6bit_packed_u8.detach().cpu(),
-                "cell_nf4_u8": cb_obj.cell_nf4_u8.detach().cpu(),
+                "shard_3": True,
+            }
+        # Extra continuity state groups (TORI-P1-1: WM, Connectome, Ears/Eyes, Tori step fields, Witness history, ZPD)
+        extra_plastic["wm_occupied"] = list(tori.wm.occupied)
+        extra_plastic["wm_activations"] = [float(x) for x in tori.wm.activations]
+        extra_plastic["wm_labels"] = list(tori.wm.labels)
+        extra_plastic["connectome_delay_ring_ff"] = tori.connectome.delay_ring_ff.detach().cpu()
+        extra_plastic["connectome_delay_ring_fb"] = tori.connectome.delay_ring_fb.detach().cpu()
+        extra_plastic["connectome_tick"] = int(tori.connectome.tick)
+        extra_plastic["connectome_last_written_tick"] = int(tori.connectome.last_written_tick)
+        extra_plastic["connectome_moose_u_bf16"] = tori.connectome.moose_u_bf16.detach().cpu()
+        extra_plastic["connectome_moose_f_fp16"] = tori.connectome.moose_f_fp16.detach().cpu()
+        extra_plastic["connectome_moose_is_identity"] = bool(tori.connectome._moose_is_identity)
+        extra_plastic["growth_hibernated_total"] = int(getattr(tori.growth, "hibernated_total", 0))
+        extra_plastic["growth_woken_total"] = int(getattr(tori.growth, "woken_total", 0))
+        if hasattr(tori.overlay, "quant_residual_bf16"):
+            extra_plastic["overlay_quant_residual_bf16"] = tori.overlay.quant_residual_bf16.detach().cpu()
+        extra_plastic["tori_state"] = {
+            "ahp_age_u16": tori._ahp_age_u16.detach().cpu() if hasattr(tori, "_ahp_age_u16") else None,
+            "last_visual_jac": tori._last_visual_jac.detach().cpu(),
+            "last_vocal_cmd": tori._last_vocal_cmd.detach().cpu(),
+            "prev_vocal_cmd": tori._prev_vocal_cmd.detach().cpu(),
+            "prev_g_spk": bool(tori._prev_g_spk),
+            "last_lombard_boost": float(tori._last_lombard_boost),
+            "prev_l23_64": tori._prev_l23_64.detach().cpu() if tori._prev_l23_64 is not None else None,
+            "prev_pred_err": float(tori._prev_pred_err),
+            "next_k_budget": int(tori._next_k_budget),
+            "puzzle_j_damp": float(tori._puzzle_j_damp),
+            "puzzle_ff_mult": float(tori._puzzle_ff_mult),
+            "puzzle_fb_mult": float(tori._puzzle_fb_mult),
+            "area_portrait_xy": tori._area_portrait_xy.detach().cpu(),
+            "breath_reservoir": float(getattr(tori, "breath_reservoir", 1.0)),
+            "continuous_phonation_ticks": int(getattr(tori, "_continuous_phonation_ticks", 0)),
+            "inhale_recovery_ticks": int(getattr(tori, "_inhale_recovery_ticks", 0)),
+            "active_target_cochlear_24": (
+                tori._active_target_cochlear_24.detach().cpu()
+                if getattr(tori, "_active_target_cochlear_24", None) is not None
+                else None
+            ),
+            "imitation_target_cochlear_24": (
+                tori._imitation_target_cochlear_24.detach().cpu()
+                if getattr(tori, "_imitation_target_cochlear_24", None) is not None
+                else None
+            ),
+            "expired_hypotheses_total": int(getattr(tori, "expired_hypotheses_total", 0)),
+            "hypothesis_buffer": {
+                hid: {
+                    "hypothesis_id": h.hypothesis_id,
+                    "pred_vec": h.pred_vec.detach().cpu(),
+                    "source_tag": str(h.source_tag.value),
+                    "origin_tick": int(h.origin_tick),
+                    "note": str(h.note),
+                }
+                for hid, h in list(tori.hypothesis_buffer.items())[-256:]
+            },
+            "holdout_probes": [
+                {
+                    "probe_id": pr.probe_id,
+                    "key": pr.key.detach().cpu(),
+                    "expected_value": pr.expected_value.detach().cpu(),
+                }
+                for pr in list(getattr(tori, "holdout_probes", ()))
+            ],
+        }
+        extra_plastic["ears_state"] = {
+            "sidetone_fifo": tori.ears._sidetone_fifo.detach().cpu(),
+            "cd_ring": tori.ears.crus_filter.cd_ring.detach().cpu(),
+            "prev_env": tori.ears._prev_env.detach().cpu(),
+            "theta_ring": tori.ears._theta_ring.detach().cpu(),
+            "ambient_noise_24": tori.ears.ambient_noise_24.detach().cpu(),
+            "ticks_since_reset": int(tori.ears._ticks_since_reset),
+            "prev_norm": float(tori.ears._prev_norm),
+        }
+        extra_plastic["eyes_state"] = {
+            "gaze_xy": tuple(float(x) for x in tori.eyes.gaze_xy),
+            "prev_small": tori.eyes._prev_small.detach().cpu() if tori.eyes._prev_small is not None else None,
+        }
+        extra_plastic["witness_history"] = [
+            {
+                "tick": int(e.tick),
+                "log_p_baseline": e.log_p_baseline.detach().cpu(),
+                "log_q_posterior": e.log_q_posterior.detach().cpu(),
+                "sensory_log_ratio": e.sensory_log_ratio.detach().cpu(),
+                "kl_surprise": float(e.kl_surprise),
+            }
+            for e in tori.witness_ledger.history[-tori.witness_ledger.max_history :]
+        ]
+        zpd_obj = getattr(tori, "zpd_sched", None)
+        if zpd_obj is not None:
+            extra_plastic["zpd_state"] = {
+                "mastered": sorted(str(x) for x in zpd_obj.mastered),
+                "lp_scores": {str(k): float(v) for k, v in zpd_obj.lp_scores.items()},
+                "node_obs_counts": {str(k): int(v) for k, v in getattr(zpd_obj, "_node_obs_counts", {}).items()},
+                "node_pos_lp_counts": {str(k): int(v) for k, v in getattr(zpd_obj, "_node_pos_lp_counts", {}).items()},
+                "node_cum_lp": {str(k): float(v) for k, v in getattr(zpd_obj, "_node_cum_lp", {}).items()},
             }
         if hasattr(tori, "dictionaries") and tori.dictionaries is not None:
             extra_plastic["dict_v1"] = tori.dictionaries.v1_contour_dict.atoms.detach().cpu()
@@ -425,24 +608,24 @@ class BrainCheckpointManager:
         shard_hashes[1] = s1_dig
         shard_formats["1"] = "torch_meta"
 
-        # Optional Shard 2: Stream MultiTierSlabPager flat tables + 44 GiB warm RAM slab directly (<= 64 MiB!)
-        pager_meta: Optional[Dict[str, int]] = None
-        if pager is not None:
+        # Optional Shard 2: Stream MultiTierSlabPager flat tables + warm RAM slab directly (<= 64 MiB!)
+        pager_meta: Optional[Dict[str, Any]] = None
+        if pager_obj is not None:
             s2_tensors = {
-                "page_table_vram": pager.page_table_vram,
-                "page_table_warm": pager.page_table_warm,
-                "page_table_cold": pager.page_table_cold,
-                "vram_owner": pager.vram_owner,
-                "vram_loaded_tick": pager.vram_loaded_tick,
-                "warm_owner": pager.warm_owner,
-                "mote_generation": pager.mote_generation,
-                "last_touch_tick": pager.last_touch_tick,
-                "warm_slab_u8": pager.warm_slab_u8,
+                "page_table_vram": pager_obj.page_table_vram,
+                "page_table_warm": pager_obj.page_table_warm,
+                "page_table_cold": pager_obj.page_table_cold,
+                "vram_owner": pager_obj.vram_owner,
+                "vram_loaded_tick": pager_obj.vram_loaded_tick,
+                "warm_owner": pager_obj.warm_owner,
+                "mote_generation": pager_obj.mote_generation,
+                "last_touch_tick": pager_obj.last_touch_tick,
+                "warm_slab_u8": pager_obj.warm_slab_u8,
             }
-            if hasattr(pager, "_warm_row_width_u8"):
-                s2_tensors["warm_row_width_u8"] = pager._warm_row_width_u8
-            if hasattr(pager, "page_table_warm_width_u8"):
-                s2_tensors["page_table_warm_width_u8"] = pager.page_table_warm_width_u8
+            if hasattr(pager_obj, "_warm_row_width_u8"):
+                s2_tensors["warm_row_width_u8"] = pager_obj._warm_row_width_u8
+            if hasattr(pager_obj, "page_table_warm_width_u8"):
+                s2_tensors["page_table_warm_width_u8"] = pager_obj.page_table_warm_width_u8
             s2_tmp = self.shards_dir / f".stage_s2_e{new_epoch:06d}.mtck"
             s2_dig, _ = _write_streaming_tensor_shard(s2_tmp, s2_tensors, chunk_bytes=chunk_bytes)
             s2_name = f"s2_e{new_epoch:06d}_{s2_dig[:12]}.mtck"
@@ -451,11 +634,27 @@ class BrainCheckpointManager:
             shard_hashes[2] = s2_dig
             shard_formats["2"] = "mtck_stream_v1"
             pager_meta = {
-                "tile_format": str(getattr(pager, "tile_format", "")),
-                "allocated_virtual_motes": int(pager.allocated_virtual_motes),
-                "next_cold_page_id": int(pager.next_cold_page_id),
-                "cold_bytes_written": int(pager.cold_bytes_written),
+                "tile_format": str(getattr(pager_obj, "tile_format", "")),
+                "allocated_virtual_motes": int(pager_obj.allocated_virtual_motes),
+                "next_cold_page_id": int(pager_obj.next_cold_page_id),
+                "cold_bytes_written": int(pager_obj.cold_bytes_written),
+                "evictions_total": int(getattr(pager_obj, "evictions_total", 0)),
             }
+
+        # Optional Shard 3: Stream MarrAlbus4ClawCerebellum tensors directly (<= 64 MiB chunks!)
+        if cb_obj is not None:
+            s3_tensors = {
+                "zone_scales_fp16": cb_obj.zone_scales_fp16.contiguous(),
+                "cell_6bit_packed_u8": cb_obj.cell_6bit_packed_u8.contiguous(),
+                "cell_nf4_u8": cb_obj.cell_nf4_u8.contiguous(),
+            }
+            s3_tmp = self.shards_dir / f".stage_s3_e{new_epoch:06d}.mtck"
+            s3_dig, _ = _write_streaming_tensor_shard(s3_tmp, s3_tensors, chunk_bytes=chunk_bytes)
+            s3_name = f"s3_e{new_epoch:06d}_{s3_dig[:12]}.mtck"
+            os.replace(s3_tmp, self.shards_dir / s3_name)
+            shard_files["3"] = s3_name
+            shard_hashes[3] = s3_dig
+            shard_formats["3"] = "mtck_stream_v1"
 
         root = merkle_radix_root(shard_hashes)
         sb = {
@@ -498,6 +697,7 @@ class BrainCheckpointManager:
             raise FileNotFoundError(f"No valid brain checkpoints found under {self.ckpt_dir}.")
 
         last_err: Optional[Exception] = None
+        pager_obj = pager if pager is not None else getattr(tori, "pager", None)
         for ep, slot, sb in candidates:
             try:
                 hashes = {int(k): str(v) for k, v in sb["shard_hashes"].items()}
@@ -505,20 +705,19 @@ class BrainCheckpointManager:
                 if merkle_radix_root(hashes) != sb["merkle_root"]:
                     raise ValueError(f"Superblock slot {slot} Merkle root mismatch.")
 
-                # Pre-verify ALL shard SHA-256 digests in streaming <= 64 MiB reads BEFORE mutating live state!
-                s0_fname = sb["shard_files"]["0"]
-                s0_path = self.shards_dir / s0_fname
-                s1_fname = sb["shard_files"]["1"]
-                s1_path = self.shards_dir / s1_fname
-                _verify_file_sha256_streaming(s0_path, hashes[0], chunk_bytes=chunk_bytes)
-                s1_raw = s1_path.read_bytes()
-                if _sha256_bytes(s1_raw) != hashes[1]:
-                    raise ValueError(f"Shard 1 ({s1_fname}) SHA-256 integrity mismatch.")
-                if pager is not None and "2" in sb["shard_files"]:
-                    _verify_file_sha256_streaming(self.shards_dir / sb["shard_files"]["2"], hashes[2], chunk_bytes=chunk_bytes)
-                s1 = _deserialize_torch_payload(s1_raw)
+                # =====================================================================
+                # PHASE 1: STRICT READ-ONLY PRE-VALIDATION (ZERO mutation of live tori!)
+                # =====================================================================
+                saved_fmt = sb.get("tile_format")
+                live_fmt = str(getattr(tori.pool, "tile_format", "v1"))
+                if saved_fmt is not None and str(saved_fmt) != live_fmt:
+                    saved_v2 = str(saved_fmt) != "v1"
+                    live_v2 = bool(getattr(tori.pool, "is_v2", False))
+                    if saved_v2 != live_v2:
+                        raise ValueError(
+                            f"Checkpoint tile_format mismatch: saved={saved_fmt!r}, live={live_fmt!r}."
+                        )
 
-                # Restore Shard 0 (streaming MTCK0800 or legacy torch_meta)
                 if bool(getattr(tori.pool, "is_v2", False)):
                     s0_dsts = {
                         "control_plane_buffer": tori.control_plane.buffer,
@@ -547,17 +746,135 @@ class BrainCheckpointManager:
                         "bf16_overlay": tori.overlay.delta_w_bf16,
                         "bf16_elig": tori.overlay.elig_bf16,
                     }
-                saved_fmt = sb.get("tile_format")
-                live_fmt = str(getattr(tori.pool, "tile_format", "v1"))
-                if saved_fmt is not None and str(saved_fmt) != live_fmt:
-                    saved_v2 = str(saved_fmt) != "v1"
-                    live_v2 = bool(getattr(tori.pool, "is_v2", False))
-                    if saved_v2 != live_v2:
-                        raise ValueError(
-                            f"Checkpoint tile_format mismatch: saved={saved_fmt!r}, live={live_fmt!r}."
+
+                s0_fname = sb["shard_files"]["0"]
+                s0_path = self.shards_dir / s0_fname
+                s0_is_stream = formats.get("0") == "mtck_stream_v1" or s0_fname.endswith(".mtck")
+                if s0_is_stream:
+                    _verify_streaming_tensor_shard_specs(
+                        s0_path,
+                        hashes[0],
+                        s0_dsts,
+                        chunk_bytes=chunk_bytes,
+                        required_keys=set(s0_dsts.keys()),
+                    )
+                else:
+                    _verify_file_sha256_streaming(s0_path, hashes[0], chunk_bytes=chunk_bytes)
+
+                s1_fname = sb["shard_files"]["1"]
+                s1_path = self.shards_dir / s1_fname
+                s1_raw = s1_path.read_bytes()
+                if _sha256_bytes(s1_raw) != hashes[1]:
+                    raise ValueError(f"Shard 1 ({s1_fname}) SHA-256 integrity mismatch.")
+                s1 = _deserialize_torch_payload(s1_raw)
+
+                ep_pl = s1.get("extra_plastic")
+                cb_obj = getattr(tori, "cerebellum", None)
+                cb_pl = ep_pl.get("cerebellum") if isinstance(ep_pl, dict) else None
+                s3_dsts: Dict[str, Tensor] = {}
+                if isinstance(cb_pl, dict) and cb_obj is not None:
+                    if (
+                        str(cb_pl.get("cerebellum_mode")) != str(cb_obj.cerebellum_mode)
+                        or int(cb_pl.get("n_cells", -1)) != int(cb_obj.n_cells)
+                    ):
+                        raise ValueError("Checkpoint cerebellum mode/size mismatch.")
+                    if "3" in sb["shard_files"]:
+                        s3_fname = sb["shard_files"]["3"]
+                        s3_path = self.shards_dir / s3_fname
+                        s3_dsts = {
+                            "zone_scales_fp16": cb_obj.zone_scales_fp16,
+                            "cell_6bit_packed_u8": cb_obj.cell_6bit_packed_u8,
+                            "cell_nf4_u8": cb_obj.cell_nf4_u8,
+                        }
+                        _verify_streaming_tensor_shard_specs(
+                            s3_path,
+                            hashes[3],
+                            s3_dsts,
+                            chunk_bytes=chunk_bytes,
+                            required_keys=set(s3_dsts.keys()),
                         )
 
-                if formats.get("0") == "mtck_stream_v1" or s0_fname.endswith(".mtck"):
+                s2_dsts: Dict[str, Tensor] = {}
+                s2_is_stream = False
+                if pager_obj is not None and "2" in sb["shard_files"]:
+                    s2_fname = sb["shard_files"]["2"]
+                    s2_path = self.shards_dir / s2_fname
+                    s2_dsts = {
+                        "page_table_vram": pager_obj.page_table_vram,
+                        "page_table_warm": pager_obj.page_table_warm,
+                        "page_table_cold": pager_obj.page_table_cold,
+                        "vram_owner": pager_obj.vram_owner,
+                        "vram_loaded_tick": pager_obj.vram_loaded_tick,
+                        "warm_owner": pager_obj.warm_owner,
+                        "mote_generation": pager_obj.mote_generation,
+                        "last_touch_tick": pager_obj.last_touch_tick,
+                        "warm_slab_u8": pager_obj.warm_slab_u8,
+                    }
+                    if hasattr(pager_obj, "_warm_row_width_u8"):
+                        s2_dsts["warm_row_width_u8"] = pager_obj._warm_row_width_u8
+                    if hasattr(pager_obj, "page_table_warm_width_u8"):
+                        s2_dsts["page_table_warm_width_u8"] = pager_obj.page_table_warm_width_u8
+                    s2_is_stream = formats.get("2") == "mtck_stream_v1" or s2_fname.endswith(".mtck")
+                    if s2_is_stream:
+                        pm = sb.get("pager_meta") or {}
+                        saved_pfmt = pm.get("tile_format")
+                        live_pfmt = str(getattr(pager_obj, "tile_format", ""))
+                        if saved_pfmt and live_pfmt and str(saved_pfmt) != live_pfmt:
+                            raise ValueError(
+                                f"Checkpoint pager tile_format mismatch: saved={saved_pfmt!r}, live={live_pfmt!r}."
+                            )
+                        cap_s2 = _verify_streaming_tensor_shard_specs(
+                            s2_path,
+                            hashes[2],
+                            s2_dsts,
+                            chunk_bytes=chunk_bytes,
+                            capture_keys={"page_table_cold"},
+                        )
+                        saved_pt_cold = cap_s2.get("page_table_cold")
+                    else:
+                        s2_raw_pre = s2_path.read_bytes()
+                        if _sha256_bytes(s2_raw_pre) != hashes[2]:
+                            raise ValueError(f"Shard 2 ({s2_fname}) SHA-256 integrity mismatch.")
+                        saved_pt_cold = _deserialize_torch_payload(s2_raw_pre).get("page_table_cold")
+
+                    # Pre-verify every referenced external cold Merkle extent BEFORE any target mutation!
+                    if saved_pt_cold is not None:
+                        cold_refs = saved_pt_cold[saved_pt_cold != -1]
+                        if int(cold_refs.numel()) > 0:
+                            from mote.slab_pager import (
+                                _EXTENT_HDR_STRUCT,
+                                _EXTENT_MAGIC,
+                                decode_cold_extent_ref,
+                            )
+
+                            cold_store = getattr(pager_obj, "cold_store", None) or getattr(tori, "store", None)
+                            if cold_store is None:
+                                raise ValueError("Checkpoint references cold extents but no cold_store is attached.")
+                            spe = int(pager_obj.motes_per_cold_extent)
+                            verified_pages: Dict[int, int] = {}
+                            for raw_ref in cold_refs.detach().cpu().tolist():
+                                pid, r_idx = decode_cold_extent_ref(int(raw_ref), slots_per_extent=spe)
+                                if pid not in verified_pages:
+                                    page_bytes = cold_store.read_live_page(pid)
+                                    if len(page_bytes) != EXTENT_ALIGN_BYTES:
+                                        raise ValueError(
+                                            f"Truncated cold extent page {pid}: {len(page_bytes)} B != {EXTENT_ALIGN_BYTES} B."
+                                        )
+                                    magic, _fver, hdr_pid, count = _EXTENT_HDR_STRUCT.unpack_from(page_bytes, 0)
+                                    if magic != _EXTENT_MAGIC or hdr_pid != pid or count > spe:
+                                        raise ValueError(
+                                            f"Corrupt cold extent header on page {pid}: magic={magic!r}, hdr_pid={hdr_pid}, count={count}."
+                                        )
+                                    verified_pages[pid] = int(count)
+                                if not (0 <= r_idx < verified_pages[pid]):
+                                    raise ValueError(
+                                        f"Cold extent slot out of bounds on page {pid}: row_idx={r_idx}, count={verified_pages[pid]}."
+                                    )
+
+                # =====================================================================
+                # PHASE 2: ATOMIC APPLY (all pre-validation checks passed!)
+                # =====================================================================
+                if s0_is_stream:
                     _read_streaming_tensor_shard(
                         s0_path,
                         hashes[0],
@@ -566,17 +883,18 @@ class BrainCheckpointManager:
                         required_keys=set(s0_dsts.keys()),
                     )
                 else:
-                    s0_raw = s0_path.read_bytes()
-                    if _sha256_bytes(s0_raw) != hashes[0]:
-                        raise ValueError(f"Shard 0 ({s0_fname}) SHA-256 integrity mismatch.")
-                    s0 = _deserialize_torch_payload(s0_raw)
+                    s0 = _deserialize_torch_payload(s0_path.read_bytes())
                     for k, dst in s0_dsts.items():
                         dst.copy_(s0[k].to(tori.device))
                 if hasattr(tori.pool, "rebuild_awake_slot_table"):
                     tori.pool.rebuild_awake_slot_table()
+                if hasattr(tori.area_portraits, "sync_from_backing"):
+                    tori.area_portraits.sync_from_backing()
 
                 # Restore Shard 1: Router, Growth, Holon, Entities, Lexicon, Clock, Homeostat, DIVA, Crus, Dicts
                 tori.tick = int(s1["tick"])
+                tori.last_committed_tick = int(tori.tick)
+                tori._in_flight_tick = None
                 tori.router._postings = {int(k): list(v) for k, v in s1["router_postings"].items()}
                 tori.router._col_bucket = {int(k): int(v) for k, v in s1["router_col_bucket"].items()}
                 tori.router._col_subsystem = dict(s1["router_col_subsystem"])
@@ -591,6 +909,7 @@ class BrainCheckpointManager:
                 from mote.growth import MoteLifecycleRecord
 
                 tori.growth.records = {int(k): MoteLifecycleRecord(**v) for k, v in s1["growth_records"].items()}
+                tori.growth._awake_count = sum(1 for r in tori.growth.records.values() if r.is_awake)
                 tori.growth.quiescent_blobs = {int(k): bytes(v) for k, v in s1["growth_quiescent_blobs"].items()}
                 tori.growth.exc_gain = float(s1["growth_exc_gain"])
                 tori.growth.splits_total = int(s1["growth_splits_total"])
@@ -651,7 +970,6 @@ class BrainCheckpointManager:
                     if hasattr(hs, k):
                         setattr(hs, k, v)
 
-                ep_pl = s1.get("extra_plastic")
                 if isinstance(ep_pl, dict):
                     if "diva_w_fwd" in ep_pl:
                         tori.diva.w_fwd.copy_(ep_pl["diva_w_fwd"])
@@ -662,6 +980,10 @@ class BrainCheckpointManager:
                         tori.ears.crus_filter.tap_weights.copy_(ep_pl["crus_tap_weights"])
                     if "overlay_sr_step" in ep_pl and hasattr(tori.overlay, "_sr_step"):
                         tori.overlay._sr_step = int(ep_pl["overlay_sr_step"])
+                    if "overlay_quant_residual_bf16" in ep_pl and hasattr(tori.overlay, "quant_residual_bf16"):
+                        qr = ep_pl["overlay_quant_residual_bf16"]
+                        if qr.shape == tori.overlay.quant_residual_bf16.shape:
+                            tori.overlay.quant_residual_bf16.copy_(qr.to(tori.overlay.device))
                     if "opal_d1_go" in ep_pl:
                         tori.bilateral.opal.d1_go.copy_(ep_pl["opal_d1_go"].to(tori.bilateral.opal.device))
                         tori.bilateral.opal.d2_nogo.copy_(ep_pl["opal_d2_nogo"].to(tori.bilateral.opal.device))
@@ -671,6 +993,17 @@ class BrainCheckpointManager:
                         tori.witness_ledger._last_recorded_tick = int(ep_pl.get("witness_last_recorded_tick", -1))
                         tori.witness_ledger._pending_tick = None
                         tori.witness_ledger._pending_log_prior = None
+                    if "witness_history" in ep_pl:
+                        tori.witness_ledger.history = [
+                            WitnessPriorRatioEntry(
+                                tick=int(w["tick"]),
+                                log_p_baseline=w["log_p_baseline"].clone(),
+                                log_q_posterior=w["log_q_posterior"].clone(),
+                                sensory_log_ratio=w["sensory_log_ratio"].clone(),
+                                kl_surprise=float(w["kl_surprise"]),
+                            )
+                            for w in ep_pl["witness_history"]
+                        ]
                     if "comoving_now_state" in ep_pl:
                         tori.comoving_now.state.copy_(ep_pl["comoving_now_state"].to(tori.comoving_now.state.device))
                     if "chartres_node" in ep_pl:
@@ -680,17 +1013,115 @@ class BrainCheckpointManager:
                         tori.qutrit_deliberator.x12.copy_(ep_pl["qutrit_x12"].to(tori.qutrit_deliberator.x12.device))
                         tori.qutrit_deliberator.x23.copy_(ep_pl["qutrit_x23"].to(tori.qutrit_deliberator.x23.device))
                         tori.qutrit_deliberator.x13.copy_(ep_pl["qutrit_x13"].to(tori.qutrit_deliberator.x13.device))
-                    cb_pl = ep_pl.get("cerebellum")
-                    cb_obj = getattr(tori, "cerebellum", None)
+                    if "wm_occupied" in ep_pl:
+                        tori.wm.occupied = [bool(x) for x in ep_pl["wm_occupied"]]
+                        tori.wm.activations = [float(x) for x in ep_pl["wm_activations"]]
+                        tori.wm.labels = list(ep_pl["wm_labels"])
+                    if "connectome_delay_ring_ff" in ep_pl:
+                        tori.connectome.delay_ring_ff.copy_(ep_pl["connectome_delay_ring_ff"].to(tori.connectome.device))
+                        tori.connectome.delay_ring_fb.copy_(ep_pl["connectome_delay_ring_fb"].to(tori.connectome.device))
+                        tori.connectome.tick = int(ep_pl["connectome_tick"])
+                        tori.connectome.last_written_tick = int(ep_pl["connectome_last_written_tick"])
+                        tori.connectome.moose_u_bf16.copy_(ep_pl["connectome_moose_u_bf16"].to(tori.connectome.device))
+                        tori.connectome.moose_f_fp16.copy_(ep_pl["connectome_moose_f_fp16"].to(tori.connectome.device))
+                        tori.connectome._moose_is_identity = bool(ep_pl["connectome_moose_is_identity"])
+                    if "growth_hibernated_total" in ep_pl and hasattr(tori.growth, "hibernated_total"):
+                        tori.growth.hibernated_total = int(ep_pl["growth_hibernated_total"])
+                    if "growth_woken_total" in ep_pl and hasattr(tori.growth, "woken_total"):
+                        tori.growth.woken_total = int(ep_pl["growth_woken_total"])
+                    ts = ep_pl.get("tori_state")
+                    if isinstance(ts, dict):
+                        if ts.get("ahp_age_u16") is not None and hasattr(tori, "_ahp_age_u16"):
+                            tori._ahp_age_u16.copy_(ts["ahp_age_u16"].to(tori.device))
+                        tori._last_visual_jac.copy_(ts["last_visual_jac"])
+                        tori._last_vocal_cmd.copy_(ts["last_vocal_cmd"])
+                        tori._prev_vocal_cmd.copy_(ts["prev_vocal_cmd"])
+                        tori._prev_g_spk = bool(ts["prev_g_spk"])
+                        tori._last_lombard_boost = float(ts["last_lombard_boost"])
+                        tori._prev_l23_64 = ts["prev_l23_64"].to(tori.device) if ts.get("prev_l23_64") is not None else None
+                        tori._prev_pred_err = float(ts["prev_pred_err"])
+                        tori._next_k_budget = int(ts["next_k_budget"])
+                        tori._puzzle_j_damp = float(ts["puzzle_j_damp"])
+                        tori._puzzle_ff_mult = float(ts["puzzle_ff_mult"])
+                        tori._puzzle_fb_mult = float(ts["puzzle_fb_mult"])
+                        tori._area_portrait_xy.copy_(ts["area_portrait_xy"].to(tori._area_portrait_xy.device))
+                        if hasattr(tori, "breath_reservoir"):
+                            tori.breath_reservoir = float(ts.get("breath_reservoir", 1.0))
+                        if hasattr(tori, "_continuous_phonation_ticks"):
+                            tori._continuous_phonation_ticks = int(ts.get("continuous_phonation_ticks", 0))
+                        if hasattr(tori, "_inhale_recovery_ticks"):
+                            tori._inhale_recovery_ticks = int(ts.get("inhale_recovery_ticks", 0))
+                        if hasattr(tori, "_active_target_cochlear_24"):
+                            at = ts.get("active_target_cochlear_24")
+                            tori._active_target_cochlear_24 = at.clone() if at is not None else None
+                        if hasattr(tori, "_imitation_target_cochlear_24"):
+                            it = ts.get("imitation_target_cochlear_24")
+                            tori._imitation_target_cochlear_24 = it.clone() if it is not None else None
+                        if hasattr(tori, "expired_hypotheses_total"):
+                            tori.expired_hypotheses_total = int(ts.get("expired_hypotheses_total", 0))
+                        if "hypothesis_buffer" in ts:
+                            tori.hypothesis_buffer = {
+                                hid: PendingHypothesis(
+                                    hypothesis_id=str(hd["hypothesis_id"]),
+                                    pred_vec=hd["pred_vec"].clone(),
+                                    source_tag=SourceTag(str(hd["source_tag"])),
+                                    origin_tick=int(hd["origin_tick"]),
+                                    note=str(hd["note"]),
+                                )
+                                for hid, hd in ts["hypothesis_buffer"].items()
+                            }
+                        if "holdout_probes" in ts and hasattr(tori, "holdout_probes"):
+                            from mote.dream_node import BlindEvalProbe
+
+                            tori.holdout_probes.clear()
+                            for hp in ts["holdout_probes"]:
+                                tori.holdout_probes.append(
+                                    BlindEvalProbe(
+                                        probe_id=str(hp["probe_id"]),
+                                        key=hp["key"].clone(),
+                                        expected_value=hp["expected_value"].clone(),
+                                    )
+                                )
+                    ea = ep_pl.get("ears_state")
+                    if isinstance(ea, dict):
+                        tori.ears._sidetone_fifo.copy_(ea["sidetone_fifo"])
+                        tori.ears.crus_filter.cd_ring.copy_(ea["cd_ring"])
+                        tori.ears._prev_env.copy_(ea["prev_env"])
+                        tori.ears._theta_ring.copy_(ea["theta_ring"])
+                        tori.ears.ambient_noise_24.copy_(ea["ambient_noise_24"])
+                        tori.ears._ticks_since_reset = int(ea["ticks_since_reset"])
+                        tori.ears._prev_norm = float(ea["prev_norm"])
+                    ey = ep_pl.get("eyes_state")
+                    if isinstance(ey, dict):
+                        tori.eyes.gaze_xy = (float(ey["gaze_xy"][0]), float(ey["gaze_xy"][1]))
+                        tori.eyes._prev_small = ey["prev_small"].clone() if ey.get("prev_small") is not None else None
+                    zpd_st = ep_pl.get("zpd_state")
+                    zpd_obj = getattr(tori, "zpd_sched", None)
+                    if isinstance(zpd_st, dict) and zpd_obj is not None:
+                        zpd_obj.mastered = set(str(x) for x in zpd_st.get("mastered", ()))
+                        zpd_obj.lp_scores.update({str(k): float(v) for k, v in zpd_st.get("lp_scores", {}).items()})
+                        if hasattr(zpd_obj, "_node_obs_counts"):
+                            zpd_obj._node_obs_counts.update({str(k): int(v) for k, v in zpd_st.get("node_obs_counts", {}).items()})
+                        if hasattr(zpd_obj, "_node_pos_lp_counts"):
+                            zpd_obj._node_pos_lp_counts.update({str(k): int(v) for k, v in zpd_st.get("node_pos_lp_counts", {}).items()})
+                        if hasattr(zpd_obj, "_node_cum_lp"):
+                            zpd_obj._node_cum_lp.update({str(k): float(v) for k, v in zpd_st.get("node_cum_lp", {}).items()})
                     if isinstance(cb_pl, dict) and cb_obj is not None:
-                        if str(cb_pl.get("cerebellum_mode")) != str(cb_obj.cerebellum_mode) or int(cb_pl.get("n_cells", -1)) != int(cb_obj.n_cells):
-                            raise ValueError("Checkpoint cerebellum mode/size mismatch.")
                         cb_obj._sr_step = int(cb_pl.get("sr_step", 0))
-                        cb_obj.zone_scales_fp16.copy_(cb_pl["zone_scales_fp16"].to(cb_obj.device))
-                        if cb_pl["cell_6bit_packed_u8"].shape == cb_obj.cell_6bit_packed_u8.shape:
-                            cb_obj.cell_6bit_packed_u8.copy_(cb_pl["cell_6bit_packed_u8"].to(cb_obj.device))
-                        if cb_pl["cell_nf4_u8"].shape == cb_obj.cell_nf4_u8.shape:
-                            cb_obj.cell_nf4_u8.copy_(cb_pl["cell_nf4_u8"].to(cb_obj.device))
+                        if "3" in sb["shard_files"] and s3_dsts:
+                            _read_streaming_tensor_shard(
+                                self.shards_dir / sb["shard_files"]["3"],
+                                hashes[3],
+                                s3_dsts,
+                                chunk_bytes=chunk_bytes,
+                                required_keys=set(s3_dsts.keys()),
+                            )
+                        else:
+                            cb_obj.zone_scales_fp16.copy_(cb_pl["zone_scales_fp16"].to(cb_obj.device))
+                            if cb_pl["cell_6bit_packed_u8"].shape == cb_obj.cell_6bit_packed_u8.shape:
+                                cb_obj.cell_6bit_packed_u8.copy_(cb_pl["cell_6bit_packed_u8"].to(cb_obj.device))
+                            if cb_pl["cell_nf4_u8"].shape == cb_obj.cell_nf4_u8.shape:
+                                cb_obj.cell_nf4_u8.copy_(cb_pl["cell_nf4_u8"].to(cb_obj.device))
                     if hasattr(tori, "dictionaries") and tori.dictionaries is not None:
                         if "dict_v1" in ep_pl:
                             tori.dictionaries.v1_contour_dict.atoms.copy_(ep_pl["dict_v1"])
@@ -705,53 +1136,31 @@ class BrainCheckpointManager:
                             tori.dictionaries.diva_sidetone_dict.atoms.copy_(ep_pl["dict_diva"])
                             tori.dictionaries.diva_sidetone_dict._cached_lipschitz = None
 
-                if pager is not None and "2" in sb["shard_files"]:
+                if pager_obj is not None and "2" in sb["shard_files"]:
                     s2_fname = sb["shard_files"]["2"]
                     s2_path = self.shards_dir / s2_fname
-                    s2_dsts = {
-                        "page_table_vram": pager.page_table_vram,
-                        "page_table_warm": pager.page_table_warm,
-                        "page_table_cold": pager.page_table_cold,
-                        "vram_owner": pager.vram_owner,
-                        "vram_loaded_tick": pager.vram_loaded_tick,
-                        "warm_owner": pager.warm_owner,
-                        "mote_generation": pager.mote_generation,
-                        "last_touch_tick": pager.last_touch_tick,
-                        "warm_slab_u8": pager.warm_slab_u8,
-                    }
-                    if hasattr(pager, "_warm_row_width_u8"):
-                        s2_dsts["warm_row_width_u8"] = pager._warm_row_width_u8
-                    if hasattr(pager, "page_table_warm_width_u8"):
-                        s2_dsts["page_table_warm_width_u8"] = pager.page_table_warm_width_u8
-                    if formats.get("2") == "mtck_stream_v1" or s2_fname.endswith(".mtck"):
+                    if s2_is_stream:
                         pm = sb.get("pager_meta") or {}
-                        saved_pfmt = pm.get("tile_format")
-                        live_pfmt = str(getattr(pager, "tile_format", ""))
-                        if saved_pfmt and live_pfmt and str(saved_pfmt) != live_pfmt:
-                            raise ValueError(
-                                f"Checkpoint pager tile_format mismatch: saved={saved_pfmt!r}, live={live_pfmt!r}."
-                            )
                         _read_streaming_tensor_shard(s2_path, hashes[2], s2_dsts, chunk_bytes=chunk_bytes)
-                        pager.allocated_virtual_motes = int(pm.get("allocated_virtual_motes", 0))
-                        pager.next_cold_page_id = int(pm.get("next_cold_page_id", 0))
-                        pager.cold_bytes_written = int(pm.get("cold_bytes_written", 0))
+                        pager_obj.allocated_virtual_motes = int(pm.get("allocated_virtual_motes", 0))
+                        pager_obj.next_cold_page_id = int(pm.get("next_cold_page_id", 0))
+                        pager_obj.cold_bytes_written = int(pm.get("cold_bytes_written", 0))
+                        if hasattr(pager_obj, "evictions_total"):
+                            pager_obj.evictions_total = int(pm.get("evictions_total", 0))
                     else:
-                        s2_raw = s2_path.read_bytes()
-                        if _sha256_bytes(s2_raw) != hashes[2]:
-                            raise ValueError(f"Shard 2 ({s2_fname}) SHA-256 integrity mismatch.")
-                        s2 = _deserialize_torch_payload(s2_raw)
+                        s2 = _deserialize_torch_payload(s2_path.read_bytes())
                         for k, dst in s2_dsts.items():
                             dst.copy_(s2[k])
-                        pager.allocated_virtual_motes = int(s2["allocated_virtual_motes"])
-                        pager.next_cold_page_id = int(s2["next_cold_page_id"])
-                        pager.cold_bytes_written = int(s2["cold_bytes_written"])
+                        pager_obj.allocated_virtual_motes = int(s2["allocated_virtual_motes"])
+                        pager_obj.next_cold_page_id = int(s2["next_cold_page_id"])
+                        pager_obj.cold_bytes_written = int(s2["cold_bytes_written"])
                     # Rebuild O(1) free stacks cleanly after load
-                    pager._free_vram_stack = (pager.vram_owner == -1).nonzero(as_tuple=False).reshape(-1).flip(0).tolist()
-                    pager._free_warm_stack = (pager.warm_owner == -1).nonzero(as_tuple=False).reshape(-1).flip(0).tolist()
+                    pager_obj._free_vram_stack = (pager_obj.vram_owner == -1).nonzero(as_tuple=False).reshape(-1).flip(0).tolist()
+                    pager_obj._free_warm_stack = (pager_obj.warm_owner == -1).nonzero(as_tuple=False).reshape(-1).flip(0).tolist()
 
-                # Wall-clock reboot-gap continuity
+                # Wall-clock reboot-gap continuity (default to live clock_fn instead of 0.0!)
                 saved_wall_s = float(sb["wall_unix_s"])
-                now_s = float(saved_wall_s if resume_wall_unix_s is None else resume_wall_unix_s)
+                now_s = float(self._clock_fn() if resume_wall_unix_s is None else resume_wall_unix_s)
                 delta_s = max(0.0, now_s - saved_wall_s)
                 gap_ticks, gap_decay = (0, 1.0)
                 if delta_s > 0.0:

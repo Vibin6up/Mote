@@ -338,24 +338,33 @@ class MarrAlbus4ClawCerebellum:
         gen = torch.Generator(device="cpu").manual_seed(seed)
 
         if self.is_6bit:
-            # Exact 0.75 B/cell packed 6-bit 2-sparse storage (4 cells per 3 bytes).
-            # Initialize (Purkinje in {-1,0,+1}, Golgi=+1, stellate=0, basket=0) -> strictly nnz <= 2!
+            # Exact 0.75 B/cell packed 6-bit 2-sparse storage (4 cells per 3 bytes), chunked <= 65,536 cells!
             self.cell_nf4_u8 = torch.empty((0, 2), dtype=torch.uint8, device=self.device)
-            z0 = torch.randint(-1, 2, (self.n_cells,), generator=gen, dtype=torch.int64)
-            z1 = torch.ones((self.n_cells,), dtype=torch.int64)
-            init_vec = torch.stack((z0, z1, torch.zeros_like(z0), torch.zeros_like(z0)), dim=-1)
-            codes = encode_2sparse_4zone_6bit(init_vec)
-            self.cell_6bit_packed_u8 = pack_6bit_codes_to_bytes(codes).to(self.device)
+            total_bytes = (self.n_cells * 3 + 3) // 4
+            self.cell_6bit_packed_u8 = torch.empty((total_bytes,), dtype=torch.uint8, device=self.device)
+            chunk_cells = 65_536  # multiple of 4 cells -> exact 49,152 packed bytes per chunk
+            for start in range(0, self.n_cells, chunk_cells):
+                cnt = min(chunk_cells, self.n_cells - start)
+                z0 = torch.randint(-1, 2, (cnt,), generator=gen, dtype=torch.int64)
+                z1 = torch.ones((cnt,), dtype=torch.int64)
+                z_zero = torch.zeros((cnt,), dtype=torch.int64)
+                init_vec = torch.stack((z0, z1, z_zero, z_zero), dim=-1)
+                codes = encode_2sparse_4zone_6bit(init_vec)
+                packed_chunk = pack_6bit_codes_to_bytes(codes)
+                b_off = (start * 3) // 4
+                self.cell_6bit_packed_u8[b_off : b_off + int(packed_chunk.numel())].copy_(packed_chunk.to(self.device))
             self._lut33_f32 = torch.tensor(TWO_SPARSE_4ZONE_TERNARY_LUT33, dtype=torch.float32, device=self.device)
         else:
-            # Exact 2 B/cell compact storage (`4 x 4-bit NF4` per cell).
+            # Exact 2 B/cell compact storage (`4 x 4-bit NF4` per cell), chunked <= 65,536 cells!
             self.cell_6bit_packed_u8 = torch.empty((0,), dtype=torch.uint8, device=self.device)
             self._lut33_f32 = torch.empty((0, 4), dtype=torch.float32, device=self.device)
             self.cell_nf4_u8 = torch.empty((self.n_cells, 2), dtype=torch.uint8, device=self.device)
-            self.cell_nf4_u8[:, 0] = 7 | (9 << 4)
             self.cell_nf4_u8[:, 1] = 8 | (8 << 4)
-            init_jit = torch.randint(6, 9, (self.n_cells,), generator=gen, dtype=torch.uint8).to(self.device)
-            self.cell_nf4_u8[:, 0] = init_jit | (9 << 4)
+            chunk_cells = 65_536
+            for start in range(0, self.n_cells, chunk_cells):
+                cnt = min(chunk_cells, self.n_cells - start)
+                init_jit = torch.randint(6, 9, (cnt,), generator=gen, dtype=torch.uint8)
+                self.cell_nf4_u8[start : start + cnt, 0].copy_((init_jit | (9 << 4)).to(self.device))
 
     @property
     def storage_bytes(self) -> int:

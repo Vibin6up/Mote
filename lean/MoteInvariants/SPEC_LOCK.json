@@ -4,7 +4,7 @@
   "mathlib": false,
   "files": {
     "BiphasicCombinatorTesseractAnd3DLaminarVorticity.lean": "9bfa31afee19aea171111b9942df08426608e1267f5d446f42783093b5282d6d",
-    "ColumnMoEAndClusterTopology.lean": "d2b69f0d5aa62f68cb001d18b372569600cd8df2cfcd6b2609d946102e138651",
+    "ColumnMoEAndClusterTopology.lean": "f1337c5cb5d684a87bdf2fb6636502e8a465e221c7b1e853683ab37e70972561",
     "HalfAddressZeroCarryAndPlasticitySafety.lean": "ddc1b511ebc05f6e5844af2c97a76232e298dd6203419d284bb60ab2cdae7ee9",
     "HypergridPascalGrayAndAnchoring.lean": "dc9c23f4909bac6a4b0e02c7ba74b9d4ffc5cc0fc15e939133cd6eeb580d6b12",
     "IsingLayerJSpaceAndWitnessShells.lean": "c62943d6865da7a7ccdae2b8ec6c127428c4cdec3e2dba00aee618b38f0fdce6",

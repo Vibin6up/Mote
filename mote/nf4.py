@@ -347,7 +347,16 @@ class AwakePlasticityOverlay:
             device=self.device,
         )
         self.elig_bf16 = torch.zeros_like(self.delta_w_bf16)
+        self.quant_residual_bf16 = torch.zeros_like(self.delta_w_bf16)
         self._sr_step: int = 0
+
+    def reset_slot(self, awake_slot: int) -> None:
+        """Clear fast weights, eligibility, and error-feedback residual for a reused awake slot."""
+        s = int(awake_slot)
+        if 0 <= s < self.max_awake:
+            self.delta_w_bf16[s].zero_()
+            self.elig_bf16[s].zero_()
+            self.quant_residual_bf16[s].zero_()
 
     @property
     def delta_bytes_per_mote(self) -> int:
@@ -714,6 +723,11 @@ def offset_balanced_unsigned_ternary_mac(w_ternary: Tensor, x_int: Tensor) -> Te
         chunk_k = min(INT32_L1_SAFE_MAX_TERNARY_MACS, max_k_safe)
     else:
         chunk_k = INT32_L1_SAFE_MAX_TERNARY_MACS
+    int64_max = (1 << 63) - 1
+    if (2 * chunk_k * act_max) > int64_max or (k * act_max) > int64_max:
+        raise OverflowError(
+            f"Activation envelope |x|_max={act_max} with K={k} exceeds signed int64 exact accumulator range."
+        )
     # Unsigned {0, 1, 2} offset-balanced weights (zero signed-weight carries!)
     w_u = (w_i + 1).to(torch.int64)
     acc = torch.zeros((m, n), dtype=torch.int64, device=w_raw.device)
@@ -883,13 +897,28 @@ def _base_laminar_taps_cpu() -> Tensor:
     w = torch.zeros((256, 6), dtype=torch.float32)
     for tid in range(256):
         warp = tid >> 5
+        lane = tid & 31
         nibs = [7, 7, 7, 7, 7, 7]
         if warp <= 5:
             nibs[0] = 9
             nibs[1] = 9
-        if warp in (2, 3, 4, 5):
-            nibs[4] = 13
-        if warp in (0, 1):
+            if warp in (2, 3, 4, 5):
+                nibs[4] = 13
+            if warp in (0, 1):
+                nibs[5] = 10
+        elif warp == 6:
+            nibs[0] = 9
+            nibs[1] = 9
+            nibs[4] = 11
+        elif lane < 16:
+            nibs[0] = 9
+            nibs[1] = 9
+            nibs[4] = 10
+            nibs[5] = 9
+        else:
+            nibs[0] = 8
+            nibs[1] = 8
+            nibs[4] = 8
             nibs[5] = 10
         for k in range(6):
             w[tid, k] = lut[nibs[k]] * 0.25

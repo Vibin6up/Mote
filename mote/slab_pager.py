@@ -644,7 +644,7 @@ def pack_mote_batch_to_768b_v3(
     weights_bx256x6: Optional[Tensor] = None,
     ternary_deltas_bx256x6: Optional[Tensor] = None,
     alpha_scales_bx8_fp16: Optional[Tensor] = None,
-    ternary_tau: float = 0.04,
+    ternary_tau: Optional[float] = None,
     ahp_mask_b: Optional[Tensor] = None,
     moose_u_bx4_bf16: Optional[Tensor] = None,
     moose_f_b_fp16: Optional[Tensor] = None,
@@ -685,10 +685,27 @@ def pack_mote_batch_to_768b_v3(
             raise ValueError("Provide ternary_deltas_bx256x6, weights_bx256x6, or (nf4_taps, scales).")
         w_dna = genomic_w_dna_prior(area_i32, arch_u8, device=dev)
         diff_w = (w_act - w_dna).view(b, 8, 32, 6)
-        # Snap directly in raw diff units (exact |diff| < tau -> 0) and set alpha_fp16 to the
-        # L2-optimal mean magnitude over active taps (eliminates amax outlier inflation & ratcheting).
-        tau_eff = max(1e-6, float(ternary_tau))
-        t_del_w = ternary_deadzone_snap(diff_w, tau_eff)
+        if ternary_tau is not None:
+            # Explicit caller threshold (exact |diff| < tau -> 0).
+            tau_eff = max(1e-6, float(ternary_tau))
+            t_del_w = ternary_deadzone_snap(diff_w, tau_eff)
+        else:
+            # Warp-scale-relative threshold preserves incremental +1 NF4 bin learning at any warp scale.
+            ref_sc = (
+                scales_bx8_fp16.detach().to(device=dev, dtype=torch.float32).view(b, 8, 1, 1).clamp_min(FP16_MIN_NORMAL)
+                if scales_bx8_fp16 is not None
+                else w_act.view(b, 8, 32, 6).abs().amax(dim=(2, 3), keepdim=True).clamp_min(0.10)
+            )
+            tau_warp = (0.095 * ref_sc).clamp_min(1e-5)
+            t_del_w = torch.where(
+                diff_w >= tau_warp,
+                torch.ones_like(diff_w, dtype=torch.int8),
+                torch.where(
+                    diff_w <= -tau_warp,
+                    -torch.ones_like(diff_w, dtype=torch.int8),
+                    torch.zeros_like(diff_w, dtype=torch.int8),
+                ),
+            )
         act = t_del_w != 0
         cnt = act.sum(dim=(2, 3))
         mean_a = (diff_w.abs() * act.float()).sum(dim=(2, 3)) / cnt.clamp_min(1).float()
@@ -1195,6 +1212,56 @@ class MultiTierSlabPager:
             self._free_vram_stack = [s for s in self._free_vram_stack if s not in reserved]
             self.allocated_virtual_motes = max(self.allocated_virtual_motes, max(reserved) + 1)
 
+    def reserve_budded_child_slot(
+        self,
+        current_tick: int,
+        *,
+        overlay: Optional[AwakePlasticityOverlay] = None,
+        router: Optional[object] = None,
+        protected_gids: Optional[set[int]] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """Atomically reserve `(child_gid, child_phys_slot)` in VRAM for mitotic budding."""
+        if self.allocated_virtual_motes >= self.max_virtual_motes:
+            return None
+        child_vs = self._pop_free_vram_slot()
+        if child_vs < 0:
+            victim_vs = self._find_evictable_vram_slot(current_tick, protected_gids=protected_gids)
+            if victim_vs < 0:
+                prot = protected_gids or set()
+                n = self.pool.n_motes
+                best_age = -1
+                for idx in range(n):
+                    owner_gid = self._dec_gid(int(self.vram_owner[idx].item()))
+                    if owner_gid >= 0 and owner_gid not in prot:
+                        age = int(current_tick) - int(self.vram_loaded_tick[idx].item())
+                        if age > best_age:
+                            best_age = age
+                            victim_vs = idx
+            if victim_vs < 0:
+                return None
+            try:
+                ok = self.evict_vram_slot_to_warm(
+                    victim_vs, current_tick, overlay=overlay, router=router, force=True
+                )
+            except RuntimeError:
+                return None
+            if not ok:
+                return None
+            child_vs = self._pop_free_vram_slot()
+            if child_vs < 0:
+                return None
+
+        child_gid = self.allocated_virtual_motes
+        self.allocated_virtual_motes += 1
+        self.page_table_vram[child_gid] = child_vs
+        self.vram_owner[child_vs] = self._enc_gid(child_gid)
+        self.page_table_warm[child_gid] = -1
+        self.page_table_cold[child_gid] = -1
+        self.page_table_warm_width_u8[child_gid] = 0
+        self.vram_loaded_tick[child_vs] = int(current_tick)
+        self.last_touch_tick[child_gid] = int(current_tick)
+        return child_gid, child_vs
+
     def evict_vram_slot_to_warm(
         self,
         vram_slot: int,
@@ -1216,79 +1283,109 @@ class MultiTierSlabPager:
             self.dwell_blocks_total += 1
             return False
 
-        # Fold BF16 fast weights back into NF4 (preserving d_omega high byte on v2/v3!) & release awake slot.
-        if overlay is not None:
-            awake_slot = int(self.pool.col_awake_slots[vs].item())
-            if 0 <= awake_slot < overlay.max_awake:
-                overlay.consolidate_slot_to_nf4(
-                    vs,
-                    awake_slot,
-                    self.pool.nf4_taps_u32,
-                    self.pool.scales_fp16,
-                    preserve_high_byte=self.is_post_fp32,
-                )
-        self.pool.release_awake_slot(vs, overlay=overlay)
-
-        row_width = 1
-        if self.is_post_fp32:
-            om_v2 = self.pool.decode_v2_omega(vs).unsqueeze(0)
-            moose_u = self.pool.scales_meta_fp16[vs : vs + 1, 12:16].view(torch.bfloat16).reshape(1, 4)
-            moose_f = self.pool.scales_meta_fp16[vs : vs + 1, 16]
-            two_o = self.pool.scales_meta_fp16[vs, 17:18].view(torch.uint8)[0:1].clone()
-            area_id_val = int(self.pool.col_area_ids[vs].item())
-            use_v3_row = self.is_v3_genomic or (self.is_v3_hybrid and not is_hybrid_nf4_area(area_id_val))
-            if use_v3_row:
-                row = pack_mote_batch_to_768b_v3(
-                    psi_bx256x4=self.pool.psi_pool_bf16[vs : vs + 1].float(),
-                    area_id_b=self.pool.col_area_ids[vs : vs + 1],
-                    archetype_b=self.pool.col_archetypes[vs : vs + 1],
-                    generation_b=self.mote_generation[gid : gid + 1],
-                    w_out_scale_b_fp16=self.pool.scales_meta_fp16[vs : vs + 1, 8],
-                    omega_bx256=om_v2,
-                    scales_bx8_fp16=self.pool.scales_meta_fp16[vs : vs + 1, :8],
-                    nf4_taps_bx256_i32=self.pool.nf4_domega_u32[vs : vs + 1] & 0xFFFFFF,
-                    ahp_mask_b=self.pool.col_ahp_mask[vs : vs + 1],
-                    moose_u_bx4_bf16=moose_u,
-                    moose_f_b_fp16=moose_f,
-                    two_o_code_b=two_o,
-                )[0]
-                row_width = 1
-            else:
-                row = pack_mote_batch_to_1536b_v2(
-                    psi_bx256x4=self.pool.psi_pool_bf16[vs : vs + 1].float(),
-                    scales_bx8_fp16=self.pool.scales_meta_fp16[vs : vs + 1, :8],
-                    w_out_scale_b_fp16=self.pool.scales_meta_fp16[vs : vs + 1, 8],
-                    omega_bx256=om_v2,
-                    area_id_b=self.pool.col_area_ids[vs : vs + 1],
-                    archetype_b=self.pool.col_archetypes[vs : vs + 1],
-                    generation_b=self.mote_generation[gid : gid + 1],
-                    ahp_mask_b=self.pool.col_ahp_mask[vs : vs + 1],
-                    nf4_taps_bx256_i32=self.pool.nf4_domega_u32[vs : vs + 1] & 0xFFFFFF,
-                    moose_u_bx4_bf16=moose_u,
-                    moose_f_b_fp16=moose_f,
-                    two_o_code_b=two_o,
-                )[0]
-                row_width = 2
-        else:
-            row = pack_mote_batch_to_2560b(
-                psi_bx256x4=self.pool.psi_pool[vs : vs + 1],
-                scales_bx8_fp16=self.pool.scales_fp16[vs : vs + 1],
-                w_out_scale_b_fp16=self.pool.w_out_scale_fp16[vs : vs + 1],
-                omega_mean_b=self.pool.omega_pool[vs : vs + 1].mean(dim=-1),
-                omega_bx256=self.pool.omega_pool[vs : vs + 1],
-                area_id_b=self.pool.col_area_ids[vs : vs + 1],
-                archetype_b=self.pool.col_archetypes[vs : vs + 1],
-                generation_b=self.mote_generation[gid : gid + 1],
-                ahp_mask_b=self.pool.col_ahp_mask[vs : vs + 1],
-                nf4_taps_bx256_i32=self.pool.nf4_taps_u32[vs : vs + 1],
-            )[0]
-
+        # Pre-reserve destination warm slot BEFORE consolidating overlay or releasing awake slot!
         ws = int(self.page_table_warm[gid].item())
+        popped_new_ws = False
         if ws < 0:
             ws = self._pop_free_warm_slot(allow_cold_backed_evict=True)
-            prev_owner = self._dec_gid(int(self.warm_owner[ws].item()))
-            if prev_owner >= 0 and prev_owner != gid:
-                self.page_table_warm[prev_owner] = -1
+            popped_new_ws = True
+
+        row_width = 1
+        try:
+            # Stage packed row using base + pending delta without destroying hot overlay on failure.
+            if self.is_post_fp32:
+                om_v2 = self.pool.decode_v2_omega(vs).unsqueeze(0)
+                moose_u = self.pool.scales_meta_fp16[vs : vs + 1, 12:16].view(torch.bfloat16).reshape(1, 4)
+                moose_f = self.pool.scales_meta_fp16[vs : vs + 1, 16]
+                two_o = self.pool.scales_meta_fp16[vs, 17:18].view(torch.uint8)[0:1].clone()
+                area_id_val = int(self.pool.col_area_ids[vs].item())
+                use_v3_row = self.is_v3_genomic or (self.is_v3_hybrid and not is_hybrid_nf4_area(area_id_val))
+                if overlay is not None:
+                    awake_slot = int(self.pool.col_awake_slots[vs].item())
+                    if 0 <= awake_slot < overlay.max_awake:
+                        overlay.consolidate_slot_to_nf4(
+                            vs,
+                            awake_slot,
+                            self.pool.nf4_taps_u32,
+                            self.pool.scales_fp16,
+                            preserve_high_byte=True,
+                        )
+                self.pool.release_awake_slot(vs, overlay=overlay)
+                if use_v3_row:
+                    row = pack_mote_batch_to_768b_v3(
+                        psi_bx256x4=self.pool.psi_pool_bf16[vs : vs + 1].float(),
+                        area_id_b=self.pool.col_area_ids[vs : vs + 1],
+                        archetype_b=self.pool.col_archetypes[vs : vs + 1],
+                        generation_b=self.mote_generation[gid : gid + 1],
+                        w_out_scale_b_fp16=self.pool.scales_meta_fp16[vs : vs + 1, 8],
+                        omega_bx256=om_v2,
+                        scales_bx8_fp16=self.pool.scales_meta_fp16[vs : vs + 1, :8],
+                        nf4_taps_bx256_i32=self.pool.nf4_domega_u32[vs : vs + 1] & 0xFFFFFF,
+                        ahp_mask_b=self.pool.col_ahp_mask[vs : vs + 1],
+                        moose_u_bx4_bf16=moose_u,
+                        moose_f_b_fp16=moose_f,
+                        two_o_code_b=two_o,
+                    )[0]
+                    row_width = 1
+                    if self.is_v3_hybrid:
+                        om_std = float(om_v2.view(8, 32).std(dim=-1).max().item())
+                        w_orig = unpack_mote_taps_nf4_u32(
+                            (self.pool.nf4_domega_u32[vs : vs + 1] & 0xFFFFFF),
+                            self.pool.scales_meta_fp16[vs : vs + 1, :8],
+                        )
+                        unp_chk = unpack_mote_batch_from_768b_v3(row.unsqueeze(0))
+                        w_rec = unp_chk["weights_256x6"]
+                        rel_dist = float((w_orig - w_rec).norm().item() / max(1e-6, float(w_orig.norm().item())))
+                        if om_std > 0.05 or rel_dist > 0.35:
+                            use_v3_row = False
+                if not use_v3_row:
+                    row = pack_mote_batch_to_1536b_v2(
+                        psi_bx256x4=self.pool.psi_pool_bf16[vs : vs + 1].float(),
+                        scales_bx8_fp16=self.pool.scales_meta_fp16[vs : vs + 1, :8],
+                        w_out_scale_b_fp16=self.pool.scales_meta_fp16[vs : vs + 1, 8],
+                        omega_bx256=om_v2,
+                        area_id_b=self.pool.col_area_ids[vs : vs + 1],
+                        archetype_b=self.pool.col_archetypes[vs : vs + 1],
+                        generation_b=self.mote_generation[gid : gid + 1],
+                        ahp_mask_b=self.pool.col_ahp_mask[vs : vs + 1],
+                        nf4_taps_bx256_i32=self.pool.nf4_domega_u32[vs : vs + 1] & 0xFFFFFF,
+                        moose_u_bx4_bf16=moose_u,
+                        moose_f_b_fp16=moose_f,
+                        two_o_code_b=two_o,
+                    )[0]
+                    row_width = 2
+            else:
+                if overlay is not None:
+                    awake_slot = int(self.pool.col_awake_slots[vs].item())
+                    if 0 <= awake_slot < overlay.max_awake:
+                        overlay.consolidate_slot_to_nf4(
+                            vs,
+                            awake_slot,
+                            self.pool.nf4_taps_u32,
+                            self.pool.scales_fp16,
+                            preserve_high_byte=False,
+                        )
+                self.pool.release_awake_slot(vs, overlay=overlay)
+                row = pack_mote_batch_to_2560b(
+                    psi_bx256x4=self.pool.psi_pool[vs : vs + 1],
+                    scales_bx8_fp16=self.pool.scales_fp16[vs : vs + 1],
+                    w_out_scale_b_fp16=self.pool.w_out_scale_fp16[vs : vs + 1],
+                    omega_mean_b=self.pool.omega_pool[vs : vs + 1].mean(dim=-1),
+                    omega_bx256=self.pool.omega_pool[vs : vs + 1],
+                    area_id_b=self.pool.col_area_ids[vs : vs + 1],
+                    archetype_b=self.pool.col_archetypes[vs : vs + 1],
+                    generation_b=self.mote_generation[gid : gid + 1],
+                    ahp_mask_b=self.pool.col_ahp_mask[vs : vs + 1],
+                    nf4_taps_bx256_i32=self.pool.nf4_taps_u32[vs : vs + 1],
+                )[0]
+        except Exception:
+            if popped_new_ws:
+                self._free_warm_stack.append(ws)
+            raise
+
+        prev_owner = self._dec_gid(int(self.warm_owner[ws].item()))
+        if prev_owner >= 0 and prev_owner != gid:
+            self.page_table_warm[prev_owner] = -1
         if self.is_v3_hybrid and row_width == 1:
             self.warm_slab_u8[ws, :MOTE_V3_QUIESCENT_BYTES].copy_(row)
             self.warm_slab_u8[ws, MOTE_V3_QUIESCENT_BYTES:].zero_()
@@ -1310,6 +1407,12 @@ class MultiTierSlabPager:
         self.last_touch_tick[gid] = int(current_tick)
         if router is not None and hasattr(router, "set_residency"):
             router.set_residency(gid, False)  # type: ignore[attr-defined]
+        growth_obj = getattr(self, "growth", None)
+        if growth_obj is not None:
+            rec = growth_obj.records.get(gid)
+            if rec is not None and rec.is_awake:
+                rec.is_awake = False
+                growth_obj._awake_count = max(0, growth_obj._awake_count - 1)
         self.evictions_total += 1
         return True
 
@@ -1375,79 +1478,109 @@ class MultiTierSlabPager:
 
         slots_out: List[int] = []
         deferred: List[int] = []
-        staged_by_width: Dict[int, List[Tuple[int, int, Tensor]]] = {}
-
+        # Phase 1: Pure read-only validation & staging of ALL incoming rows (ZERO state mutation!).
+        pending_entries: List[Tuple[int, int, Optional[Tensor]]] = []  # (gid, from_warm_slot_or_-2_resident, row)
+        seen_miss: set[int] = set()
         for gid in gids:
             if not (0 <= gid < self.max_virtual_motes):
                 raise IndexError(f"global_mote_id {gid} out of range [0, {self.max_virtual_motes}).")
             cur_vs = int(self.page_table_vram[gid].item())
             if cur_vs >= 0:
-                self.last_touch_tick[gid] = int(current_tick)
-                slots_out.append(cur_vs)
+                pending_entries.append((gid, -2, None))
                 continue
-
-            # Stage incoming row BEFORE evicting target_vs so exclusive 1-for-1 hot<->warm swap never clobbers gid!
+            if gid in seen_miss:
+                continue
+            seen_miss.add(gid)
             ws = int(self.page_table_warm[gid].item())
             if ws >= 0:
                 if self.is_v3_hybrid and int(self._warm_row_width_u8[ws].item()) == 1:
                     row = self.warm_slab_u8[ws : ws + 1, :MOTE_V3_QUIESCENT_BYTES].clone()
                 else:
                     row = self.warm_slab_u8[ws : ws + 1].clone()
-                from_warm_slot = ws
+                pending_entries.append((gid, ws, row))
             else:
                 row = self._read_cold_mote_row(gid).unsqueeze(0)
-                from_warm_slot = -1
+                pending_entries.append((gid, -1, row))
 
+        # Phase 2: Reserve VRAM slots (evicting victims transactionally where needed).
+        staged_by_width: Dict[int, List[Tuple[int, int, Tensor, int]]] = {}
+        committed_gids_in_burst: Dict[int, int] = {}
+        for gid, from_warm_slot, row in pending_entries:
+            if from_warm_slot == -2:
+                cur_vs = int(self.page_table_vram[gid].item())
+                self.last_touch_tick[gid] = int(current_tick)
+                slots_out.append(cur_vs)
+                continue
+            if gid in committed_gids_in_burst:
+                slots_out.append(committed_gids_in_burst[gid])
+                continue
+            assert row is not None
             target_vs = self._pop_free_vram_slot()
-            if target_vs < 0:
+            if target_vs >= 0:
+                if from_warm_slot >= 0 and self._dec_gid(int(self.warm_owner[from_warm_slot].item())) == gid:
+                    self.warm_owner[from_warm_slot] = -1
+                    self.page_table_warm[gid] = -1
+                    self.page_table_warm_width_u8[gid] = 0
+                    self._free_warm_stack.append(from_warm_slot)
+                    from_warm_slot = -1
+            else:
                 target_vs = self._find_evictable_vram_slot(current_tick, protected_gids=prot_set)
                 if target_vs < 0:
                     self.dwell_blocks_total += 1
                     deferred.append(gid)
                     continue
-                # Release gid's warm slot so evict_vram_slot_to_warm can reuse it losslessly.
-                if from_warm_slot >= 0:
+                lent_ws = False
+                prev_w = 0
+                if from_warm_slot >= 0 and self._dec_gid(int(self.warm_owner[from_warm_slot].item())) == gid:
+                    prev_w = int(self.page_table_warm_width_u8[gid].item())
                     self.warm_owner[from_warm_slot] = -1
                     self.page_table_warm[gid] = -1
+                    self.page_table_warm_width_u8[gid] = 0
                     self._free_warm_stack.append(from_warm_slot)
-                if not self.evict_vram_slot_to_warm(target_vs, current_tick, overlay=overlay, router=router):
-                    if from_warm_slot >= 0:
-                        if self._free_warm_stack and self._free_warm_stack[-1] == from_warm_slot:
-                            self._free_warm_stack.pop()
+                    lent_ws = True
+
+                def _restore_lent_warm() -> None:
+                    if lent_ws:
+                        if from_warm_slot in self._free_warm_stack:
+                            self._free_warm_stack.remove(from_warm_slot)
                         self.warm_owner[from_warm_slot] = self._enc_gid(gid)
                         self.page_table_warm[gid] = from_warm_slot
+                        self.page_table_warm_width_u8[gid] = prev_w
+
+                try:
+                    evicted = self.evict_vram_slot_to_warm(target_vs, current_tick, overlay=overlay, router=router)
+                except RuntimeError as exc:
+                    _restore_lent_warm()
+                    if "non-cold-backed" in str(exc) or "warm RAM" in str(exc):
+                        deferred.append(gid)
+                        continue
+                    raise
+                except Exception:
+                    _restore_lent_warm()
+                    raise
+                if not evicted:
+                    _restore_lent_warm()
                     deferred.append(gid)
                     continue
+                if lent_ws and self._dec_gid(int(self.warm_owner[from_warm_slot].item())) != gid:
+                    from_warm_slot = -1
                 if self._free_vram_stack and self._free_vram_stack[-1] == target_vs:
                     self._free_vram_stack.pop()
-            elif from_warm_slot >= 0:
-                # Free warm slot when promoting into exclusive VRAM residency.
-                self.warm_owner[from_warm_slot] = -1
-                self.page_table_warm[gid] = -1
-                self.page_table_warm_width_u8[gid] = 0
-                self._free_warm_stack.append(from_warm_slot)
-
-            self.pool.release_awake_slot(target_vs, overlay=overlay)
-            self.pool.acquire_awake_slot(target_vs, overlay=overlay)
-            staged_by_width.setdefault(int(row.shape[1]), []).append((gid, target_vs, row))
-
-            # Update residency bookkeeping immediately so subsequent IDs in the same burst see accurate ownership.
-            self.page_table_cold[gid] = -1
-            self.page_table_vram[gid] = target_vs
+            # Reserve target_vs in-flight so subsequent burst items never evict it.
             self.vram_owner[target_vs] = self._enc_gid(gid)
             self.vram_loaded_tick[target_vs] = int(current_tick)
-            self.last_touch_tick[gid] = int(current_tick)
-            if router is not None and hasattr(router, "set_residency"):
-                router.set_residency(gid, True)  # type: ignore[attr-defined]
-            self.prefetches_total += 1
+            prot_set.add(gid)
+            committed_gids_in_burst[gid] = target_vs
+            staged_by_width.setdefault(int(row.shape[1]), []).append((gid, target_vs, row, from_warm_slot))
             slots_out.append(target_vs)
 
-        # Group same-width staged rows -> 1 async H2D transfer -> 1 batched unpack -> scatter on device.
+        # Phase 3: Unpack & scatter tensors into device pool FIRST; commit residency tables ONLY AFTER scatter!
         dev = self.pool.device
         for row_len, items in staged_by_width.items():
             batch_rows_cpu = torch.cat([it[2] for it in items], dim=0)
             gids_batch = [it[0] for it in items]
             vs_list = [it[1] for it in items]
+            ws_list = [it[3] for it in items]
             vs_t = torch.tensor(vs_list, dtype=torch.long, device=dev)
 
             def _apply_unpacked(unpacked_d: Dict[str, Tensor], *, non_blocking: bool) -> None:
@@ -1505,12 +1638,37 @@ class MultiTierSlabPager:
                 else:
                     _apply_unpacked(unpacked, non_blocking=False)
 
-            gens_cpu = unpacked["generation"].detach().cpu()
-            for idx_b, gid_i in enumerate(gids_batch):
-                self.mote_generation[gid_i] = gens_cpu[idx_b]
+            if self.prefetch_stream is not None:
+                torch.cuda.current_stream(self.pool.device).wait_stream(self.prefetch_stream)
 
-        if self.prefetch_stream is not None:
-            torch.cuda.current_stream(self.pool.device).wait_stream(self.prefetch_stream)
+            gens_cpu = unpacked["generation"].detach().cpu()
+            growth_obj = getattr(self, "growth", None)
+            for idx_b, (gid_i, target_vs, from_ws) in enumerate(zip(gids_batch, vs_list, ws_list)):
+                if from_ws >= 0 and self._dec_gid(int(self.warm_owner[from_ws].item())) == gid_i:
+                    self.warm_owner[from_ws] = -1
+                    self.page_table_warm[gid_i] = -1
+                    self.page_table_warm_width_u8[gid_i] = 0
+                    self._free_warm_stack.append(from_ws)
+                elif from_ws >= 0 and int(self.page_table_warm[gid_i].item()) == -1:
+                    self.page_table_warm_width_u8[gid_i] = 0
+                self.pool.release_awake_slot(target_vs, overlay=overlay)
+                self.pool.acquire_awake_slot(target_vs, overlay=overlay)
+                self.page_table_cold[gid_i] = -1
+                self.page_table_vram[gid_i] = target_vs
+                self.vram_owner[target_vs] = self._enc_gid(gid_i)
+                self.vram_loaded_tick[target_vs] = int(current_tick)
+                self.last_touch_tick[gid_i] = int(current_tick)
+                self.mote_generation[gid_i] = gens_cpu[idx_b]
+                if router is not None and hasattr(router, "set_residency"):
+                    router.set_residency(gid_i, True)  # type: ignore[attr-defined]
+                if growth_obj is not None:
+                    rec = growth_obj.records.get(gid_i)
+                    if rec is not None and not rec.is_awake:
+                        rec.is_awake = True
+                        rec.last_routed_tick = int(current_tick)
+                        growth_obj._awake_count += 1
+                self.prefetches_total += 1
+
         return slots_out, deferred
 
     def flush_warm_range_to_cold_sleep(self, warm_slots: Sequence[int]) -> List[int]:

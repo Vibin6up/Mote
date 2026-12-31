@@ -56,7 +56,7 @@ __device__ __forceinline__ float4 qmul(float4 a, float4 b) {
 
 __device__ __forceinline__ float4 qmul_conj_rhs(float4 h, float4 q) {
     float4 o;
-    o.x = 0.0f;
+    o.x = h.x * q.x + h.y * q.y + h.z * q.z + h.w * q.w;
     o.y = -h.x * q.y + h.y * q.x - h.z * q.w + h.w * q.z;
     o.z = -h.x * q.z + h.y * q.w + h.z * q.x - h.w * q.y;
     o.w = -h.x * q.w - h.y * q.z + h.z * q.y + h.w * q.x;
@@ -133,6 +133,7 @@ void mote_laminar_sparse_step_kernel(
     __shared__ float s_sst_e;
     __shared__ float s_vip_e;
     __shared__ float s_fb_e;
+    __shared__ float s_ff_te;
     __shared__ float s_l6_e;
     __shared__ float s_phi_sum;
     __shared__ float4 s_l23_sum;
@@ -147,13 +148,15 @@ void mote_laminar_sparse_step_kernel(
     const int raw_awake = col_awake_slots[col_id];
     const int awake_slot = (raw_awake >= 0 && raw_awake < max_awake) ? raw_awake : -1;
     const int ahp_on = static_cast<int>(col_ahp_mask[col_id]);
-    const float w_out_s = (w_out_scale_fp16 != nullptr) ? __half2float(w_out_scale_fp16[col_id]) : 1.0f;
+    const float w_out_raw = (w_out_scale_fp16 != nullptr) ? __half2float(w_out_scale_fp16[col_id]) : 1.0f;
+    const float w_out_s = isfinite(w_out_raw) ? fminf(16.0f, fmaxf(1e-4f, w_out_raw)) : 1.0f;
 
     const int64_t col_base = static_cast<int64_t>(col_id) * 256LL;
     float4 psi = psi_pool[col_base + tid];
 
     const uint32_t tap_word = nf4_taps_u32[col_base + tid];
-    const float w_scale = __half2float(scales_fp16[static_cast<int64_t>(col_id) * 8LL + warp_id]);
+    const float w_sc_raw = __half2float(scales_fp16[static_cast<int64_t>(col_id) * 8LL + warp_id]);
+    const float w_scale = isfinite(w_sc_raw) ? w_sc_raw : 0.25f;
 
     const float omega_raw = omega_pool[col_base + tid];
     const float omega_eff = (warp_id == 4 || warp_id == 5) ? (0.25f * omega_raw) : omega_raw;
@@ -166,7 +169,8 @@ void mote_laminar_sparse_step_kernel(
     const float4 ff_drv = (warp_id <= 1 && areal_ff != nullptr && ff_stride >= 64)
         ? areal_ff[area_id * ff_stride + tid]
         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const float4 fb_drv = (warp_id == 4 && areal_fb != nullptr && fb_stride >= 32)
+    const float ff_te = fmaf(ff_drv.y, ff_drv.y, fmaf(ff_drv.z, ff_drv.z, ff_drv.w * ff_drv.w));
+    const float4 fb_drv = ((warp_id == 4 || (warp_id == 7 && lane_id >= 16)) && areal_fb != nullptr && fb_stride >= 32)
         ? areal_fb[area_id * fb_stride + lane_id]
         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float fb_energy = fmaf(fb_drv.x, fb_drv.x, fmaf(fb_drv.y, fb_drv.y, fmaf(fb_drv.z, fb_drv.z, fb_drv.w * fb_drv.w)));
@@ -177,14 +181,16 @@ void mote_laminar_sparse_step_kernel(
         ? ((static_cast<int64_t>(awake_slot) * 256LL + tid) * 6LL)
         : -1LL;
 
-    float g_plast_last = 0.0f;
     const float half_dt_gamma = 0.5f * dt * gamma;
 
     for (int st = 0; st < steps; ++st) {
         s_psi[tid] = psi;
         const float phi_cur = fmaf(psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w)));
 
-        if (warp_id == 4) {
+        if (warp_id == 0) {
+            const float ff_s = warp_sum32(ff_te);
+            if (lane_id == 0) s_ff_te = ff_s * (1.0f / 32.0f);
+        } else if (warp_id == 4) {
             const float fb_s = warp_sum32(fb_energy);
             if (lane_id == 0) s_fb_e = fb_s * (1.0f / 32.0f);
         } else if (warp_id == 5) {
@@ -195,10 +201,8 @@ void mote_laminar_sparse_step_kernel(
             if (lane_id == 0) s_pv_e = sum_pv * (1.0f / 32.0f);
         } else if (warp_id == 7) {
             const float sst_part = warp_sum32((lane_id < 16) ? phi_cur : 0.0f);
-            const float vip_part = warp_sum32((lane_id >= 16) ? phi_cur : 0.0f);
             if (lane_id == 0) {
                 s_sst_e = sst_part * (1.0f / 16.0f);
-                s_vip_e = vip_part * (1.0f / 16.0f);
             }
         }
         __syncthreads();
@@ -206,8 +210,8 @@ void mote_laminar_sparse_step_kernel(
         const float pv_shunt = __frcp_rn(fmaf(g_pv, s_pv_e, 1.0f));
         const float l6_prec = fmaf(0.5f, s_l6_e, 0.75f);
         const float fb_e_cur = s_fb_e;
+        const float ff_te_cur = s_ff_te;
         const float sst_e_cur = s_sst_e;
-        g_plast_last = fmaxf(0.0f, s_vip_e - sst_e_cur);
 
         float rx = 0.0f, ry = 0.0f, rz = 0.0f, rw = 0.0f;
         #pragma unroll
@@ -230,11 +234,7 @@ void mote_laminar_sparse_step_kernel(
                 rw = fmaf(coeff, qj.w, rw);
             }
         }
-        // Prevent any fast warp from overwriting s_psi[tid] on st+1 before slow warps finish reading neighbors.
-        if (st + 1 < steps) {
-            __syncthreads();
-        }
-
+        // Prevent fast warps from overwriting s_psi or shared scalar summaries before slow warps finish.
         const float exc_gain = (warp_id <= 5) ? pv_shunt : 1.0f;
         float hx = exc_gain * rx;
         float hy = exc_gain * ry;
@@ -256,6 +256,13 @@ void mote_laminar_sparse_step_kernel(
             hy = fmaf(bac_s, fb_drv.y, hy);
             hz = fmaf(bac_s, fb_drv.z, hz);
             hw = fmaf(bac_s, fb_drv.w, hw);
+        }
+        if (warp_id == 7 && lane_id >= 16) {
+            const float vip_nov = fminf(2.0f, 3.5f * (ff_te_cur + fb_e_cur));
+            hx = fmaf(lambda_anc, fb_drv.x, fmaf(vip_nov, psi.x, hx));
+            hy = fmaf(lambda_anc, fb_drv.y, fmaf(vip_nov, psi.y, hy));
+            hz = fmaf(lambda_anc, fb_drv.z, fmaf(vip_nov, psi.z, hz));
+            hw = fmaf(lambda_anc, fb_drv.w, fmaf(vip_nov, psi.w, hw));
         }
         if (warp_id == 4 || warp_id == 5) {
             const float sst_damp = __frcp_rn(fmaf(0.25f, sst_e_cur, 1.0f));
@@ -296,6 +303,13 @@ void mote_laminar_sparse_step_kernel(
         );
 
         // Zero-spinor + NaN/Inf re-seed prevents permanent trap or NaN poisoning (enforcing Theorem 6)
+        if (isfinite(psi.x) && isfinite(psi.y) && isfinite(psi.z) && isfinite(psi.w)) {
+            const float m_abs = fmaxf(fmaxf(fabsf(psi.x), fabsf(psi.y)), fmaxf(fabsf(psi.z), fabsf(psi.w)));
+            if (m_abs > 1e18f) {
+                const float pre = 1.0e6f / m_abs;
+                psi = make_float4(psi.x * pre, psi.y * pre, psi.z * pre, psi.w * pre);
+            }
+        }
         float phi_raw = fmaf(psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w)));
         if (!(phi_raw >= 1e-12f && isfinite(phi_raw))) {
             psi = make_float4(0.2f, 0.0f, 0.0f, 0.0f);
@@ -306,7 +320,11 @@ void mote_laminar_sparse_step_kernel(
         const float phi = fminf(phi_max, fmaxf(0.04f, phi_raw));
         const float w_quad = phi * (1.0f - phi);
         const float d_eff = d_base * fmaf(wk_kappa, w_quad, 1.0f);
+        const float u_rad = isfinite(trq.x) ? fminf(1.0f, fmaxf(-1.0f, 1.5f * trq.x)) : 0.0f;
         float d_phi = dt * d_eff * w_quad * (2.0f * phi - 1.0f);
+        if (d_base > 0.0f) {
+            d_phi += dt * (1.2f * d_base) * w_quad * u_rad - dt * (2.6f * d_base) * w_quad * (phi - 0.5f);
+        }
         if (ahp_on != 0 && gamma_ahp > 0.0f) {
             d_phi -= dt * gamma_ahp * (phi - 0.5f);
         }
@@ -324,6 +342,11 @@ void mote_laminar_sparse_step_kernel(
                 psi = make_float4(psi.x * 0.25f, psi.y * 0.25f, psi.z * 0.25f, psi.w * 0.25f);
                 phi_raw *= 0.0625f;
             }
+            if (phi_raw < lo_rr || phi_raw > hi_rr) {
+                const float rescue = sqrtf(phi_new / fmaxf(1e-30f, phi_raw));
+                psi = make_float4(psi.x * rescue, psi.y * rescue, psi.z * rescue, psi.w * rescue);
+                phi_raw = phi_new;
+            }
         }
         const float sc1 = (phi_raw + 3.0f * phi_new) * __frcp_rn(3.0f * phi_raw + phi_new);
         psi = make_float4(psi.x * sc1, psi.y * sc1, psi.z * sc1, psi.w * sc1);
@@ -336,12 +359,26 @@ void mote_laminar_sparse_step_kernel(
             const float sc3 = (phi_mid2 + 3.0f * phi_new) * __frcp_rn(3.0f * phi_mid2 + phi_new);
             psi = make_float4(psi.x * sc3, psi.y * sc3, psi.z * sc3, psi.w * sc3);
         }
+        // Complete all shared-memory reads (s_psi and scalar summaries) before next sub-step writes.
+        if (st + 1 < steps) {
+            __syncthreads();
+        }
     }
+    // Complete final sub-step shared-memory reads before epilogue writes s_sst_e / s_vip_e / s_phi_sum.
+    __syncthreads();
 
     psi_pool[col_base + tid] = psi;
 
     const float phi_f = fmaf(psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w)));
     const float w_phi = warp_sum32(phi_f);
+    if (warp_id == 7) {
+        const float sst_f = warp_sum32((lane_id < 16) ? phi_f : 0.0f);
+        const float vip_f = warp_sum32((lane_id >= 16) ? phi_f : 0.0f);
+        if (lane_id == 0) {
+            s_sst_e = sst_f * (1.0f / 16.0f);
+            s_vip_e = vip_f * (1.0f / 16.0f);
+        }
+    }
     if (tid == 0) {
         s_phi_sum = 0.0f;
         s_l23_sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -376,7 +413,7 @@ void mote_laminar_sparse_step_kernel(
 
     if (tid == 0) {
         if (out_phi_mean != nullptr) out_phi_mean[b] = s_phi_sum * (1.0f / 256.0f);
-        if (out_g_plast != nullptr) out_g_plast[b] = g_plast_last;
+        if (out_g_plast != nullptr) out_g_plast[b] = fmaxf(0.0f, s_vip_e - s_sst_e);
         if (out_l23_err != nullptr) {
             const float s23 = (1.0f / 64.0f) * w_out_s;
             out_l23_err[b] = make_float4(
@@ -467,6 +504,7 @@ void mote_laminar_sparse_step_v2_kernel(
     __shared__ float s_sst_e;
     __shared__ float s_vip_e;
     __shared__ float s_fb_e;
+    __shared__ float s_ff_te;
     __shared__ float s_l6_e;
     __shared__ float s_phi_sum;
     __shared__ float4 s_l23_sum;
@@ -483,8 +521,10 @@ void mote_laminar_sparse_step_v2_kernel(
     const int ahp_on = static_cast<int>(col_ahp_mask[col_id]);
 
     const int64_t meta_base = static_cast<int64_t>(col_id) * 512LL;
-    const float w_scale = __half2float(scales_meta_fp16[meta_base + warp_id]);
-    const float w_out_s = __half2float(scales_meta_fp16[meta_base + 8]);
+    const float w_sc_raw = __half2float(scales_meta_fp16[meta_base + warp_id]);
+    const float w_scale = isfinite(w_sc_raw) ? w_sc_raw : 0.25f;
+    const float w_out_raw = __half2float(scales_meta_fp16[meta_base + 8]);
+    const float w_out_s = isfinite(w_out_raw) ? fminf(16.0f, fmaxf(1e-4f, w_out_raw)) : 1.0f;
     const float om_min_raw = __half2float(scales_meta_fp16[meta_base + 9]);
     const float om_span_raw = __half2float(scales_meta_fp16[meta_base + 10]);
     const float om_min = isfinite(om_min_raw) ? om_min_raw : 0.0f;
@@ -512,7 +552,8 @@ void mote_laminar_sparse_step_v2_kernel(
     const float4 ff_drv = (warp_id <= 1 && areal_ff != nullptr && ff_stride >= 64)
         ? areal_ff[area_id * ff_stride + tid]
         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const float4 fb_drv = (warp_id == 4 && areal_fb != nullptr && fb_stride >= 32)
+    const float ff_te = fmaf(ff_drv.y, ff_drv.y, fmaf(ff_drv.z, ff_drv.z, ff_drv.w * ff_drv.w));
+    const float4 fb_drv = ((warp_id == 4 || (warp_id == 7 && lane_id >= 16)) && areal_fb != nullptr && fb_stride >= 32)
         ? areal_fb[area_id * fb_stride + lane_id]
         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float fb_energy = fmaf(fb_drv.x, fb_drv.x, fmaf(fb_drv.y, fb_drv.y, fmaf(fb_drv.z, fb_drv.z, fb_drv.w * fb_drv.w)));
@@ -531,14 +572,16 @@ void mote_laminar_sparse_step_v2_kernel(
             psi = unit_mode ? make_float4(1.0f, 0.0f, 0.0f, 0.0f) : make_float4(0.2f, 0.0f, 0.0f, 0.0f);
         }
     }
-    float g_plast_last = 0.0f;
     const float half_dt_gamma = 0.5f * dt * gamma;
 
     for (int st = 0; st < steps; ++st) {
         s_psi[tid] = psi;
         const float phi_cur = fmaf(psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w)));
 
-        if (warp_id == 4) {
+        if (warp_id == 0) {
+            const float ff_s = warp_sum32(ff_te);
+            if (lane_id == 0) s_ff_te = ff_s * (1.0f / 32.0f);
+        } else if (warp_id == 4) {
             const float fb_s = warp_sum32(fb_energy);
             if (lane_id == 0) s_fb_e = fb_s * (1.0f / 32.0f);
         } else if (warp_id == 5) {
@@ -549,10 +592,8 @@ void mote_laminar_sparse_step_v2_kernel(
             if (lane_id == 0) s_pv_e = sum_pv * (1.0f / 32.0f);
         } else if (warp_id == 7) {
             const float sst_part = warp_sum32((lane_id < 16) ? phi_cur : 0.0f);
-            const float vip_part = warp_sum32((lane_id >= 16) ? phi_cur : 0.0f);
             if (lane_id == 0) {
                 s_sst_e = sst_part * (1.0f / 16.0f);
-                s_vip_e = vip_part * (1.0f / 16.0f);
             }
         }
         __syncthreads();
@@ -560,8 +601,8 @@ void mote_laminar_sparse_step_v2_kernel(
         const float pv_shunt = __frcp_rn(fmaf(g_pv, s_pv_e, 1.0f));
         const float l6_prec = fmaf(0.5f, s_l6_e, 0.75f);
         const float fb_e_cur = s_fb_e;
+        const float ff_te_cur = s_ff_te;
         const float sst_e_cur = s_sst_e;
-        g_plast_last = fmaxf(0.0f, s_vip_e - sst_e_cur);
 
         float rx = 0.0f, ry = 0.0f, rz = 0.0f, rw = 0.0f;
         if (j_scale != 0.0f) {
@@ -585,10 +626,6 @@ void mote_laminar_sparse_step_v2_kernel(
                 }
             }
         }
-        if (st + 1 < steps) {
-            __syncthreads();
-        }
-
         const float exc_gain = (warp_id <= 5) ? pv_shunt : 1.0f;
         float hx = exc_gain * rx;
         float hy = exc_gain * ry;
@@ -608,6 +645,13 @@ void mote_laminar_sparse_step_v2_kernel(
             hy = fmaf(bac_s, fb_drv.y, hy);
             hz = fmaf(bac_s, fb_drv.z, hz);
             hw = fmaf(bac_s, fb_drv.w, hw);
+        }
+        if (warp_id == 7 && lane_id >= 16) {
+            const float vip_nov = fminf(2.0f, 3.5f * (ff_te_cur + fb_e_cur));
+            hx = fmaf(lambda_anc, fb_drv.x, fmaf(vip_nov, psi.x, hx));
+            hy = fmaf(lambda_anc, fb_drv.y, fmaf(vip_nov, psi.y, hy));
+            hz = fmaf(lambda_anc, fb_drv.z, fmaf(vip_nov, psi.z, hz));
+            hw = fmaf(lambda_anc, fb_drv.w, fmaf(vip_nov, psi.w, hw));
         }
         if (warp_id == 4 || warp_id == 5) {
             const float sst_damp = __frcp_rn(fmaf(0.25f, sst_e_cur, 1.0f));
@@ -671,6 +715,13 @@ void mote_laminar_sparse_step_v2_kernel(
                 psi = bf16_round4(make_float4(psi.x * pol, psi.y * pol, psi.z * pol, psi.w * pol));
             }
         } else {
+            if (isfinite(psi.x) && isfinite(psi.y) && isfinite(psi.z) && isfinite(psi.w)) {
+                const float m_abs = fmaxf(fmaxf(fabsf(psi.x), fabsf(psi.y)), fmaxf(fabsf(psi.z), fabsf(psi.w)));
+                if (m_abs > 1e18f) {
+                    const float pre = 1.0e6f / m_abs;
+                    psi = make_float4(psi.x * pre, psi.y * pre, psi.z * pre, psi.w * pre);
+                }
+            }
             if (!(phi_raw >= 1e-12f && isfinite(phi_raw))) {
                 psi = make_float4(0.2f, 0.0f, 0.0f, 0.0f);
                 phi_raw = 0.04f;
@@ -679,7 +730,11 @@ void mote_laminar_sparse_step_v2_kernel(
             const float phi = fminf(phi_max, fmaxf(0.04f, phi_raw));
             const float w_quad = phi * (1.0f - phi);
             const float d_eff = d_base * fmaf(wk_kappa, w_quad, 1.0f);
+            const float u_rad = isfinite(trq.x) ? fminf(1.0f, fmaxf(-1.0f, 1.5f * trq.x)) : 0.0f;
             float d_phi = dt * d_eff * w_quad * (2.0f * phi - 1.0f);
+            if (d_base > 0.0f) {
+                d_phi += dt * (1.2f * d_base) * w_quad * u_rad - dt * (2.6f * d_base) * w_quad * (phi - 0.5f);
+            }
             if (ahp_on != 0 && gamma_ahp > 0.0f) {
                 d_phi -= dt * gamma_ahp * (phi - 0.5f);
             }
@@ -695,6 +750,11 @@ void mote_laminar_sparse_step_v2_kernel(
                 for (int rr = 0; rr < 12 && phi_raw > hi_rr; ++rr) {
                     psi = make_float4(psi.x * 0.25f, psi.y * 0.25f, psi.z * 0.25f, psi.w * 0.25f);
                     phi_raw *= 0.0625f;
+                }
+                if (phi_raw < lo_rr || phi_raw > hi_rr) {
+                    const float rescue = sqrtf(phi_new / fmaxf(1e-30f, phi_raw));
+                    psi = make_float4(psi.x * rescue, psi.y * rescue, psi.z * rescue, psi.w * rescue);
+                    phi_raw = phi_new;
                 }
             }
             const float sc1 = (phi_raw + 3.0f * phi_new) * __frcp_rn(3.0f * phi_raw + phi_new);
@@ -718,7 +778,13 @@ void mote_laminar_sparse_step_v2_kernel(
             }
             psi = bf16_round4(psi);
         }
+        // Complete all shared-memory reads (s_psi and scalar summaries) before next sub-step writes.
+        if (st + 1 < steps) {
+            __syncthreads();
+        }
     }
+    // Complete final sub-step shared-memory reads before epilogue writes s_sst_e / s_vip_e / s_phi_sum.
+    __syncthreads();
 
     psi_pool_bf16[psi_off + 0] = __float2bfloat16(psi.x);
     psi_pool_bf16[psi_off + 1] = __float2bfloat16(psi.y);
@@ -727,6 +793,14 @@ void mote_laminar_sparse_step_v2_kernel(
 
     const float phi_f = fmaf(psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w)));
     const float w_phi = warp_sum32(phi_f);
+    if (warp_id == 7) {
+        const float sst_f = warp_sum32((lane_id < 16) ? phi_f : 0.0f);
+        const float vip_f = warp_sum32((lane_id >= 16) ? phi_f : 0.0f);
+        if (lane_id == 0) {
+            s_sst_e = sst_f * (1.0f / 16.0f);
+            s_vip_e = vip_f * (1.0f / 16.0f);
+        }
+    }
     if (tid == 0) {
         s_phi_sum = 0.0f;
         s_l23_sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -761,7 +835,7 @@ void mote_laminar_sparse_step_v2_kernel(
 
     if (tid == 0) {
         if (out_phi_mean != nullptr) out_phi_mean[b] = s_phi_sum * (1.0f / 256.0f);
-        if (out_g_plast != nullptr) out_g_plast[b] = g_plast_last;
+        if (out_g_plast != nullptr) out_g_plast[b] = fmaxf(0.0f, s_vip_e - s_sst_e);
         if (out_l23_err != nullptr) {
             const float s23 = (1.0f / 64.0f) * w_out_s;
             out_l23_err[b] = make_float4(

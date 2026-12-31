@@ -65,7 +65,12 @@ def parse_ptxas_spills(ptxas_stderr: str) -> Dict[str, int]:
     spill_s = [int(m) for m in re.findall(r"(\d+)\s+bytes\s+spill\s+stores", ptxas_stderr)]
     spill_l = [int(m) for m in re.findall(r"(\d+)\s+bytes\s+spill\s+loads", ptxas_stderr)]
     regs = [int(m) for m in re.findall(r"Used\s+(\d+)\s+registers", ptxas_stderr)]
-    verified = bool(stack_vals or spill_s or spill_l or regs)
+    verified = (
+        bool(regs)
+        and (len(stack_vals) == len(regs))
+        and (len(spill_s) == len(regs))
+        and (len(spill_l) == len(regs))
+    )
     return {
         "max_stack_bytes": max(stack_vals, default=0),
         "max_spill_stores": max(spill_s, default=0),
@@ -265,10 +270,60 @@ def _ptr(t: Optional[torch.Tensor]) -> ctypes.c_void_p:
     return ctypes.c_void_p(int(t.data_ptr()))
 
 
-def _stream_ptr(stream: Optional[torch.cuda.Stream]) -> ctypes.c_void_p:
-    if stream is None:
-        return ctypes.c_void_p(0)
-    return ctypes.c_void_p(int(stream.cuda_stream))
+def _stream_ptr(
+    stream: Optional[torch.cuda.Stream],
+    device: Optional[torch.device] = None,
+) -> ctypes.c_void_p:
+    if stream is not None:
+        return ctypes.c_void_p(int(stream.cuda_stream))
+    if torch.cuda.is_available():
+        return ctypes.c_void_p(int(torch.cuda.current_stream(device).cuda_stream))
+    return ctypes.c_void_p(0)
+
+
+def _validate_ffi_common(
+    *,
+    dev: torch.device,
+    active_ids: torch.Tensor,
+    col_area_ids: torch.Tensor,
+    col_archetypes: torch.Tensor,
+    col_awake_slots: torch.Tensor,
+    col_ahp_mask: torch.Tensor,
+    out_phi_mean: torch.Tensor,
+    out_g_plast: torch.Tensor,
+    out_l23_err: torch.Tensor,
+    out_l5_out: torch.Tensor,
+    n_motes: int,
+) -> int:
+    k_active = int(active_ids.numel())
+    if k_active <= 0 or active_ids.ndim != 1:
+        raise ValueError(f"active_ids must be 1D non-empty, got shape {tuple(active_ids.shape)}.")
+    if not (active_ids.is_cuda and active_ids.device == dev and active_ids.is_contiguous() and active_ids.dtype == torch.int32):
+        raise ValueError("active_ids must be a contiguous int32 tensor on the target CUDA device.")
+    for name, t, dt in (
+        ("col_area_ids", col_area_ids, torch.int32),
+        ("col_archetypes", col_archetypes, torch.uint8),
+        ("col_awake_slots", col_awake_slots, torch.int32),
+        ("col_ahp_mask", col_ahp_mask, torch.uint8),
+    ):
+        if not (t.is_cuda and t.device == dev and t.is_contiguous() and t.dtype == dt and t.ndim == 1 and int(t.shape[0]) >= int(n_motes)):
+            raise ValueError(f"{name} must be contiguous {dt} 1D (>= {n_motes}) on {dev}.")
+    for name, t, exp_tail in (
+        ("out_phi_mean", out_phi_mean, ()),
+        ("out_g_plast", out_g_plast, ()),
+        ("out_l23_err", out_l23_err, (4,)),
+        ("out_l5_out", out_l5_out, (4,)),
+    ):
+        if not (
+            t.is_cuda
+            and t.device == dev
+            and t.is_contiguous()
+            and t.dtype == torch.float32
+            and t.shape[1:] == exp_tail
+            and int(t.shape[0]) >= k_active
+        ):
+            raise ValueError(f"{name} must be contiguous float32 with shape (>={k_active}, *{exp_tail}) on {dev}.")
+    return k_active
 
 
 def configure_tier0_l2_persist(
@@ -282,7 +337,7 @@ def configure_tier0_l2_persist(
             _ptr(tier0_buf),
             ctypes.c_size_t(tier0_buf.numel() * tier0_buf.element_size()),
             int(dev_idx),
-            _stream_ptr(stream),
+            _stream_ptr(stream, tier0_buf.device),
         )
     )
 
@@ -292,7 +347,8 @@ def reset_tier0_l2_persist(
     stream: Optional[torch.cuda.Stream] = None,
 ) -> int:
     lib, _ = build_and_load_sm86_lib()
-    return int(lib.mote_reset_l2_persist(int(device_id), _stream_ptr(stream)))
+    dev = torch.device(f"cuda:{int(device_id)}") if torch.cuda.is_available() else None
+    return int(lib.mote_reset_l2_persist(int(device_id), _stream_ptr(stream, dev)))
 
 
 def launch_laminar_sparse_step(
@@ -331,9 +387,25 @@ def launch_laminar_sparse_step(
     gamma_ahp: float = 1.2,
     stream: Optional[torch.cuda.Stream] = None,
 ) -> int:
+    if not (psi_pool.is_cuda and psi_pool.is_contiguous() and psi_pool.dtype == torch.float32):
+        raise ValueError("psi_pool must be a contiguous CUDA float32 tensor.")
+    if tuple(psi_pool.shape) != (int(n_motes), 256, 4):
+        raise ValueError(f"Expected psi_pool shape ({n_motes}, 256, 4), got {tuple(psi_pool.shape)}.")
+    k_active = _validate_ffi_common(
+        dev=psi_pool.device,
+        active_ids=active_ids,
+        col_area_ids=col_area_ids,
+        col_archetypes=col_archetypes,
+        col_awake_slots=col_awake_slots,
+        col_ahp_mask=col_ahp_mask,
+        out_phi_mean=out_phi_mean,
+        out_g_plast=out_g_plast,
+        out_l23_err=out_l23_err,
+        out_l5_out=out_l5_out,
+        n_motes=n_motes,
+    )
     lib, _ = build_and_load_sm86_lib()
     dev_idx = psi_pool.device.index or 0
-    k_active = int(active_ids.numel())
     return int(
         lib.launch_mote_laminar_sparse_step(
             _ptr(psi_pool),
@@ -370,7 +442,7 @@ def launch_laminar_sparse_step(
             ctypes.c_float(wk_kappa),
             ctypes.c_float(phi_max),
             ctypes.c_float(gamma_ahp),
-            _stream_ptr(stream),
+            _stream_ptr(stream, psi_pool.device),
         )
     )
 
@@ -424,13 +496,25 @@ def launch_laminar_sparse_step_v2(
         raise ValueError("scales_meta_fp16 must be a contiguous CUDA float16 tensor.")
     if tuple(scales_meta_fp16.shape) != (int(n_motes), 512):
         raise ValueError(f"Expected scales_meta_fp16 shape ({n_motes}, 512), got {tuple(scales_meta_fp16.shape)}.")
+    k_active = _validate_ffi_common(
+        dev=psi_pool_bf16.device,
+        active_ids=active_ids,
+        col_area_ids=col_area_ids,
+        col_archetypes=col_archetypes,
+        col_awake_slots=col_awake_slots,
+        col_ahp_mask=col_ahp_mask,
+        out_phi_mean=out_phi_mean,
+        out_g_plast=out_g_plast,
+        out_l23_err=out_l23_err,
+        out_l5_out=out_l5_out,
+        n_motes=n_motes,
+    )
     ff_st = int(areal_ff.shape[1]) if (ff_stride is None and areal_ff is not None) else int(ff_stride or 64)
     fb_st = int(areal_fb.shape[1]) if (fb_stride is None and areal_fb is not None) else int(fb_stride or 32)
     lib, _ = build_and_load_sm86_lib()
     if not hasattr(lib, "launch_mote_laminar_sparse_step_v2"):
         raise RuntimeError("Loaded CUDA library does not export launch_mote_laminar_sparse_step_v2.")
     dev_idx = psi_pool_bf16.device.index or 0
-    k_active = int(active_ids.numel())
     return int(
         lib.launch_mote_laminar_sparse_step_v2(
             _ptr(psi_pool_bf16),
@@ -467,7 +551,7 @@ def launch_laminar_sparse_step_v2(
             ctypes.c_float(gamma_ahp),
             ctypes.c_float(step_gain),
             int(1 if polish_enabled else 0),
-            _stream_ptr(stream),
+            _stream_ptr(stream, psi_pool_bf16.device),
         )
     )
 

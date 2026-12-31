@@ -66,6 +66,16 @@ theorem gyrencephalic_column_budding_zero_step0_wave_shock
     wHalf * state + wHalf * state = (wHalf + wHalf) * state := by
   rw [Int.add_mul]
 
+/-- Companion D2 area-mean readout invariance: preserving full outgoing scale wFull across
+    1 -> 2 symmetric mitotic budding yields exact zero step-0 shock under 1/counts area mean
+    whether both sisters ((wFull*s + wFull*s)/2) or one routed sister ((wFull*s)/1) fire. -/
+example (wFull state : Int) :
+    (wFull * state + wFull * state) / 2 = wFull * state ∧
+    (wFull * state) / 1 = wFull * state := by
+  have h2 : wFull * state + wFull * state = (wFull * state) * 2 := by omega
+  rw [h2]
+  exact ⟨Int.mul_ediv_cancel (wFull * state) (by decide), Int.ediv_one (wFull * state)⟩
+
 /-- Theorem 4: 3-tier metabolic partition (nTotal = nAwake + nQuiescent): positive basal
     ATP cost bounds concurrently awake BF16-plastic Motes while zero-cost quiescent
     hibernation allows total tissue to grow freely to 66.7M+ Motes (17.08B+ neurons). -/

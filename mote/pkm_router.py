@@ -141,6 +141,11 @@ class ProductKeyThalamicRouter:
             if tuple(codebooks_fp16.shape) != (3, 1024, 42):
                 raise ValueError(f"Expected (3, 1024, 42), got {tuple(codebooks_fp16.shape)}.")
             self.codebooks = codebooks_fp16
+            if not bool(self.codebooks.any().item()):
+                gen = torch.Generator(device="cpu").manual_seed(seed)
+                raw = torch.randn((3, 1024, 42), generator=gen, dtype=torch.float32)
+                raw = raw / raw.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                self.codebooks.copy_(raw.to(device=self.codebooks.device, dtype=self.codebooks.dtype))
         else:
             gen = torch.Generator(device="cpu").manual_seed(seed)
             raw = torch.randn((3, 1024, 42), generator=gen, dtype=torch.float32)

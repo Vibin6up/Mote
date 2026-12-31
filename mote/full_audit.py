@@ -34,8 +34,10 @@ from mote.column_engine import (
 from mote.column_spec import (
     MOTE_SUBSTRATE_VERSION,
     TILE_FORMAT_V3_GENOMIC_TERNARY,
+    TILE_FORMAT_V3_HYBRID_PFC_NF4,
 )
 from mote.cuda_kernels import build_and_load_sm86_lib
+from mote.dream_node import BlindEvalProbe, ShadowDreamVerifierNode
 from mote.growth import certify_productive_arbor_seed
 from mote.nf4 import (
     INT32_L1_SAFE_MAX_TERNARY_MACS,
@@ -45,7 +47,7 @@ from mote.nf4 import (
     unpack_base3_6tap_10bit,
 )
 from mote.scale_bench import run_five_rung_scale_benchmark
-from mote.tori import ToriMind
+from mote.tori import ToriMind, ToriSeedConfig
 from mote.zpd_curriculum import UniversalZPDCurriculumScheduler, build_tier_a_seed_spine
 from mote.zpd_dag import validate_feedback_safe_weighted_rank
 
@@ -244,6 +246,11 @@ def _audit_lean_lock(lean_dir: Optional[Path] = None, *, check_axioms: bool = Tr
             meta_errors.append(f"unlocked_{mname}")
         elif hashlib.sha256(mp.read_bytes()).hexdigest() != meta_files[mname]:
             hash_mismatches.append(mname)
+        elif mname == "lean-toolchain":
+            tc_txt = mp.read_text(encoding="utf-8").strip()
+            exp_ver = str(lock.get("lean_version", "")).strip()
+            if exp_ver and exp_ver not in tc_txt:
+                meta_errors.append("lean_toolchain_version_mismatch")
 
     thm_count = 0
     for fname, expected_sha in files_map.items():
@@ -261,6 +268,8 @@ def _audit_lean_lock(lean_dir: Optional[Path] = None, *, check_axioms: bool = Tr
             if re.search(pat, stripped):
                 banned_hits.append(f"{fname}:{pat}")
         expected_thms = [str(t) for t in theorems_map.get(fname, [])]
+        if len(expected_thms) != len(set(expected_thms)):
+            theorem_errors.append(f"{fname}:duplicate_theorems")
         for tname in expected_thms:
             if not re.search(rf"\btheorem\s+{re.escape(tname)}\b", stripped):
                 theorem_errors.append(f"{fname}:missing:{tname}")
@@ -272,6 +281,12 @@ def _audit_lean_lock(lean_dir: Optional[Path] = None, *, check_axioms: bool = Tr
         extra = sorted(set(public_thms) - set(expected_thms))
         if extra:
             theorem_errors.append(f"{fname}:unlocked:{','.join(extra)}")
+        if check_axioms:
+            olean = target_dir / ".lake" / "build" / "lib" / fname.replace(".lean", ".olean")
+            if not olean.is_file():
+                meta_errors.append(f"missing_olean:{fname}")
+            elif olean.stat().st_mtime + 1e-3 < fpath.stat().st_mtime:
+                meta_errors.append(f"stale_olean:{fname}")
 
     ax_res: Dict[str, Any] = {"ok": True, "skipped": True, "audited_theorems": 0}
     if check_axioms and len(meta_errors) == 0 and len(hash_mismatches) == 0 and len(banned_hits) == 0 and len(theorem_errors) == 0:
@@ -303,13 +318,13 @@ def _audit_lean_lock(lean_dir: Optional[Path] = None, *, check_axioms: bool = Tr
     }
 
 
-def _audit_cuda_kernel(dev_str: str) -> Dict[str, Any]:
+def _audit_cuda_kernel(dev_str: str, *, mode: str = "standard") -> Dict[str, Any]:
     if not dev_str.startswith("cuda") or not torch.cuda.is_available():
-        return {"ok": True, "skipped": True, "reason": "cpu_only"}
+        return {"ok": (mode != "deployment"), "skipped": True, "reason": "cpu_only"}
     try:
         _, rep = build_and_load_sm86_lib(force_rebuild=False)
         return {
-            "ok": bool(rep.zero_spills),
+            "ok": bool(rep.ptxas_verified and rep.zero_spills),
             "skipped": False,
             "arch": rep.arch,
             "ptxas_verified": bool(rep.ptxas_verified),
@@ -462,24 +477,82 @@ def _audit_module27_and_puzzle(dev_str: str, *, quick: bool) -> Dict[str, Any]:
     }
 
 
-def run_full_mote_audit(*, device: str = "auto", quick: bool = False) -> Dict[str, Any]:
+def _audit_deployment_readiness(dev_str: str) -> Dict[str, Any]:
+    """Deployment-mode check: growth headroom, finite Phi, non-zero g_plast, <25 ms tick & dream guard."""
+    tori = ToriMind(
+        cfg=ToriSeedConfig(initial_motes=16),
+        pool_capacity_motes=24,
+        device=dev_str,
+        tile_format=TILE_FORMAT_V3_HYBRID_PFC_NF4,
+        enable_full_puzzle=True,
+    )
+    try:
+        # Warmup tick
+        tori.step_awake_tick(dt=0.025, cortical_inner_steps=2)
+        max_step_ms = 0.0
+        finite_ok = True
+        cam = torch.rand((64, 64, 3), generator=torch.Generator().manual_seed(77))
+        for _ in range(8):
+            t0 = time.perf_counter()
+            rep = tori.step_awake_tick(camera_rgb=cam, dt=0.025, cortical_inner_steps=2)
+            max_step_ms = max(max_step_ms, (time.perf_counter() - t0) * 1000.0)
+            if not (math.isfinite(rep.witness_norm_sq) and math.isfinite(rep.gnw_associator_norm)):
+                finite_ok = False
+        # Verify ShadowDreamVerifierNode rejects empty blind probes
+        dream = ShadowDreamVerifierNode()
+        empty_res = dream.run_sleep_cycle(tori, replay_episodes=[], blind_probes=[])
+        empty_rejected = not bool(empty_res.committed)
+        # Verify positive finite probe evaluation path executes
+        probe_dim = int(tori.holon.dim)
+        k_vec = torch.zeros((probe_dim,), dtype=torch.float32)
+        k_vec[0] = 1.0
+        probe = BlindEvalProbe(
+            probe_id="deploy_probe_0",
+            key=k_vec,
+            expected_value=k_vec.clone(),
+        )
+        tori.holon.write_verified_episode("deploy_ep_0", probe.key, probe.expected_value)
+        ok_res = dream.run_sleep_cycle(tori, replay_episodes=[], blind_probes=[probe])
+        latency_ok = max_step_ms < 25.0
+        return {
+            "ok": bool(finite_ok and empty_rejected and ok_res.committed and latency_ok),
+            "finite_ok": finite_ok,
+            "empty_dream_rejected": empty_rejected,
+            "valid_probe_passed": bool(ok_res.committed),
+            "max_step_ms": round(max_step_ms, 3),
+        }
+    finally:
+        tori.close()
+
+
+def run_full_mote_audit(
+    *,
+    device: str = "auto",
+    quick: bool = False,
+    mode: str = "standard",
+) -> Dict[str, Any]:
     """Run complete Mote v1.3.0 formal-lock, live axiom, CUDA spill, Module 27, ToriMind & scale audit."""
+    if mode not in ("standard", "deployment"):
+        raise ValueError(f"Unsupported audit mode {mode!r}; expected 'standard' or 'deployment'.")
     dev_str = _resolve_device(device)
     lean = _audit_lean_lock()
-    cuda = _audit_cuda_kernel(dev_str)
+    cuda = _audit_cuda_kernel(dev_str, mode=mode)
     puzzle = _audit_module27_and_puzzle(dev_str, quick=quick)
+    deploy: Optional[Dict[str, Any]] = _audit_deployment_readiness(dev_str) if mode == "deployment" else None
     scale: Optional[Dict[str, object]] = None
     if not quick:
         scale = run_five_rung_scale_benchmark(device=dev_str, dma_iters=8, step_iters=3)
-    ok = bool(lean.get("ok") and cuda.get("ok") and puzzle.get("ok"))
+    ok = bool(lean.get("ok") and cuda.get("ok") and puzzle.get("ok") and (True if deploy is None else deploy.get("ok")))
     return {
         "version": MOTE_SUBSTRATE_VERSION,
+        "mode": mode,
         "device": dev_str,
         "quick": bool(quick),
         "ok": ok,
         "lean": lean,
         "cuda": cuda,
         "puzzle": puzzle,
+        "deployment": deploy,
         "scale_bench": scale,
     }
 

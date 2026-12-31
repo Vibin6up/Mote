@@ -9,6 +9,7 @@ when explicitly constructed in `mode="pipewire"`). Zero third-party A/V packages
 from __future__ import annotations
 
 import math
+import queue
 import shutil
 import subprocess
 import threading
@@ -202,6 +203,9 @@ class PipeWireDuplexAudioAdapter:
         self._rec_proc: Optional[subprocess.Popen[bytes]] = None
         self._play_proc: Optional[subprocess.Popen[bytes]] = None
         self._reader_thread: Optional[threading.Thread] = None
+        self._play_out_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=8)
+        self._writer_thread: Optional[threading.Thread] = None
+        self.dropped_speaker_frames: int = 0
         self.closed: bool = False
 
         if self.mode == "pipewire":
@@ -262,17 +266,49 @@ class PipeWireDuplexAudioAdapter:
             return self.aec.cancel_frame(raw, ref, adapt=(not underran))
         return raw
 
+    def _pw_write_loop(self) -> None:
+        while not self._stop_evt.is_set():
+            try:
+                raw = self._play_out_q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if raw is None:
+                return
+            proc = self._play_proc
+            stdin = getattr(proc, "stdin", None) if proc is not None else None
+            if stdin is None:
+                continue
+            try:
+                stdin.write(raw)
+                stdin.flush()
+            except (OSError, ValueError):
+                return
+
+    def _ensure_writer_thread(self) -> None:
+        if self._writer_thread is None or not self._writer_thread.is_alive():
+            self._writer_thread = threading.Thread(target=self._pw_write_loop, daemon=True)
+            self._writer_thread.start()
+
     def write_speaker_frame(self, pcm: Tensor) -> None:
         f = pcm.detach().float().cpu().reshape(self.frame_samples).clamp(-1.0, 1.0).clone()
         with self._lock:
             self._last_spk = f
             self._spk_queue.append(f)
-        if self._play_proc is not None and self._play_proc.stdin is not None:
+        if self._play_proc is not None and getattr(self._play_proc, "stdin", None) is not None:
+            self._ensure_writer_thread()
+            payload = f.numpy().tobytes()
             try:
-                self._play_proc.stdin.write(f.numpy().tobytes())
-                self._play_proc.stdin.flush()
-            except OSError:
-                pass
+                self._play_out_q.put_nowait(payload)
+            except queue.Full:
+                try:
+                    self._play_out_q.get_nowait()
+                except queue.Empty:
+                    pass
+                self.dropped_speaker_frames += 1
+                try:
+                    self._play_out_q.put_nowait(payload)
+                except queue.Full:
+                    self.dropped_speaker_frames += 1
 
     def pop_captured_speaker_frame(self) -> Optional[Tensor]:
         with self._lock:
@@ -283,8 +319,12 @@ class PipeWireDuplexAudioAdapter:
             return
         self.closed = True
         self._stop_evt.set()
+        try:
+            self._play_out_q.put_nowait(None)
+        except queue.Full:
+            pass
         for proc in (self._rec_proc, self._play_proc):
-            if proc is not None:
+            if proc is not None and hasattr(proc, "terminate"):
                 try:
                     proc.terminate()
                     proc.wait(timeout=1.0)
@@ -298,6 +338,9 @@ class PipeWireDuplexAudioAdapter:
         if self._reader_thread is not None and self._reader_thread.is_alive():
             self._reader_thread.join(timeout=1.0)
         self._reader_thread = None
+        if self._writer_thread is not None and self._writer_thread.is_alive():
+            self._writer_thread.join(timeout=0.2)
+        self._writer_thread = None
 
 
 class V4L2CameraAdapter:
@@ -323,6 +366,10 @@ class V4L2CameraAdapter:
         self._ffmpeg_proc: Optional[subprocess.Popen[bytes]] = None
         self._v4l2_error: Optional[str] = None
         self._latest_v4l2_frame: Optional[Tensor] = None
+        self._v4l2_frame_seq: int = 0
+        self._last_seen_frame_id: Optional[Tuple[int, int]] = None
+        self._last_fresh_tick: Optional[int] = None
+        self.max_stale_ticks: int = 10
         self._cam_lock = threading.Lock()
         self._cam_thread: Optional[threading.Thread] = None
 
@@ -398,6 +445,7 @@ class V4L2CameraAdapter:
                     frame = arr.float() * (1.0 / 255.0)
                     with self._cam_lock:
                         self._latest_v4l2_frame = frame
+                        self._v4l2_frame_seq += 1
                         self._v4l2_error = None
 
         self._cam_thread = threading.Thread(target=_reader, daemon=True)
@@ -431,6 +479,25 @@ class V4L2CameraAdapter:
                 return blank, q
             real = self._read_real_v4l2_frame()
             if real is not None:
+                with self._cam_lock:
+                    ptr_id = int(self._latest_v4l2_frame.data_ptr()) if self._latest_v4l2_frame is not None else int(real.data_ptr())
+                    fid = (ptr_id, int(self._v4l2_frame_seq))
+                if fid != self._last_seen_frame_id:
+                    self._last_seen_frame_id = fid
+                    self._last_fresh_tick = int(tick)
+                    return real, None
+                if (
+                    self._last_fresh_tick is not None
+                    and (int(tick) - self._last_fresh_tick) >= self.max_stale_ticks
+                ):
+                    q_stale = EpistemicQuestion(
+                        why_syndrome="camera_frame_stale",
+                        what_anchor=self.device_path,
+                        where_area=0,
+                        sigma_bilat=1.0,
+                        tick=int(tick),
+                    )
+                    return real, q_stale
                 return real, None
             # Honest zero frame + epistemic question (NEVER silent cartoon ovals in v4l2 mode!)
             blank = torch.zeros((self.height, self.width, 3), dtype=torch.float32)

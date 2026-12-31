@@ -628,8 +628,12 @@ class PostMitosisPKMSpecializer:
 
         self.keys_126[pid] = kp_new
         self.keys_126[cid] = kc_new
-        router.register_column(pid, kp_new, subsystem=subsystem, vram_resident=True)
-        router.register_column(cid, kc_new, subsystem=subsystem, vram_resident=True)
+        pid_res = pid in router._vram_resident
+        cid_res = cid in router._vram_resident
+        pid_sub = router._col_subsystem.get(pid, subsystem)
+        cid_sub = router._col_subsystem.get(cid, subsystem)
+        router.register_column(pid, kp_new, subsystem=pid_sub, vram_resident=pid_res)
+        router.register_column(cid, kc_new, subsystem=cid_sub, vram_resident=cid_res)
         cos_after = float((kp_new * kc_new).sum().item())
         return cos_before, cos_after
 

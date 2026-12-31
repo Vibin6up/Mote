@@ -172,7 +172,14 @@ class TestV12FullPuzzleIntegrationAndAudit(unittest.TestCase):
             tori_v3.overlay.delta_w_bf16[slot0].fill_(0.05)
             before_hi = (tori_v3.pool.nf4_domega_u32[0] >> 24) & 0xFF
             dream = ShadowDreamVerifierNode()
-            rep_s = dream.run_sleep_cycle(tori_v3, replay_episodes=[], blind_probes=[])
+            k_init = torch.linspace(1.0, 0.2, tori_v3.holon.dim, dtype=torch.float32)
+            v_init = torch.linspace(0.2, 1.0, tori_v3.holon.dim, dtype=torch.float32)
+            tori_v3.holon.write_verified_episode("ep_init", k_init, v_init, source_tag="VERIFIED")
+            rep_s = dream.run_sleep_cycle(
+                tori_v3,
+                replay_episodes=[],
+                blind_probes=[BlindEvalProbe("p_init", k_init, v_init)],
+            )
             self.assertTrue(rep_s.committed)
             after_hi = (tori_v3.pool.nf4_domega_u32[0] >> 24) & 0xFF
             self.assertTrue(torch.equal(before_hi, after_hi))

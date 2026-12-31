@@ -171,6 +171,8 @@ class RightHemisphereCompanionService:
         self.pool.col_archetypes.copy_(arch_lut[idx])
         self._hr_active_count = min(len(r_areas), self.pool.n_motes)
         self._hr_active_ids = torch.arange(self._hr_active_count, dtype=torch.int32, device=self.device)
+        for cid in range(self._hr_active_count):
+            self.pool.acquire_awake_slot(cid)
         from mote.connectome_64 import WhiteMatterConnectome64
 
         self.connectome = WhiteMatterConnectome64(self.pool.control_plane.white_matter_raw)
@@ -188,7 +190,8 @@ class RightHemisphereCompanionService:
         self._stop_evt = threading.Event()
         self._thread_ch0: Optional[threading.Thread] = None
         self._thread_ch1: Optional[threading.Thread] = None
-        self.received_ch1_blobs: Deque[bytes] = deque(maxlen=64)
+        self.received_ch1_blobs: Deque[bytes] = deque(maxlen=512)
+        self.installed_ch1_columns: Dict[int, int] = {}
         self.ticks_served: int = 0
         self.fano_syncs_served: int = 0
         self.sessions_served: int = 0
@@ -207,6 +210,68 @@ class RightHemisphereCompanionService:
         self._thread_ch0.start()
         return self.port0, self.port1
 
+    def _install_ch1_column_blob(self, col_id: int, tick: int, blob: bytes) -> None:
+        """Install an incoming Ch-1 sparse spinor or raw quiescent Mote row into H_R state."""
+        target_cid = (int(col_id) % self.pool.n_motes) if int(col_id) >= 0 else 0
+        installed = False
+        if len(blob) >= 12 and blob[:4] in (b"MSPB", b"MSPF"):
+            sp = unpack_sparse_maybe_spinors(blob, device=str(self.device))
+            if sp.ndim == 2 and sp.shape[1] == 4 and sp.shape[0] > 0:
+                n_rows = min(256, int(sp.shape[0]))
+                with self._hr_state_lock:
+                    self.pool.psi_pool[target_cid, :n_rows].copy_(
+                        sp[:n_rows].to(device=self.device, dtype=self.pool.psi_pool.dtype)
+                    )
+                    self.pool.acquire_awake_slot(target_cid)
+                    if (
+                        int(self._hr_active_ids.numel()) < self.pool.k_active_max
+                        and not bool((self._hr_active_ids == target_cid).any().item())
+                    ):
+                        self._hr_active_ids = torch.cat(
+                            [
+                                self._hr_active_ids,
+                                torch.tensor([target_cid], dtype=torch.int32, device=self.device),
+                            ],
+                            dim=0,
+                        )
+                        self._hr_active_count = int(self._hr_active_ids.numel())
+                installed = True
+        elif len(blob) == 768:
+            from mote.slab_pager import unpack_mote_batch_from_768b_v3
+
+            unpacked = unpack_mote_batch_from_768b_v3(
+                torch.frombuffer(bytearray(blob), dtype=torch.uint8).view(1, 768)
+            )
+            taps_key = "nf4_domega_u32" if "nf4_domega_u32" in unpacked else "nf4_taps_u32"
+            with self._hr_state_lock:
+                self.pool.psi_pool[target_cid].copy_(
+                    unpacked["psi"][0].to(device=self.device, dtype=self.pool.psi_pool.dtype)
+                )
+                self.pool.nf4_taps_u32[target_cid].copy_(unpacked[taps_key][0].to(device=self.device))
+                self.pool.scales_fp16[target_cid].copy_(unpacked["scales_fp16"][0].to(device=self.device))
+                self.pool.w_out_scale_fp16[target_cid] = unpacked["w_out_scale_fp16"][0].to(device=self.device)
+                self.pool.acquire_awake_slot(target_cid)
+            installed = True
+        elif len(blob) == 1536:
+            from mote.slab_pager import unpack_mote_batch_from_1536b_v2
+
+            unpacked = unpack_mote_batch_from_1536b_v2(
+                torch.frombuffer(bytearray(blob), dtype=torch.uint8).view(1, 1536)
+            )
+            taps_key = "nf4_domega_u32" if "nf4_domega_u32" in unpacked else "nf4_taps_u32"
+            with self._hr_state_lock:
+                self.pool.psi_pool[target_cid].copy_(
+                    unpacked["psi"][0].to(device=self.device, dtype=self.pool.psi_pool.dtype)
+                )
+                self.pool.nf4_taps_u32[target_cid].copy_(unpacked[taps_key][0].to(device=self.device))
+                self.pool.scales_fp16[target_cid].copy_(unpacked["scales_fp16"][0].to(device=self.device))
+                self.pool.w_out_scale_fp16[target_cid] = unpacked["w_out_scale_fp16"][0].to(device=self.device)
+                self.pool.acquire_awake_slot(target_cid)
+            installed = True
+        if installed:
+            with self._hr_state_lock:
+                self.installed_ch1_columns[int(col_id)] = int(tick)
+
     def _accept_and_serve(self) -> None:
         while not self._stop_evt.is_set():
             try:
@@ -221,8 +286,9 @@ class RightHemisphereCompanionService:
             def _ch1_loop() -> None:
                 while not self._stop_evt.is_set() and not session_stop.is_set():
                     try:
-                        blob = self.fabric.recv_dma_ch1()
+                        col_id, rx_tick, _msg_id, blob = self.fabric.recv_dma_ch1_with_meta()
                         self.received_ch1_blobs.append(blob)
+                        self._install_ch1_column_blob(col_id, rx_tick, blob)
                     except (ConnectionError, OSError, ValueError):
                         break
 
@@ -412,15 +478,21 @@ class Phase1BilateralClusterRunner:
         self.fallback_single_pc: bool = True
         self.connected: bool = False
         self.startup_questions: List[EpistemicQuestion] = []
-        self.ch0_rtts_ms: List[float] = []
+        self.ch0_rtts_ms: Deque[float] = deque(maxlen=4096)
         self.torn_reads: int = 0
         self.simd_isa: str = detect_host_simd_isa()
         self.last_remote_hr_16: Optional[Tensor] = None
+        self._auto_reconnect_enabled: bool = False
+        self._last_port0: int = 0
+        self._last_port1: int = 0
 
     def connect_or_fallback(self, port0: Optional[int] = None, port1: Optional[int] = None) -> bool:
         """Connect over Wire A (ch0_host_hr), falling back to Wire B (ch1_host_hr) then single-PC."""
         p0 = self.cfg.ch0_port if port0 is None else int(port0)
         p1 = self.cfg.ch1_port if port1 is None else int(port1)
+        self._last_port0 = int(p0)
+        self._last_port1 = int(p1)
+        self._auto_reconnect_enabled = (self._last_port0 > 0 and self._last_port1 > 0)
         candidates = [(self.cfg.ch0_host_hr, self.cfg.ch1_host_hr)]
         if self.cfg.ch1_host_hr != self.cfg.ch0_host_hr:
             candidates.append((self.cfg.ch1_host_hr, self.cfg.ch1_host_hr))
@@ -429,7 +501,12 @@ class Phase1BilateralClusterRunner:
             try:
                 self.fabric.host = h0
                 self.fabric.ch1_host = h1
-                self.fabric.connect_pair(p0, p1, timeout=self.cfg.connect_timeout_s)
+                self.fabric.connect_pair(
+                    p0,
+                    p1,
+                    timeout=self.cfg.connect_timeout_s,
+                    ch0_io_timeout=0.018,
+                )
                 self.connected = True
                 self.fallback_single_pc = False
                 return True
@@ -449,12 +526,47 @@ class Phase1BilateralClusterRunner:
         )
         return False
 
+    def _try_fast_reconnect(self) -> bool:
+        """Bounded non-stalling auto-reconnect & Fano resync after H_R restart."""
+        if not self._auto_reconnect_enabled or self._last_port0 <= 0 or self._last_port1 <= 0:
+            return False
+        self.fabric._drop_ch0()
+        self.fabric._drop_ch1()
+        candidates = [(self.cfg.ch0_host_hr, self.cfg.ch1_host_hr)]
+        if self.cfg.ch1_host_hr != self.cfg.ch0_host_hr:
+            candidates.append((self.cfg.ch1_host_hr, self.cfg.ch1_host_hr))
+        for h0, h1 in candidates:
+            try:
+                self.fabric.host = h0
+                self.fabric.ch1_host = h1
+                self.fabric.connect_pair(
+                    self._last_port0,
+                    self._last_port1,
+                    timeout=0.008,
+                    ch0_io_timeout=0.018,
+                )
+                self.connected = True
+                self.fallback_single_pc = False
+                fano = self.sync_fano_frame()
+                if bool(fano.get("synced")):
+                    return True
+                self.fabric._drop_ch0()
+                self.fabric._drop_ch1()
+            except OSError:
+                self.fabric._drop_ch0()
+                self.fabric._drop_ch1()
+                continue
+        self.connected = False
+        self.fallback_single_pc = True
+        return False
+
     def sync_fano_frame(self) -> Dict[str, object]:
         """Transmit 96 B 3->7 Fano callosal frame seed packet over Ch0 and verify H_R ack."""
         if not self.connected or self.fallback_single_pc:
             return {"synced": False, "fallback_single_pc": True}
         eye8 = torch.eye(8, dtype=torch.float64)
-        pkt = FanoCallosalFrameSync.pack_seed_packet(eye8[1], eye8[2], eye8[4], tick=self.tori.tick)
+        expected_tick = int(self.tori.tick) & 0xFFFFFFFF
+        pkt = FanoCallosalFrameSync.pack_seed_packet(eye8[1], eye8[2], eye8[4], tick=expected_tick)
         t0 = time.perf_counter()
         q = self.fabric.send_wave_ch0(_CMD_HDR.pack(_CMD_FANO_SYNC) + pkt)
         if q is not None:
@@ -472,8 +584,14 @@ class Phase1BilateralClusterRunner:
                 "synced": False,
                 "question": EpistemicQuestion("remote_lobe_offline", "fano_sync_ack", 43, 1.0, self.tori.tick),
             }
+        err_ok = (
+            math.isfinite(float(ortho_err))
+            and math.isfinite(float(lag_err))
+            and max(abs(float(ortho_err)), abs(float(lag_err))) <= 1e-3
+        )
+        synced = (cmd == _CMD_FANO_SYNC) and ((int(rx_tick) & 0xFFFFFFFF) == expected_tick) and err_ok
         return {
-            "synced": cmd == _CMD_FANO_SYNC,
+            "synced": bool(synced),
             "packet_bytes": len(pkt),
             "rx_tick": int(rx_tick),
             "ortho_err": float(ortho_err),
@@ -483,6 +601,8 @@ class Phase1BilateralClusterRunner:
 
     def step_cluster_tick(self, **awake_kwargs: object) -> ClusterTickSummary:
         """Advance ToriMind (H_L) fed with the REAL PC #2 H_R 16D chord over Channel 0."""
+        if (not self.connected or self.fallback_single_pc) and self._auto_reconnect_enabled:
+            self._try_fast_reconnect()
         kw = dict(awake_kwargs)
         if self.connected and not self.fallback_single_pc and self.last_remote_hr_16 is not None:
             kw.setdefault("external_hr_chord_16", self.last_remote_hr_16)
@@ -500,9 +620,12 @@ class Phase1BilateralClusterRunner:
                 questions=questions,
             )
 
-        # Build 16D harmonic chord from H_L snapshot
-        hl_q = torch.tensor(rep.bilateral.snapshot.su2_chord, dtype=torch.float32).unsqueeze(0)
-        hl_16 = chebyshev_harmonic_chord_16d(hl_q).reshape(16).tolist()
+        # Build 16D harmonic chord from pure H_L output (never blended 0.5*(H_L+H_R) echo!).
+        if rep.bilateral.chord_left_16 is not None:
+            hl_16 = rep.bilateral.chord_left_16.detach().float().cpu().reshape(16).tolist()
+        else:
+            hl_q = torch.tensor(rep.bilateral.snapshot.su2_chord, dtype=torch.float32).unsqueeze(0)
+            hl_16 = chebyshev_harmonic_chord_16d(hl_q).reshape(16).tolist()
         req = _CHORD_REQ.pack(_CMD_STEP_CHORD, int(rep.tick) & 0xFFFFFFFF, *[float(x) for x in hl_16])
 
         t0 = time.perf_counter()
@@ -526,7 +649,16 @@ class Phase1BilateralClusterRunner:
             resp = self.fabric.recv_wave_ch0()
             rtt_ms = (time.perf_counter() - t0) * 1000.0
             hr_16, snap = _unpack_chord_response(resp)
-            valid = snap.is_valid()
+            hr_finite = bool(torch.isfinite(hr_16).all().item())
+            snap_finite = (
+                math.isfinite(float(snap.sigma_bilat))
+                and math.isfinite(float(snap.helmholtz_consonance))
+                and math.isfinite(float(snap.helmholtz_dissonance))
+                and math.isfinite(float(snap.motivator_urgency))
+                and all(math.isfinite(float(v)) for v in snap.su2_chord)
+            )
+            tick_ok = (int(snap.tick) & 0xFFFFFFFF) == (int(rep.tick) & 0xFFFFFFFF)
+            valid = bool(snap.is_valid() and hr_finite and snap_finite and tick_ok)
             if not valid:
                 self.torn_reads += 1
             else:
@@ -539,11 +671,11 @@ class Phase1BilateralClusterRunner:
                 remote_used=True,
                 fallback_active=False,
                 ch0_rtt_ms=float(rtt_ms),
-                remote_sigma_bilat=float(snap.sigma_bilat),
+                remote_sigma_bilat=float(snap.sigma_bilat) if snap_finite else 0.0,
                 remote_snapshot_valid=valid,
                 questions=questions,
             )
-        except (ConnectionError, OSError, ValueError):
+        except (ConnectionError, OSError, ValueError, struct.error):
             self.connected = False
             self.fallback_single_pc = True
             self.last_remote_hr_16 = None

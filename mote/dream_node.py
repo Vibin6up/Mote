@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
@@ -79,25 +80,40 @@ class BlindExternalEvaluator:
         self.max_regression_drop = float(max_regression_drop)
 
     @staticmethod
-    def _score_matrix(mat: Tensor, probes: Sequence[BlindEvalProbe]) -> float:
-        if not probes:
-            return 1.0
+    def _score_matrix_checked(mat: Tensor, probes: Sequence[BlindEvalProbe]) -> Tuple[float, int, bool]:
+        if not probes or mat.numel() == 0 or not bool(torch.isfinite(mat).all().item()):
+            return 0.0, 0, False
         scores: List[float] = []
         m = mat.detach().float().cpu()
         for pr in probes:
-            k = pr.key.detach().float().cpu().reshape(-1)
-            kn = float(k.norm().item())
-            exp_v = pr.expected_value.detach().float().cpu().reshape(-1)
-            en = float(exp_v.norm().item())
+            k_raw = pr.key.detach().float().cpu().reshape(-1)
+            e_raw = pr.expected_value.detach().float().cpu().reshape(-1)
+            if not (bool(torch.isfinite(k_raw).all().item()) and bool(torch.isfinite(e_raw).all().item())):
+                return float("nan"), 0, False
+            kn = float(k_raw.norm().item())
+            en = float(e_raw.norm().item())
             if kn < 1e-6 or en < 1e-6:
                 continue
-            pred = m @ (k / kn)
+            pred = m @ (k_raw / kn)
+            if not bool(torch.isfinite(pred).all().item()):
+                return float("nan"), 0, False
             pn = float(pred.norm().item())
             if pn < 1e-6:
                 scores.append(0.0)
             else:
-                scores.append(float(((pred / pn) * (exp_v / en)).sum().item()))
-        return sum(scores) / len(scores) if scores else 0.0
+                val = float(((pred / pn) * (e_raw / en)).sum().item())
+                if not math.isfinite(val):
+                    return float("nan"), 0, False
+                scores.append(val)
+        if not scores:
+            return 0.0, 0, False
+        mean_cos = sum(scores) / len(scores)
+        return mean_cos, len(scores), math.isfinite(mean_cos)
+
+    @classmethod
+    def _score_matrix(cls, mat: Tensor, probes: Sequence[BlindEvalProbe]) -> float:
+        mean_cos, _, ok = cls._score_matrix_checked(mat, probes)
+        return mean_cos if ok else 0.0
 
     def evaluate(
         self,
@@ -107,21 +123,57 @@ class BlindExternalEvaluator:
         candidate_holon_matrix: Tensor,
         baseline_holon_matrix: Tensor,
         blind_probes: Sequence[BlindEvalProbe],
+        candidate_nf4_taps_u32: Optional[Tensor] = None,
     ) -> BlindEvalResult:
+        probes_finite = all(
+            bool(torch.isfinite(pr.key).all().item()) and bool(torch.isfinite(pr.expected_value).all().item())
+            for pr in blind_probes
+        )
         finite_ok = bool(
-            torch.isfinite(candidate_scales_fp16).all().item()
+            probes_finite
+            and torch.isfinite(candidate_scales_fp16).all().item()
             and torch.isfinite(candidate_w_out_scale_fp16).all().item()
             and torch.isfinite(candidate_holon_matrix).all().item()
+            and torch.isfinite(baseline_holon_matrix).all().item()
         )
         if not finite_ok:
             return BlindEvalResult(False, 0.0, 0.0, False, False, "non_finite_shadow_weights")
 
-        scales_ok = bool((candidate_scales_fp16.float() >= (FP16_MIN_NORMAL * 0.99)).all().item())
+        scales_ok = (
+            candidate_scales_fp16.numel() > 0
+            and bool((candidate_scales_fp16.float() >= (FP16_MIN_NORMAL * 0.99)).all().item())
+        )
         if not scales_ok:
             return BlindEvalResult(False, 0.0, 0.0, True, False, "scale_underflow_violation")
 
-        base_cos = self._score_matrix(baseline_holon_matrix, blind_probes)
-        cand_cos = self._score_matrix(candidate_holon_matrix, blind_probes)
+        base_cos, base_n, base_ok = self._score_matrix_checked(baseline_holon_matrix, blind_probes)
+        cand_cos, cand_n, cand_ok = self._score_matrix_checked(candidate_holon_matrix, blind_probes)
+        if (
+            not blind_probes
+            or cand_n == 0
+            or base_n == 0
+            or not base_ok
+            or not cand_ok
+            or not (math.isfinite(base_cos) and math.isfinite(cand_cos))
+        ):
+            return BlindEvalResult(False, 0.0, 0.0, True, True, "no_valid_blind_probes")
+
+        if candidate_nf4_taps_u32 is None or candidate_nf4_taps_u32.numel() == 0:
+            return BlindEvalResult(False, cand_cos, base_cos, True, True, "missing_cortical_nf4_taps")
+        taps_lo = candidate_nf4_taps_u32.detach() & 0xFFFFFF
+        if int(taps_lo.count_nonzero().item()) == 0:
+            return BlindEvalResult(False, cand_cos, base_cos, True, True, "collapsed_cortical_nf4_taps")
+        m_rows = min(int(taps_lo.shape[0]), int(candidate_scales_fp16.shape[0]))
+        if m_rows <= 0:
+            return BlindEvalResult(False, cand_cos, base_cos, True, True, "collapsed_cortical_nf4_taps")
+        w_u = unpack_mote_taps_nf4_u32(taps_lo[:m_rows], candidate_scales_fp16.detach()[:m_rows])
+        if (
+            not bool(torch.isfinite(w_u).all().item())
+            or float(w_u.float().std().item()) <= 1e-4
+            or not bool((w_u > 1e-4).any().item())
+        ):
+            return BlindEvalResult(False, cand_cos, base_cos, True, True, "collapsed_cortical_nf4_taps")
+
         if cand_cos < self.min_pass_cosine:
             return BlindEvalResult(False, cand_cos, base_cos, True, True, "below_min_pass_cosine")
         if cand_cos < (base_cos - self.max_regression_drop):
@@ -178,51 +230,60 @@ class ShadowDreamVerifierNode:
         assert_disjoint_splits(replay_episodes, blind_probes)
         eval_harness = evaluator or BlindExternalEvaluator()
 
-        # 2. Clone live state into isolated shadow buffers (zero live mutations yet!)
-        shadow_taps = tori.pool.nf4_taps_u32.clone()
-        shadow_scales = tori.pool.scales_fp16.clone()
-        shadow_w_out = tori.pool.w_out_scale_fp16.clone()
+        # 2. Bounded O(K_awake) shadow staging via index_select (ZERO O(N_capacity) full-pool clones!)
+        awake_slots_t = tori.pool.col_awake_slots
+        valid_cids = ((awake_slots_t >= 0) & (awake_slots_t < tori.overlay.max_awake)).nonzero(as_tuple=False).reshape(-1)
+        sub_taps = tori.pool.nf4_taps_u32.index_select(0, valid_cids)
+        sub_scales = tori.pool.scales_fp16.index_select(0, valid_cids)
+        sub_w_out = tori.pool.w_out_scale_fp16.index_select(0, valid_cids)
         shadow_holon = self._clone_holon(tori.holon)
         base_holon_mat = tori.holon._matrix.detach().clone()
 
         gen = torch.Generator(device=tori.device).manual_seed(seed)
 
-        # 3. Vectorized NREM consolidation: ONLY touches awake/dirty slots (zero O(n_motes) .item() loops!)
-        awake_slots_t = tori.pool.col_awake_slots
-        valid_cids = ((awake_slots_t >= 0) & (awake_slots_t < tori.overlay.max_awake)).nonzero(as_tuple=False).reshape(-1)
+        # 3. Vectorized NREM consolidation: ONLY touches dirty awake slots (zero unconditional 0.985^N erasure!)
         consolidated_slots = 0
+        dirty_slots_committed: Optional[Tensor] = None
+        new_residuals_committed: Optional[Tensor] = None
         if int(valid_cids.numel()) > 0:
             v_slots = awake_slots_t[valid_cids].long()
             dw_norms = tori.overlay.delta_w_bf16[v_slots].float().flatten(1).norm(dim=-1)
             dirty_mask = dw_norms > 1e-7
-            dirty_cids = valid_cids[dirty_mask]
+            dirty_idx = dirty_mask.nonzero(as_tuple=False).reshape(-1)
             dirty_slots = v_slots[dirty_mask]
-            if int(dirty_cids.numel()) > 0:
-                base = unpack_mote_taps_nf4_u32(shadow_taps[dirty_cids], shadow_scales[dirty_cids])
+            if int(dirty_idx.numel()) > 0:
+                base = unpack_mote_taps_nf4_u32(sub_taps[dirty_idx], sub_scales[dirty_idx])
                 delta = tori.overlay.delta_w_bf16[dirty_slots].float()
+                if hasattr(tori.overlay, "quant_residual_bf16"):
+                    delta = delta + tori.overlay.quant_residual_bf16[dirty_slots].float()
                 if adapter_guard is not None and callable(adapter_guard):
                     delta, allow_batch = adapter_guard(base, delta)
                     if not allow_batch:
                         delta = torch.zeros_like(delta)
-                p_new, s_new = pack_mote_taps_nf4_u32(base + delta, stochastic_round=True, generator=gen)
+                target_w = base + delta
+                p_new, s_new = pack_mote_taps_nf4_u32(target_w, stochastic_round=True, generator=gen)
                 # Preserve upper 8 bits (d_omega on v2_post_fp32 / v3_* tiles) during NREM sleep!
-                old_row = shadow_taps[dirty_cids].view(-1, 8, 32)
+                old_row = sub_taps[dirty_idx].view(-1, 8, 32)
                 new_row = p_new.view(-1, 8, 32)
                 if getattr(tori.pool, "is_v2", False):
                     new_row = (new_row & 0xFFFFFF) | (old_row & ~0xFFFFFF)
                 # Preserve untouched warps bit-identically (zero stochastic drift on zero-delta warps!).
                 warp_dirty = delta.view(-1, 8, 32, 6).abs().amax(dim=(2, 3)) > 1e-12
-                shadow_taps[dirty_cids] = torch.where(
-                    warp_dirty.unsqueeze(-1),
-                    new_row,
-                    old_row,
-                ).view(-1, 256)
-                shadow_scales[dirty_cids] = torch.where(warp_dirty, s_new, shadow_scales[dirty_cids])
-                consolidated_slots = int(dirty_cids.numel())
-            # Gentle Turrigiano NREM downscaling strictly on active/awake columns (preserves quiescent columns!).
-            shadow_scales[valid_cids] = torch.clamp(
-                shadow_scales[valid_cids].float() * self.downscale_factor, min=FP16_MIN_NORMAL
-            ).to(torch.float16)
+                # Gentle Tononi downscaling strictly on dirty warps exceeding baseline scale (> 0.25)
+                s_damped = torch.where(
+                    warp_dirty & (s_new.float() > 0.25),
+                    (s_new.float() * self.downscale_factor).clamp(min=0.25, max=65_504.0).to(torch.float16),
+                    s_new,
+                )
+                committed_dirty_taps = torch.where(warp_dirty.unsqueeze(-1), new_row, old_row).view(-1, 256)
+                committed_dirty_scales = torch.where(warp_dirty, s_damped, sub_scales[dirty_idx])
+                sub_taps[dirty_idx] = committed_dirty_taps
+                sub_scales[dirty_idx] = committed_dirty_scales
+                if hasattr(tori.overlay, "quant_residual_bf16"):
+                    recon = unpack_mote_taps_nf4_u32(committed_dirty_taps & 0xFFFFFF, committed_dirty_scales)
+                    new_residuals_committed = (target_w - recon).clamp(-0.05, 0.05).to(torch.bfloat16)
+                    dirty_slots_committed = dirty_slots
+                consolidated_slots = int(dirty_idx.numel())
 
         # Replay strictly VERIFIED episodes into shadow Holon
         replayed_ok = 0
@@ -261,29 +322,49 @@ class ShadowDreamVerifierNode:
                     )
                 )
 
+        if int(valid_cids.numel()) > 0:
+            eval_taps = sub_taps
+            eval_scales = sub_scales
+            eval_w_out = sub_w_out
+        else:
+            eval_cids = torch.arange(min(8, tori.pool.n_motes), device=tori.device, dtype=torch.long)
+            eval_taps = tori.pool.nf4_taps_u32.index_select(0, eval_cids)
+            eval_scales = tori.pool.scales_fp16.index_select(0, eval_cids)
+            eval_w_out = tori.pool.w_out_scale_fp16.index_select(0, eval_cids)
+
         if inject_corrupt_dream:
             # Plant a regressing / corrupted shadow update to verify < 1 ms 0.0-bit rollback
             shadow_holon._matrix.mul_(-1.0)
-            shadow_scales.zero_()
+            if int(sub_scales.numel()) > 0:
+                sub_scales.zero_()
+            eval_scales = torch.zeros((max(1, int(eval_scales.shape[0])), 8), dtype=torch.float16, device=tori.device)
 
-        # 4. Stage 2 MiB aligned shadow extent inside CoWMerkleCartridgeStore
+        # 4. Stage 2 MiB aligned shadow extent with full-pool SHA-256 summary inside CoWMerkleCartridgeStore
         prev_awake = tori.store.awake_mode
         tori.store.awake_mode = False
         try:
             tori.store.begin_shadow_epoch()
+            h_sum = hashlib.sha256()
+            h_sum.update(valid_cids.detach().cpu().numpy().tobytes())
+            h_sum.update(sub_taps.detach().cpu().numpy().tobytes())
+            h_sum.update(sub_scales.detach().cpu().numpy().tobytes())
+            h_sum.update(sub_w_out.detach().cpu().numpy().tobytes())
+            h_sum.update(shadow_holon._matrix.detach().cpu().numpy().tobytes())
             header_bytes = (
-                shadow_scales[: min(64, shadow_scales.shape[0])].detach().cpu().numpy().tobytes()
+                b"MOTE_DREAM_V2"
+                + h_sum.digest()
                 + shadow_holon._matrix[:8, :8].detach().cpu().numpy().tobytes()
             )
             tori.store.stage_dirty_extent(page_id=DREAM_SUMMARY_PAGE_ID, raw_payload=header_bytes)
 
             # 5. Independent blind external evaluation
             eval_res = eval_harness.evaluate(
-                candidate_scales_fp16=shadow_scales,
-                candidate_w_out_scale_fp16=shadow_w_out,
+                candidate_scales_fp16=eval_scales,
+                candidate_w_out_scale_fp16=eval_w_out,
                 candidate_holon_matrix=shadow_holon._matrix,
                 baseline_holon_matrix=base_holon_mat,
                 blind_probes=blind_probes,
+                candidate_nf4_taps_u32=eval_taps,
             )
 
             # 6. Atomic commit OR < 1 ms exact 0.0-bit live rollback
@@ -306,16 +387,21 @@ class ShadowDreamVerifierNode:
                 downscale_factor=self.downscale_factor,
             )
 
-        # Promote shadow buffers into live Tori state
-        tori.pool.nf4_taps_u32.copy_(shadow_taps)
-        tori.pool.scales_fp16.copy_(shadow_scales)
-        tori.pool.w_out_scale_fp16.copy_(shadow_w_out)
+        # Promote O(K_awake) shadow buffers into live Tori state
+        if int(valid_cids.numel()) > 0:
+            tori.pool.nf4_taps_u32.index_copy_(0, valid_cids, sub_taps)
+            tori.pool.scales_fp16.index_copy_(0, valid_cids, sub_scales)
+            tori.pool.w_out_scale_fp16.index_copy_(0, valid_cids, sub_w_out)
+        if dirty_slots_committed is not None and new_residuals_committed is not None and hasattr(tori.overlay, "quant_residual_bf16"):
+            tori.overlay.quant_residual_bf16[dirty_slots_committed] = new_residuals_committed
         tori.overlay.delta_w_bf16.zero_()
         tori.overlay.elig_bf16.zero_()
         tori.holon = shadow_holon
 
         for hyp in rem_candidates:
             tori.hypothesis_buffer[hyp.hypothesis_id] = hyp
+        if hasattr(tori, "_prune_hypothesis_buffer"):
+            tori._prune_hypothesis_buffer()
 
         # Clear sleep_adenosine & synaptic_thirst via Schmitt-trigger NREM clearance
         hm = tori.bilateral.homeostat

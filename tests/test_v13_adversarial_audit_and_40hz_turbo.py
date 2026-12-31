@@ -44,7 +44,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 class TestV13AdversarialAuditAnd40HzTurbo(unittest.TestCase):
     def test_01_version_and_gpu_d_omega_preservation_v2_v3(self) -> None:
-        self.assertEqual(__version__, "1.3.0")
+        self.assertEqual(__version__, "1.3.1")
         devs = ["cpu"] + (["cuda:0"] if torch.cuda.is_available() else [])
         for fmt, width in ((TILE_FORMAT_V2_POST_FP32, 1536), (TILE_FORMAT_V3_GENOMIC_TERNARY, 768)):
             for ds in devs:
@@ -303,6 +303,71 @@ class TestV13AdversarialAuditAnd40HzTurbo(unittest.TestCase):
                     10.0,
                     f"ToriMind full_puzzle={full_puz} too slow: {ms_per_tick:.3f} ms/tick",
                 )
+            finally:
+                tori.close()
+
+    def test_09_gate1_mixed_warm_cold_full_warm_prefetch_burst_atomicity(self) -> None:
+        """Mixed [warm, cold1, cold2] burst against full VRAM & full non-cold warm RAM stays bijective."""
+        import tempfile
+        from mote.column_spec import TILE_FORMAT_V3_HYBRID_PFC_NF4
+        from mote.slab_pager import MultiTierSlabPager
+        from mote.tori import ToriSeedConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            tori = ToriMind(
+                cfg=ToriSeedConfig(initial_motes=4),
+                pool_capacity_motes=4,
+                device="cpu",
+                store_dir=td,
+                tile_format=TILE_FORMAT_V3_HYBRID_PFC_NF4,
+            )
+            pager = MultiTierSlabPager(
+                tori.pool,
+                max_virtual_motes=12,
+                warm_ram_capacity_motes=4,
+                cold_store=tori.store,
+                min_dwell_ticks=1,
+                tile_format=TILE_FORMAT_V3_HYBRID_PFC_NF4,
+            )
+            tori.attach_slab_pager(pager)
+            try:
+                # Allocate 4 warm-only motes (GIDs 4..7): warm RAM is now 4/4 full & non-cold-backed.
+                pager.allocate_virtual_motes(4)
+                # Flush GIDs 4 and 5 to cold so we have 2 cold-only motes and 2 non-cold warm motes.
+                ws4 = int(pager.page_table_warm[4].item())
+                ws5 = int(pager.page_table_warm[5].item())
+                pager.awake_mode = False
+                pager.flush_warm_range_to_cold_sleep([ws4, ws5])
+                pager.awake_mode = True
+                # Fill those 2 freed warm slots with 2 new non-cold warm motes (GIDs 8, 9):
+                # Now VRAM=4/4 (0..3), warm=4/4 non-cold (6..9), cold=2 (4, 5).
+                pager.allocate_virtual_motes(2)
+
+                # Mixed burst [warm=6, cold1=4, cold2=5]: warm=6 swaps in cleanly, cold1/cold2 defer safely.
+                slots, deferred = pager.prefetch_to_vram(
+                    [6, 4, 5], current_tick=10, overlay=tori.overlay, router=tori.router
+                )
+                self.assertEqual(len(slots), 1)
+                self.assertEqual(set(deferred), {4, 5})
+
+                v_tbl = pager.page_table_vram.detach().cpu().tolist()
+                v_own = pager.vram_owner.detach().cpu().tolist()
+                for gid, s in enumerate(v_tbl):
+                    if int(s) >= 0:
+                        self.assertEqual(int(v_own[int(s)]), gid)
+                for s, own in enumerate(v_own):
+                    if int(own) >= 0:
+                        self.assertEqual(int(v_tbl[int(own)]), s)
+                        self.assertNotIn(s, pager._free_vram_stack)
+                w_tbl = pager.page_table_warm.detach().cpu().tolist()
+                w_own = pager.warm_owner.detach().cpu().tolist()
+                for gid, ws in enumerate(w_tbl):
+                    if int(ws) >= 0:
+                        self.assertEqual(int(w_own[int(ws)]), gid)
+                for ws, own in enumerate(w_own):
+                    if int(own) >= 0:
+                        self.assertEqual(int(w_tbl[int(own)]), ws)
+                        self.assertNotIn(ws, pager._free_warm_stack)
             finally:
                 tori.close()
 

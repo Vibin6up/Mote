@@ -97,7 +97,11 @@ def _cmd_scale_bench(args: argparse.Namespace) -> int:
 def _cmd_full_audit(args: argparse.Namespace) -> int:
     from mote.full_audit import format_full_audit_report, run_full_mote_audit
 
-    res = run_full_mote_audit(device=args.device, quick=bool(args.quick))
+    res = run_full_mote_audit(
+        device=args.device,
+        quick=bool(args.quick),
+        mode=getattr(args, "mode", "standard"),
+    )
     print(format_full_audit_report(res))
     return 0 if bool(res.get("ok", False)) else 1
 
@@ -112,14 +116,15 @@ def compute_dynamic_pool_motes(
 ) -> int:
     """Size hot VRAM Mote column pool dynamically from `torch.cuda.mem_get_info()`."""
     fmt = tile_format or ToriSeedConfig().column_spec.tile_format
-    active_bytes = MOTE_ACTIVE_BYTES if fmt == TILE_FORMAT_V1 else MOTE_V2_ACTIVE_BYTES
-    eff_max = (2_621_440 if active_bytes == MOTE_ACTIVE_BYTES else 5_242_880) if max_motes is None else int(max_motes)
+    per_mote_bytes = 6_176 if fmt == TILE_FORMAT_V1 else 4_128
+    fixed_overhead_b = 128 * 1024 * 1024
+    eff_max = (2_621_440 if fmt == TILE_FORMAT_V1 else 5_242_880) if max_motes is None else int(max_motes)
     if not device.startswith("cuda") or not torch.cuda.is_available():
         return int(min_motes)
     dev_idx = int(device.split(":")[1]) if ":" in device else 0
     free_b, _ = torch.cuda.mem_get_info(dev_idx)
-    usable_b = max(0, int(free_b) - int(float(reserve_gib) * (1024 ** 3)))
-    motes = usable_b // active_bytes
+    usable_b = max(0, int(free_b) - int(float(reserve_gib) * (1024 ** 3)) - fixed_overhead_b)
+    motes = usable_b // per_mote_bytes
     return int(max(min_motes, min(eff_max, motes)))
 
 
@@ -201,6 +206,29 @@ def _cmd_awake(args: argparse.Namespace) -> int:
         enable_full_puzzle=bool(args.enable_full_puzzle),
     )
     tori.assign_canonical_64_areas()
+    tori.zpd_sched = zpd_sched
+    if int(getattr(args, "cerebellum_cells", 0)) > 0:
+        from mote.cerebellum_4claw import CEREBELLUM_MODE_SPARSE_TERNARY_6BIT, MarrAlbus4ClawCerebellum
+
+        tori.attach_cerebellum(
+            MarrAlbus4ClawCerebellum(
+                n_cells=int(args.cerebellum_cells),
+                cerebellum_mode=CEREBELLUM_MODE_SPARSE_TERNARY_6BIT,
+                device="cpu",
+            )
+        )
+    if int(getattr(args, "warm_motes", 0)) > 0:
+        from mote.slab_pager import MultiTierSlabPager
+
+        w_cap = max(n_motes, int(args.warm_motes))
+        tori.attach_slab_pager(
+            MultiTierSlabPager(
+                tori.pool,
+                max_virtual_motes=w_cap,
+                warm_ram_capacity_motes=w_cap,
+                cold_store=tori.store,
+            )
+        )
 
     ckpt_mgr: Optional[BrainCheckpointManager] = None
     if ckpt_dir is not None:
@@ -247,26 +275,24 @@ def _cmd_awake(args: argparse.Namespace) -> int:
             t0 = time.monotonic()
             t_idx += 1
             mic_pcm = audio.read_mic_frame()
-            rgb, _ = cam.read_frame(tick=t_idx)
+            rgb, cam_q = cam.read_frame(tick=t_idx)
+            want_spk, voc_cmd = tori.plan_executive_vocal_intent(getattr(args, "vocal_policy", "autonomous"))
             last_summary = runner.step_cluster_tick(
                 aec_mic_pcm=mic_pcm,
                 camera_rgb=rgb if float(rgb.abs().sum().item()) > 0.0 else None,
+                want_to_speak=want_spk,
+                vocal_cmd_12=voc_cmd,
                 dt=period_s,
             )
+            if cam_q is not None:
+                last_summary.questions.append(cam_q)
             audio.write_speaker_frame(last_summary.report.speaker_pcm)
 
             if last_summary.report.bilateral.neuromod.recommended_mode == "REST_CONSOLIDATE":
-                # Keep blind regression check non-vacuous during live sleep consolidation.
-                dream_probes = [
-                    BlindEvalProbe(
-                        probe_id=f"holdout:{eid}",
-                        key=k_vec,
-                        expected_value=tori.holon._values[eid],
-                    )
-                    for eid, k_vec in list(tori.holon._keys.items())[:8]
-                    if eid in tori.holon._values
-                ]
-                dream.run_sleep_cycle(tori, replay_episodes=[], blind_probes=dream_probes)
+                # Use strictly disjoint holdout probes reserved during world-echo verification
+                dream_probes = list(tori.holdout_probes)
+                if dream_probes:
+                    dream.run_sleep_cycle(tori, replay_episodes=[], blind_probes=dream_probes)
 
             if zpd_sched is not None:
                 front = zpd_sched.frontier()
@@ -289,8 +315,23 @@ def _cmd_awake(args: argparse.Namespace) -> int:
                 time.sleep(period_s - elapsed)
     finally:
         if ckpt_mgr is not None:
-            sb = ckpt_mgr.save_checkpoint(tori, allow_sleep_transition=True)
-            print(f"[mote awake] saved 0600 checkpoint epoch={sb['epoch']} root={sb['merkle_root'][:12]}")
+            tick_clean = (
+                getattr(tori, "_in_flight_tick", None) is None
+                and int(tori.tick) == int(tori.clock.tick_count)
+                and getattr(tori.witness_ledger, "_pending_tick", None) is None
+            )
+            if tick_clean:
+                try:
+                    sb = ckpt_mgr.save_checkpoint(tori, allow_sleep_transition=True)
+                    print(f"[mote awake] saved 0600 checkpoint epoch={sb['epoch']} root={sb['merkle_root'][:12]}")
+                except Exception as exc:
+                    print(f"[mote awake] skipped checkpoint save on exit: {exc}")
+            else:
+                print(
+                    f"[mote awake] refused torn checkpoint save "
+                    f"(tick={tori.tick}, clock={tori.clock.tick_count}, "
+                    f"pending={getattr(tori.witness_ledger, '_pending_tick', None)})"
+                )
         audio.close()
         cam.close()
         runner.close()
@@ -353,6 +394,24 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable integrated Claustrum S^4/Delta_5 cubature, 3D laminar vorticity & full-puzzle hooks",
     )
+    p_aw.add_argument(
+        "--vocal-policy",
+        choices=("autonomous", "imitate", "silent"),
+        default="autonomous",
+        help="Vocalization policy with physiological 7.5 s child single-breath reservoir",
+    )
+    p_aw.add_argument(
+        "--cerebellum-cells",
+        type=int,
+        default=1_048_576,
+        help="Attached 6-bit Marr-Albus cerebellum cell count (0 disables)",
+    )
+    p_aw.add_argument(
+        "--warm-motes",
+        type=int,
+        default=0,
+        help="Optional warm DDR MultiTierSlabPager capacity in Motes (0 disables)",
+    )
     p_aw.set_defaults(func=_cmd_awake)
 
     p_zpd = sub.add_parser("zpd-validate", help="Validate ZPD manifest licenses, Tarjan SCC acyclicity & Tier-B pins")
@@ -373,6 +432,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fa = sub.add_parser("full-audit", help="Run unified Mote v1.3.0 subsystem, codec, Lean & live GPU audit")
     p_fa.add_argument("--device", default="auto")
     p_fa.add_argument("--quick", action="store_true", help="Skip heavy DMA/full-size sweeps for fast CI checks")
+    p_fa.add_argument("--mode", choices=("standard", "deployment"), default="standard")
     p_fa.set_defaults(func=_cmd_full_audit)
 
     return parser

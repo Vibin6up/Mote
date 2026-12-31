@@ -122,6 +122,7 @@ class GyrencephalicGrowthController:
         self._free_awake_slots: List[int] = []
         self._next_col_id: int = 0
         self._awake_count: int = 0
+        self.pager: Optional[object] = None
         self.arbor_seed_tokens: Tuple[object, ...] = ("S", "T", "T")
         self.last_arbor_certificate: Optional[FiniteSAlgebraCertificate] = None
         self.tick: int = 0
@@ -165,10 +166,43 @@ class GyrencephalicGrowthController:
         router: Optional[ProductKeyThalamicRouter] = None,
         pool: Optional[object] = None,
         col_ahp_mask: Optional[Tensor] = None,
+        pager: Optional[object] = None,
+        protected_gids: Optional[set[int]] = None,
     ) -> int:
         """Losslessly consolidate BF16 delta, pack full 256x12b omega + ahp_mask into 2,560 B (or 1,536 B on v2)."""
         if count <= 0:
             return 0
+        pager_obj = pager if pager is not None else self.pager
+        prot = protected_gids or set()
+        candidates = [
+            r for r in self.records.values() if r.is_awake and not r.is_neonatal_core and r.col_id not in prot
+        ]
+        if not candidates:
+            candidates = [r for r in self.records.values() if r.is_awake and r.col_id not in prot]
+        candidates.sort(key=lambda r: (r.last_routed_tick, r.age_ticks))
+
+        if pager_obj is not None and hasattr(pager_obj, "evict_vram_slot_to_warm"):
+            hibernated = 0
+            for rec in candidates:
+                if hibernated >= count:
+                    break
+                cid = rec.col_id
+                if not (0 <= cid < pager_obj.max_virtual_motes):  # type: ignore[attr-defined]
+                    continue
+                vs = int(pager_obj.page_table_vram[cid].item())  # type: ignore[attr-defined]
+                if vs < 0:
+                    continue
+                ok = pager_obj.evict_vram_slot_to_warm(  # type: ignore[attr-defined]
+                    vs, self.tick, overlay=overlay, router=router, force=True
+                )
+                if ok:
+                    if rec.is_awake:
+                        rec.is_awake = False
+                        self._awake_count = max(0, self._awake_count - 1)
+                    self.hibernated_total += 1
+                    hibernated += 1
+            return hibernated
+
         from mote.slab_pager import (
             is_hybrid_nf4_area,
             pack_mote_batch_to_768b_v3,
@@ -178,12 +212,6 @@ class GyrencephalicGrowthController:
 
         pool_fmt = str(getattr(pool, "tile_format", "")) if pool is not None else ""
         is_v2 = bool(getattr(pool, "is_v2", False)) or (omega_pool is None)
-        candidates = [
-            r for r in self.records.values() if r.is_awake and not r.is_neonatal_core
-        ]
-        if not candidates:
-            candidates = [r for r in self.records.values() if r.is_awake]
-        candidates.sort(key=lambda r: (r.last_routed_tick, r.age_ticks))
 
         hibernated = 0
         for rec in candidates[:count]:
@@ -291,11 +319,28 @@ class GyrencephalicGrowthController:
         pool: Optional[object] = None,
         overlay: Optional[AwakePlasticityOverlay] = None,
         col_ahp_mask: Optional[Tensor] = None,
+        pager: Optional[object] = None,
     ) -> bool:
         """Inflate a 2,560 B (v1) or 1,536 B (v2) quiescent Mote back into VRAM."""
         cid = int(col_id)
+        pager_obj = pager if pager is not None else self.pager
         blob = self.quiescent_blobs.pop(cid, None)
         if blob is None:
+            if pager_obj is not None and 0 <= cid < pager_obj.max_virtual_motes:  # type: ignore[attr-defined]
+                if int(pager_obj.page_table_vram[cid].item()) >= 0:  # type: ignore[attr-defined]
+                    return True
+                slots, _ = pager_obj.prefetch_to_vram(  # type: ignore[attr-defined]
+                    [cid], self.tick, overlay=overlay, router=router
+                )
+                if slots:
+                    rec = self.records.get(cid)
+                    if rec is not None:
+                        if not rec.is_awake:
+                            rec.is_awake = True
+                            self._awake_count += 1
+                        rec.last_routed_tick = self.tick
+                    self.woken_total += 1
+                    return True
             return False
         is_v2 = bool(getattr(pool, "is_v2", False)) or (omega_pool is None)
         if len(blob) == 768:
@@ -392,12 +437,23 @@ class GyrencephalicGrowthController:
         pkm_specializer: Optional[object] = None,
         pool: Optional[object] = None,
         col_ahp_mask: Optional[Tensor] = None,
+        pager: Optional[object] = None,
         sentinel_ids: Optional[List[int]] = None,
         max_splits_per_tick: int = 8,
     ) -> GrowthTickReport:
         """Advance ages, update LP EMAs, run zero-shock readout budding, hibernate & criticality."""
         self.tick += 1
+        pager_obj = pager if pager is not None else self.pager
         is_v2 = bool(getattr(pool, "is_v2", False)) or (omega_pool is None)
+        capacity = psi_pool.shape[0]
+
+        def _phys_slot(gid: int) -> int:
+            if pager_obj is not None and hasattr(pager_obj, "page_table_vram"):
+                if 0 <= gid < pager_obj.max_virtual_motes:  # type: ignore[attr-defined]
+                    return int(pager_obj.page_table_vram[gid].item())  # type: ignore[attr-defined]
+                return -1
+            return gid if 0 <= gid < capacity else -1
+
         for rec in self.records.values():
             if rec.is_awake:
                 rec.age_ticks += 1
@@ -427,8 +483,9 @@ class GyrencephalicGrowthController:
             rec.err_ema_slow = 0.92 * rec.err_ema_slow + 0.08 * err
             rec.phi_ema = 0.90 * rec.phi_ema + 0.10 * phi
 
-            if cid < n_w_out:
-                turr_cids.append(cid)
+            ps = _phys_slot(cid)
+            if 0 <= ps < n_w_out:
+                turr_cids.append(ps)
                 turr_phis.append(rec.phi_ema)
 
             # Pure-float Learning Progress (matches compute_learning_progress_curiosity with zero GPU allocations)
@@ -440,20 +497,20 @@ class GyrencephalicGrowthController:
             ):
                 bud_candidates.append(rec)
 
-        # Single batched Turrigiano multiplicative homeostasis update across all active Motes
+        # Single batched closed-loop Turrigiano homeostasis update (D1 = Option A: post-scale output target=0.50)
         if turr_cids:
             idx_t = torch.tensor(turr_cids, dtype=torch.long, device=w_out_scale_fp16.device)
             phi_t = torch.tensor(turr_phis, dtype=torch.float32, device=w_out_scale_fp16.device)
+            eff_out_activity = phi_t * w_out_scale_fp16[idx_t].float()
             w_out_scale_fp16[idx_t] = turrigiano_scale_step(
                 w_out_scale_fp16[idx_t],
-                phi_t,
-                phi_target=0.35,
+                eff_out_activity,
+                phi_target=0.50,
                 kappa=0.04,
             )
 
         splits = 0
         hibernated = 0
-        capacity = psi_pool.shape[0]
         if bud_candidates:
             arbor_cert = certify_productive_arbor_seed(
                 has_i=True,
@@ -470,66 +527,109 @@ class GyrencephalicGrowthController:
             ):
                 bud_candidates = []
         for parent in bud_candidates[:max_splits_per_tick]:
-            if self._next_col_id >= capacity:
-                break
-            if self.awake_count >= self.max_awake_motes:
-                hibernated += self.hibernate_lru_warm_motes(
-                    psi_pool,
-                    nf4_taps_u32,
-                    scales_fp16,
-                    w_out_scale_fp16,
-                    omega_pool,
-                    col_area_ids,
-                    col_archetypes,
-                    count=1,
-                    col_awake_slots=col_awake_slots,
-                    overlay=overlay,
-                    router=router,
-                    pool=pool,
-                    col_ahp_mask=col_ahp_mask,
-                )
-
-            child_id = self._next_col_id
-            self._next_col_id += 1
             pid = parent.col_id
-
-            # Consolidate parent's pending BF16 fast weights before cloning
-            if col_awake_slots is not None and overlay is not None:
-                p_slot = int(col_awake_slots[pid].item())
-                if p_slot >= 0:
-                    overlay.consolidate_slot_to_nf4(
-                        pid, p_slot, nf4_taps_u32, scales_fp16, preserve_high_byte=is_v2
+            p_phys = _phys_slot(pid)
+            if p_phys < 0:
+                continue
+            if pager_obj is not None and hasattr(pager_obj, "reserve_budded_child_slot"):
+                if pager_obj.allocated_virtual_motes >= pager_obj.max_virtual_motes:  # type: ignore[attr-defined]
+                    break
+                if self.awake_count >= self.max_awake_motes:
+                    hibernated += self.hibernate_lru_warm_motes(
+                        psi_pool,
+                        nf4_taps_u32,
+                        scales_fp16,
+                        w_out_scale_fp16,
+                        omega_pool,
+                        col_area_ids,
+                        col_archetypes,
+                        count=1,
+                        col_awake_slots=col_awake_slots,
+                        overlay=overlay,
+                        router=router,
+                        pool=pool,
+                        col_ahp_mask=col_ahp_mask,
+                        pager=pager_obj,
+                        protected_gids={pid},
                     )
-
-            # Keep INTRA-COLUMN recurrent weights/scales INTACT; halve OUTGOING readout scale (Theorem 3!)
-            nf4_taps_u32[child_id].copy_(nf4_taps_u32[pid])
-            if is_v2 and pool is not None and hasattr(pool, "scales_meta_fp16"):
-                pool.scales_meta_fp16[child_id].copy_(pool.scales_meta_fp16[pid])  # type: ignore[attr-defined]
+                p_phys = _phys_slot(pid)
+                if p_phys < 0:
+                    continue
+                if col_awake_slots is not None and overlay is not None:
+                    p_slot = int(col_awake_slots[p_phys].item())
+                    if p_slot >= 0:
+                        overlay.consolidate_slot_to_nf4(
+                            p_phys, p_slot, nf4_taps_u32, scales_fp16, preserve_high_byte=is_v2
+                        )
+                reserved = pager_obj.reserve_budded_child_slot(  # type: ignore[attr-defined]
+                    self.tick, overlay=overlay, router=router, protected_gids={pid}
+                )
+                if reserved is None:
+                    break
+                child_id, c_phys = reserved
+                self._next_col_id = max(self._next_col_id, child_id + 1)
+                p_phys = _phys_slot(pid)
+                if p_phys < 0:
+                    continue
             else:
-                scales_fp16[child_id].copy_(scales_fp16[pid])
-            half_out = (w_out_scale_fp16[pid].float() * 0.5).to(torch.float16)
-            w_out_scale_fp16[pid] = half_out
-            w_out_scale_fp16[child_id] = half_out
-            psi_pool[child_id].copy_(psi_pool[pid])
-            col_area_ids[child_id] = col_area_ids[pid]
-            col_archetypes[child_id] = col_archetypes[pid]
+                if self._next_col_id >= capacity:
+                    break
+                if self.awake_count >= self.max_awake_motes:
+                    hibernated += self.hibernate_lru_warm_motes(
+                        psi_pool,
+                        nf4_taps_u32,
+                        scales_fp16,
+                        w_out_scale_fp16,
+                        omega_pool,
+                        col_area_ids,
+                        col_archetypes,
+                        count=1,
+                        col_awake_slots=col_awake_slots,
+                        overlay=overlay,
+                        router=router,
+                        pool=pool,
+                        col_ahp_mask=col_ahp_mask,
+                        protected_gids={pid},
+                    )
+                child_id = self._next_col_id
+                self._next_col_id += 1
+                c_phys = child_id
+                if col_awake_slots is not None and overlay is not None:
+                    p_slot = int(col_awake_slots[p_phys].item())
+                    if p_slot >= 0:
+                        overlay.consolidate_slot_to_nf4(
+                            p_phys, p_slot, nf4_taps_u32, scales_fp16, preserve_high_byte=is_v2
+                        )
+
+            # D2 = Option A: keep intra-column recurrent weights AND per-area mean-pooled w_out_scale intact!
+            nf4_taps_u32[c_phys].copy_(nf4_taps_u32[p_phys])
+            if is_v2 and pool is not None and hasattr(pool, "scales_meta_fp16"):
+                pool.scales_meta_fp16[c_phys].copy_(pool.scales_meta_fp16[p_phys])  # type: ignore[attr-defined]
+            else:
+                scales_fp16[c_phys].copy_(scales_fp16[p_phys])
+            w_out_scale_fp16[c_phys] = w_out_scale_fp16[p_phys]
+            psi_pool[c_phys].copy_(psi_pool[p_phys])
+            col_area_ids[c_phys] = col_area_ids[p_phys]
+            col_archetypes[c_phys] = col_archetypes[p_phys]
+            if col_ahp_mask is not None:
+                col_ahp_mask[c_phys] = 0
 
             detune = self.freq_break / math.sqrt(1.0 + max(0, parent.generation))
             lo, hi = self.omega_bounds
             if is_v2 and pool is not None and hasattr(pool, "decode_v2_omega") and hasattr(pool, "encode_v2_omega"):
-                p_om = pool.decode_v2_omega(pid).clone()  # type: ignore[attr-defined]
-                pool.encode_v2_omega(pid, torch.clamp(p_om * (1.0 - detune), min=lo, max=hi))  # type: ignore[attr-defined]
-                pool.encode_v2_omega(child_id, torch.clamp(p_om * (1.0 + detune), min=lo, max=hi))  # type: ignore[attr-defined]
+                p_om = pool.decode_v2_omega(p_phys).clone()  # type: ignore[attr-defined]
+                pool.encode_v2_omega(p_phys, torch.clamp(p_om * (1.0 - detune), min=lo, max=hi))  # type: ignore[attr-defined]
+                pool.encode_v2_omega(c_phys, torch.clamp(p_om * (1.0 + detune), min=lo, max=hi))  # type: ignore[attr-defined]
             else:
                 assert omega_pool is not None
-                p_om = omega_pool[pid].clone()
-                omega_pool[pid].copy_(torch.clamp(p_om * (1.0 - detune), min=lo, max=hi))
-                omega_pool[child_id].copy_(torch.clamp(p_om * (1.0 + detune), min=lo, max=hi))
+                p_om = omega_pool[p_phys].clone()
+                omega_pool[p_phys].copy_(torch.clamp(p_om * (1.0 - detune), min=lo, max=hi))
+                omega_pool[c_phys].copy_(torch.clamp(p_om * (1.0 + detune), min=lo, max=hi))
 
             if router is not None:
                 from mote.connectome_64 import CANONICAL_64_AREAS
 
-                parent_area = int(col_area_ids[pid].item()) & 63
+                parent_area = int(col_area_ids[p_phys].item()) & 63
                 parent_sub = router._col_subsystem.get(pid, CANONICAL_64_AREAS[parent_area].subsystem)
                 if pkm_specializer is not None and hasattr(pkm_specializer, "on_mitotic_bud") and pid in getattr(pkm_specializer, "keys_126", {}):
                     pkm_specializer.on_mitotic_bud(pid, child_id, router, subsystem=parent_sub)
@@ -537,15 +637,15 @@ class GyrencephalicGrowthController:
                     gen_k = torch.Generator().manual_seed(10_000 + child_id)
                     router.register_column(child_id, torch.randn(126, generator=gen_k), subsystem=parent_sub, vram_resident=True)
             if pool is not None and hasattr(pool, "acquire_awake_slot"):
-                pool.acquire_awake_slot(child_id, overlay=overlay)  # type: ignore[attr-defined]
+                pool.acquire_awake_slot(c_phys, overlay=overlay)  # type: ignore[attr-defined]
             elif col_awake_slots is not None and overlay is not None:
                 c_slot = -1
                 if self._free_awake_slots:
                     c_slot = self._free_awake_slots.pop()
-                elif child_id < overlay.max_awake:
-                    c_slot = child_id
+                elif c_phys < overlay.max_awake:
+                    c_slot = c_phys
                 if 0 <= c_slot < overlay.max_awake:
-                    col_awake_slots[child_id] = c_slot
+                    col_awake_slots[c_phys] = c_slot
                     overlay.delta_w_bf16[c_slot].zero_()
                     overlay.elig_bf16[c_slot].zero_()
 
@@ -563,6 +663,9 @@ class GyrencephalicGrowthController:
                 is_neonatal_core=False,
                 sst_lateral_decorr=0.0,
             )
+            if pager_obj is not None and hasattr(pager_obj, "mote_generation"):
+                pager_obj.mote_generation[pid] = int(parent.generation)  # type: ignore[attr-defined]
+                pager_obj.mote_generation[child_id] = int(parent.generation)  # type: ignore[attr-defined]
             self._awake_count += 1
             splits += 1
             self.splits_total += 1

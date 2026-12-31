@@ -239,6 +239,14 @@ class DIVAVocalController:
             t_denom = 0.05 + float((tgt * tgt).sum().item())
             self.w_inv += (lr_inv / t_denom) * torch.outer(u_err, tgt)
             self.b_inv += (lr_inv / t_denom) * u_err
+            # Direct motor-babbling inverse consistency strictly during self-babbling (tgt ~= obs)
+            # so imitation gradient descent (tgt != obs) is never pulled back to the wrong gesture!
+            if float(aud_err.norm().item()) <= 1e-4 and float(obs.norm().item()) > 1e-4:
+                u_hat = torch.tanh(self.w_inv @ obs + self.b_inv)
+                babble_err = (u - u_hat) * (1.0 - u_hat * u_hat)
+                obs_den = 0.05 + float((obs * obs).sum().item())
+                self.w_inv += (0.5 * lr_inv / obs_den) * torch.outer(babble_err, obs)
+                self.b_inv += (0.5 * lr_inv / obs_den) * babble_err
 
         return float(err_fwd.norm().item())
 
@@ -370,6 +378,7 @@ class VirtualSidetoneAndCochlearEars:
         self.crus_filter = Crus12AdaptiveDelayFilter(n_taps=self.spec.crus1_2_delay_taps, n_bands=self.n_bands)
         self._prev_env = torch.zeros((self.n_bands,), dtype=torch.float32)
         self._theta_ring = torch.zeros((8, self.n_bands), dtype=torch.float32)
+        self._tx_hist_pcm = torch.zeros((12 * self.frame_samples,), dtype=torch.float32)
         self.ambient_noise_24 = torch.zeros((self.n_bands,), dtype=torch.float32)
         self._ticks_since_reset: int = 8
         self._prev_norm: float = 0.0
@@ -410,6 +419,46 @@ class VirtualSidetoneAndCochlearEars:
         mic_pcm = aec_mic_pcm.detach().float().reshape(self.frame_samples) if aec_mic_pcm is not None else zeros
         ear_pcm = delayed_sidetone + mic_pcm
 
+        # Maintain 300 ms causal self-emission history & strip delayed linear room echo
+        # strictly for agency classification (leaves ear_pcm / env_24 / attenuated_24 untouched).
+        b_sz = self.frame_samples
+        tx_search = torch.cat([self._tx_hist_pcm[b_sz:], tx_pcm], dim=0)
+        self._tx_hist_pcm = tx_search
+        mic_agency_pcm = mic_pcm
+        mic_e = float((mic_pcm * mic_pcm).sum().item())
+        tx_e = float((tx_search * tx_search).sum().item())
+        if mic_e > 1e-7 and tx_e > 1e-7:
+            mic_res = mic_pcm.clone()
+            n_hist = int(tx_search.numel())
+            n_fft = 1
+            while n_fft < (n_hist + b_sz):
+                n_fft <<= 1
+            tx_rev_fft = torch.fft.rfft(tx_search.flip(0), n=n_fft)
+            win_e = torch.nn.functional.conv1d(
+                (tx_search * tx_search).view(1, 1, -1),
+                torch.ones((1, 1, b_sz), dtype=torch.float32),
+            ).reshape(-1)
+            n_lags = int(win_e.numel())
+            mic_rms = math.sqrt(mic_e)
+            for _ in range(4):
+                res_e = float((mic_res * mic_res).sum().item())
+                if res_e <= 1e-6:
+                    break
+                r_fft = torch.fft.rfft(mic_res, n=n_fft)
+                cc_all = torch.fft.irfft(r_fft * tx_rev_fft, n=n_fft)
+                # Lag k matches tx_search[k : k + b_sz] at reverse-conv index (n_hist - 1 - k).
+                dots = cc_all[n_hist - 1 - torch.arange(n_lags, dtype=torch.long)]
+                scores = (dots * dots) / (win_e + 1e-8)
+                best_k = int(scores.argmax().item())
+                we_k = float(win_e[best_k].item())
+                if we_k <= 1e-8:
+                    break
+                gain = max(-1.10, min(1.10, float(dots[best_k].item()) / (we_k + 1e-8)))
+                if abs(gain) * math.sqrt(we_k) <= 0.02 * mic_rms:
+                    break
+                mic_res = mic_res - gain * tx_search[best_k : best_k + b_sz]
+            mic_agency_pcm = mic_res
+
         env_24 = self.cochlear_envelope(ear_pcm)
         cd_env_24 = self.cochlear_envelope(cmd_pcm) if g_spk else torch.zeros((self.n_bands,), dtype=torch.float32)
         y_hat_self = self.crus_filter.step_predict(cd_env_24)
@@ -429,7 +478,16 @@ class VirtualSidetoneAndCochlearEars:
 
         lombard_boost = min(0.55, 0.85 * math.log1p(float(self.ambient_noise_24.norm().item()) / 0.03))
         voice_excess = torch.clamp_min(residual - 1.15 * self.ambient_noise_24, 0.0)
-        has_external_voice = (float(voice_excess.norm().item()) > 0.035) and (sfm <= 0.62)
+        if mic_agency_pcm is not mic_pcm:
+            ag_env_24 = self.cochlear_envelope(delayed_sidetone + mic_agency_pcm)
+            ag_res = torch.clamp_min(ag_env_24 - y_hat_self, 0.0)
+            ag_geom = math.exp(float(torch.log(ag_res + eps).mean().item()))
+            ag_arith = float(ag_res.mean().item()) + eps
+            ag_sfm = ag_geom / ag_arith
+            ag_excess = torch.clamp_min(ag_res - 1.15 * self.ambient_noise_24, 0.0)
+            has_external_voice = (float(ag_excess.norm().item()) > 0.035) and (ag_sfm <= 0.62)
+        else:
+            has_external_voice = (float(voice_excess.norm().item()) > 0.035) and (sfm <= 0.62)
         expecting_sidetone = float(y_hat_self.norm().item()) > 0.025
 
         question: Optional[EpistemicQuestion] = None

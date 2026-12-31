@@ -7,9 +7,11 @@ from __future__ import annotations
 import hashlib
 import math
 import tempfile
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from types import SimpleNamespace
+from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
 import torch
 from torch import Tensor
@@ -73,6 +75,7 @@ DMN_AREA_ID = AREA_INDEX_BY_NAME["PCC_dmn"]        # 39
 HPC_CA1_AREA_ID = AREA_INDEX_BY_NAME["CA1_btsp"]   # 48
 STRIATUM_D1_AREA_ID = AREA_INDEX_BY_NAME["Striatum_D1"]  # 50
 MOTOR_SEED_ID = AREA_INDEX_BY_NAME["M1_S1_body_seed"]    # 28
+CHILD_SINGLE_BREATH_MAX_TICKS: int = 300  # ~7.5 s single child breath @ 40 Hz
 
 
 def _to_slot_spinor_512x4(item: Tensor) -> Tensor:
@@ -211,11 +214,17 @@ class PagingSafeBTSPRing:
         self.ring_u8 = tier0_ring_128x1024
         self.ring_i64 = tier0_ring_128x1024.view(torch.int64).view(128, 128)
         self.ring_i64.fill_(-1)
+        self.pager: Optional[object] = None
 
     @staticmethod
-    def _pack_entry(col_id: int, tap_sign_mask: int, mag_u8: int) -> int:
+    def _pack_entry(col_id: int, tap_sign_mask: int, mag_u8: int, gen_tag: int = 0) -> int:
         # Bit 63 stays 0 for all valid entries so -1 is a collision-free empty sentinel.
-        return (int(col_id) & 0xFFFFFFFFFF) | ((int(tap_sign_mask) & 0x3F) << 40) | ((int(mag_u8) & 0xFF) << 46)
+        return (
+            (int(col_id) & 0xFFFFFFFFFF)
+            | ((int(tap_sign_mask) & 0x3F) << 40)
+            | ((int(mag_u8) & 0xFF) << 46)
+            | ((int(gen_tag) & 0xFF) << 54)
+        )
 
     @staticmethod
     def _unpack_entry(raw_i64: int) -> Tuple[int, int, int]:
@@ -224,6 +233,10 @@ class PagingSafeBTSPRing:
         sign_mask = (u >> 40) & 0x3F
         mag_u8 = (u >> 46) & 0xFF
         return col_id, sign_mask, mag_u8
+
+    @staticmethod
+    def _unpack_gen_tag(raw_i64: int) -> int:
+        return (int(raw_i64) >> 54) & 0xFF
 
     def record_tick(
         self,
@@ -278,7 +291,16 @@ class PagingSafeBTSPRing:
             mag_q = torch.full((k,), 128, dtype=torch.int64, device=dev)
         if signs_sel is None:
             signs_sel = torch.full((k,), 0x3F, dtype=torch.int64, device=dev)
-        packed = (ids_sel & 0xFFFFFFFFFF) | (signs_sel << 40) | (mag_q << 46)
+        gen_tag_t = torch.zeros((k,), dtype=torch.int64, device=dev)
+        pager_obj = self.pager
+        if pager_obj is not None and hasattr(pager_obj, "mote_generation"):
+            ids_cpu = ids_sel.detach().cpu()
+            in_bounds = (ids_cpu >= 0) & (ids_cpu < pager_obj.max_virtual_motes)  # type: ignore[attr-defined]
+            if bool(in_bounds.any().item()):
+                g_vals = torch.zeros((k,), dtype=torch.int64)
+                g_vals[in_bounds] = (pager_obj.mote_generation[ids_cpu[in_bounds]].to(torch.int64) % 255) + 1  # type: ignore[attr-defined]
+                gen_tag_t = g_vals.to(device=dev)
+        packed = (ids_sel & 0xFFFFFFFFFF) | (signs_sel << 40) | (mag_q << 46) | (gen_tag_t << 54)
         self.ring_i64[row, :k].copy_(packed)
 
     def apply_delayed_btsp(
@@ -292,11 +314,13 @@ class PagingSafeBTSPRing:
         growth: GyrencephalicGrowthController,
         router: ProductKeyThalamicRouter,
         lr: float = 0.05,
+        pager: Optional[object] = None,
     ) -> List[int]:
         if delay_ticks < 0 or delay_ticks >= 128:
             raise ValueError(f"delay_ticks must lie in [0, 127], got {delay_ticks}.")
         row = (int(current_tick) - int(delay_ticks)) % 128
         entries = self.ring_i64[row].detach().cpu().tolist()
+        pager_obj = pager if pager is not None else (self.pager or getattr(growth, "pager", None))
 
         credited: List[int] = []
         awake_slots: List[int] = []
@@ -306,27 +330,46 @@ class PagingSafeBTSPRing:
             if raw == -1:
                 continue
             cid, sign_mask, mag_u8 = self._unpack_entry(raw)
-            if cid >= pool.n_motes:
-                continue
-            rec = growth.records.get(cid)
-            if rec is not None and not rec.is_awake:
-                growth.wake_mote(
-                    cid,
-                    psi_pool=pool.psi_pool,
-                    nf4_taps_u32=pool.nf4_taps_u32,
-                    scales_fp16=pool.scales_fp16,
-                    w_out_scale_fp16=pool.w_out_scale_fp16,
-                    omega_pool=pool.omega_pool,
-                    col_area_ids=pool.col_area_ids,
-                    col_archetypes=pool.col_archetypes,
-                    router=router,
-                    pool=pool,
-                    overlay=overlay,
-                    col_ahp_mask=pool.col_ahp_mask,
-                )
-            slot = int(pool.col_awake_slots[cid].item())
+            entry_gen_tag = self._unpack_gen_tag(raw)
+            if pager_obj is not None and hasattr(pager_obj, "page_table_vram"):
+                if not (0 <= cid < pager_obj.max_virtual_motes):  # type: ignore[attr-defined]
+                    continue
+                if entry_gen_tag != 0 and hasattr(pager_obj, "mote_generation"):
+                    cur_gen_tag = (int(pager_obj.mote_generation[cid].item()) % 255) + 1  # type: ignore[attr-defined]
+                    if cur_gen_tag != entry_gen_tag:
+                        continue
+                phys_slot = int(pager_obj.page_table_vram[cid].item())  # type: ignore[attr-defined]
+                if phys_slot < 0:
+                    slots, _ = pager_obj.prefetch_to_vram(  # type: ignore[attr-defined]
+                        [cid], current_tick, overlay=overlay, router=router
+                    )
+                    phys_slot = int(pager_obj.page_table_vram[cid].item()) if slots else -1  # type: ignore[attr-defined]
+                if not (0 <= phys_slot < pool.n_motes):
+                    continue
+            else:
+                if cid < 0 or cid >= pool.n_motes:
+                    continue
+                rec = growth.records.get(cid)
+                if rec is not None and not rec.is_awake:
+                    growth.wake_mote(
+                        cid,
+                        psi_pool=pool.psi_pool,
+                        nf4_taps_u32=pool.nf4_taps_u32,
+                        scales_fp16=pool.scales_fp16,
+                        w_out_scale_fp16=pool.w_out_scale_fp16,
+                        omega_pool=pool.omega_pool,
+                        col_area_ids=pool.col_area_ids,
+                        col_archetypes=pool.col_archetypes,
+                        router=router,
+                        pool=pool,
+                        overlay=overlay,
+                        col_ahp_mask=pool.col_ahp_mask,
+                    )
+                phys_slot = cid
+
+            slot = int(pool.col_awake_slots[phys_slot].item())
             if slot < 0 or slot >= overlay.max_awake:
-                slot = pool.acquire_awake_slot(cid)
+                slot = pool.acquire_awake_slot(phys_slot, overlay=overlay)
             if slot < 0:
                 continue
 
@@ -747,7 +790,27 @@ class ToriMind:
         self._chartres_node: int = 0
 
         self.hypothesis_buffer: Dict[str, PendingHypothesis] = {}
+        self.max_pending_hypotheses: int = 256
+        self.hypothesis_ttl_ticks: int = 128
+        self.max_awake_prefetch_per_tick: int = 3
+        self.expired_hypotheses_total: int = 0
+        self.holdout_probes: Deque[object] = deque(maxlen=64)
+        self._verified_episode_counter: int = 0
+        self.zpd_sched: Optional[object] = None
+        self.breath_reservoir: float = 1.0
+        self._continuous_phonation_ticks: int = 0
+        self._inhale_recovery_ticks: int = 0
+        self._active_target_cochlear_24: Optional[Tensor] = None
+        self._imitation_target_cochlear_24: Optional[Tensor] = None
+        self._utterance_ticks_left: int = 0
+        self._last_human_turn_tick: int = -1000
+        self._last_babble_tick: int = -1000
         self.tick: int = 0
+        self._in_flight_tick: Optional[int] = None
+        self.last_committed_tick: int = 0
+        _tid = torch.arange(256, device=self.device, dtype=torch.long)
+        self._chord_nbr_idx = torch.stack([(_tid + off) & 255 for off in (-1, 1, -3, 3, -32, 32)], dim=-1)
+        self._ahp_age_u16 = torch.zeros((self.pool.n_motes,), dtype=torch.int16, device=self.device)
         self._last_visual_jac = torch.zeros((24, 2), dtype=torch.float32)
         self._last_vocal_cmd = torch.zeros((12,), dtype=torch.float32)
         self._prev_vocal_cmd = torch.zeros((12,), dtype=torch.float32)
@@ -761,9 +824,16 @@ class ToriMind:
     def attach_slab_pager(self, pager: object) -> None:
         """Attach a MultiTierSlabPager and reserve existing neonatal VRAM slots cleanly."""
         self.pager = pager
+        self.growth.pager = pager
+        self.btsp_ring.pager = pager
+        pager.growth = self.growth  # type: ignore[attr-defined]
         if hasattr(pager, "bind_existing_resident_columns"):
             resident = sorted(int(x) for x in self.router._vram_resident)
             pager.bind_existing_resident_columns(resident, current_tick=self.tick)  # type: ignore[attr-defined]
+        if hasattr(pager, "allocated_virtual_motes"):
+            hi = max(int(self.growth._next_col_id), int(pager.allocated_virtual_motes))  # type: ignore[attr-defined]
+            self.growth._next_col_id = hi
+            pager.allocated_virtual_motes = hi  # type: ignore[attr-defined]
 
     def attach_cerebellum(self, cerebellum: object) -> None:
         """Attach an optional MarrAlbus4ClawCerebellum (0.75 B/cell 6-bit or 2 B/cell NF4)."""
@@ -818,6 +888,80 @@ class ToriMind:
             self._temp_dir_obj.cleanup()
             self._temp_dir_obj = None
 
+    def _prune_hypothesis_buffer(self) -> int:
+        """Expire hypotheses older than TTL and cap active buffer size (FIFO)."""
+        removed = 0
+        stale_ids = [
+            hid
+            for hid, hyp in self.hypothesis_buffer.items()
+            if (self.tick - int(hyp.origin_tick)) > self.hypothesis_ttl_ticks
+        ]
+        for hid in stale_ids:
+            self.hypothesis_buffer.pop(hid, None)
+            removed += 1
+        while len(self.hypothesis_buffer) > self.max_pending_hypotheses:
+            oldest_key = next(iter(self.hypothesis_buffer))
+            self.hypothesis_buffer.pop(oldest_key, None)
+            removed += 1
+        self.expired_hypotheses_total += removed
+        return removed
+
+    def plan_executive_vocal_intent(self, policy: str = "autonomous") -> Tuple[bool, Optional[Tensor]]:
+        """Polite turn-taking & child single-breath syllabic vocal intent planner (D5)."""
+        pol = str(policy).lower()
+        if pol == "silent":
+            self._utterance_ticks_left = 0
+            self._active_target_cochlear_24 = None
+            return False, None
+        stn_braked = float(self.bilateral.opal.stn_brake[VOCAL_AREA_ID].item()) >= 0.5
+        if stn_braked or self._inhale_recovery_ticks > 0 or self.breath_reservoir <= 0.05:
+            self._utterance_ticks_left = 0
+            return False, None
+        # Polite turn-taking: wait >= 2 quiet ticks after external caregiver speech
+        if (self.tick - self._last_human_turn_tick) <= 2:
+            self._utterance_ticks_left = 0
+            return False, None
+        if self._utterance_ticks_left > 0:
+            self._utterance_ticks_left -= 1
+            return True, self._last_vocal_cmd.clone()
+        # 1. Primary phoneme/syllable imitation after caregiver utterance
+        if self._imitation_target_cochlear_24 is not None:
+            tgt = self._imitation_target_cochlear_24
+            self._imitation_target_cochlear_24 = None
+            self._active_target_cochlear_24 = tgt.clone()
+            self._utterance_ticks_left = 7  # 8-tick (200 ms) syllable
+            cmd = self.diva.plan_articulators(tgt)
+            return True, cmd
+        # 2. Queued GODIVA working-memory syllable
+        popped = self.godiva.pop_next_slot()
+        if popped is not None:
+            _, _, slot_vec = popped
+            tgt = slot_vec.detach().float().reshape(-1)[:24]
+            if tgt.numel() < 24:
+                tgt = torch.nn.functional.pad(tgt, (0, 24 - int(tgt.numel())))
+            self._active_target_cochlear_24 = tgt.clone()
+            self._utterance_ticks_left = 7
+            return True, self.diva.plan_articulators(tgt)
+        # 3. Occasional exploratory babble in autonomous mode only
+        if (
+            pol == "autonomous"
+            and (self.tick - self._last_babble_tick) >= 160
+            and self.bilateral.homeostat.state.curiosity_appetite >= 0.45
+            and self.breath_reservoir >= 0.60
+        ):
+            self._last_babble_tick = self.tick
+            self._utterance_ticks_left = 5  # 6-tick (150 ms) short babble burst
+            ang = 0.37 * float(self.tick)
+            cmd = torch.zeros((12,), dtype=torch.float32)
+            cmd[0] = 0.2 * math.sin(ang)
+            cmd[1] = 0.6
+            cmd[2] = 0.8
+            cmd[4] = 0.5 * math.cos(ang)
+            cmd[5] = 0.5 * math.sin(ang * 0.7)
+            self._active_target_cochlear_24 = self.diva.predict_cochlear(cmd, g_spk=True)
+            return True, cmd
+        return False, None
+
     def step_awake_tick(
         self,
         *,
@@ -833,14 +977,29 @@ class ToriMind:
         cortical_inner_steps: int = 3,
         dt: float = 0.025,
     ) -> ToriAwakeTickReport:
+        self._in_flight_tick = self.tick + 1
         self.tick += 1
         questions: List[EpistemicQuestion] = []
         # Snapshot pre-tick baseline log-prior BEFORE any sensory, routing, or plasticity mutation.
         self.witness_ledger.snapshot_pre_tick_prior(self.tick)
 
-        # Respect STN hyperdirect vocal brake (immediately yields floor on barge-in)
+        # Respect STN hyperdirect vocal brake & physiological child single-breath reservoir (300 ticks = 7.5 s)
         stn_braked = float(self.bilateral.opal.stn_brake[VOCAL_AREA_ID].item()) >= 0.5
-        g_spk = bool(want_to_speak and not stn_braked)
+        breath_ok = (
+            self._inhale_recovery_ticks == 0
+            and self.breath_reservoir > 1e-4
+            and self._continuous_phonation_ticks < CHILD_SINGLE_BREATH_MAX_TICKS
+        )
+        g_spk = bool(want_to_speak and not stn_braked and breath_ok)
+        if g_spk:
+            self.breath_reservoir = max(0.0, self.breath_reservoir - 1.0 / float(CHILD_SINGLE_BREATH_MAX_TICKS))
+            self._continuous_phonation_ticks += 1
+            if self._continuous_phonation_ticks >= CHILD_SINGLE_BREATH_MAX_TICKS or self.breath_reservoir <= 1e-4:
+                self._inhale_recovery_ticks = 16
+        else:
+            self._continuous_phonation_ticks = 0
+            self.breath_reservoir = min(1.0, self.breath_reservoir + 1.0 / 24.0)
+            self._inhale_recovery_ticks = max(0, self._inhale_recovery_ticks - 1)
 
         if vocal_cmd_12 is not None:
             self._last_vocal_cmd = torch.clamp(vocal_cmd_12.detach().float().reshape(12), -1.0, 1.0)
@@ -862,9 +1021,21 @@ class ToriMind:
         if aud.question is not None:
             questions.append(aud.question)
 
-        # Online 22 ms sidetone DIVA adaptation on real SELF_VOCAL ticks
+        # Online 22 ms sidetone DIVA adaptation (both w_fwd and w_inv) on real SELF_VOCAL ticks
+        if aud.source_tag == SourceTag.OTHER_AGENT:
+            self._last_human_turn_tick = self.tick
+            self._imitation_target_cochlear_24 = aud.cochlear_env_24.detach().clone()
         if self._prev_g_spk and aud.source_tag == SourceTag.SELF_VOCAL:
-            self.diva.adapt_from_sidetone(self._prev_vocal_cmd, aud.cochlear_env_24)
+            tgt_24 = (
+                self._active_target_cochlear_24
+                if self._active_target_cochlear_24 is not None
+                else aud.cochlear_env_24
+            )
+            self.diva.adapt_from_sidetone(
+                self._prev_vocal_cmd,
+                aud.cochlear_env_24,
+                target_cochlear_24=tgt_24,
+            )
             sidetone_vec = torch.cat([self._prev_vocal_cmd, aud.cochlear_env_24], dim=0).unsqueeze(0)
             self.dictionaries.step_vocal_sidetone(
                 sidetone_vec,
@@ -879,6 +1050,11 @@ class ToriMind:
             self.godiva.stn_abort_queue()
         elif not want_to_speak:
             self.bilateral.opal.set_stn_brake(VOCAL_AREA_ID, 0.0)
+        elif aud.source_tag != SourceTag.OTHER_AGENT:
+            cur_b = float(self.bilateral.opal.stn_brake[VOCAL_AREA_ID].item())
+            if cur_b > 0.0:
+                nxt_b = cur_b * 0.55
+                self.bilateral.opal.set_stn_brake(VOCAL_AREA_ID, 0.0 if nxt_b < 0.08 else nxt_b)
 
         vis: Optional[VisualTickOutput] = None
         if camera_rgb is not None:
@@ -892,28 +1068,60 @@ class ToriMind:
         # Contiguous pinned Tier-0 L2 views: areal_cavities[0] = FF, areal_cavities[1] = FB (0 DRAM copy!)
         ff_band = self.control_plane.areal_cavities[0]
         fb_band = self.control_plane.areal_cavities[1]
-        ff_band[A1_AREA_ID, :32].copy_(aud.spinors_hl_32x4.to(self.device))
-        ff_band[A1_AREA_ID, 32:64].copy_(aud.spinors_hr_32x4.to(self.device))
+        ff_mult = float(self._puzzle_ff_mult) if self.enable_full_puzzle else 1.0
+        ff_band[A1_AREA_ID, :32].copy_(aud.spinors_hl_32x4.to(self.device) * ff_mult)
+        ff_band[A1_AREA_ID, 32:64].copy_(aud.spinors_hr_32x4.to(self.device) * ff_mult)
         if vis is not None:
-            ff_band[V1_AREA_ID, :32].copy_(vis.spinors_ventral_32x4.to(self.device))
-            ff_band[V1_PERIPH_AREA_ID, :16].copy_(vis.spinors_dorsal_16x4.to(self.device))
+            ff_band[V1_AREA_ID, :32].copy_(vis.spinors_ventral_32x4.to(self.device) * ff_mult)
+            ff_band[V1_PERIPH_AREA_ID, :16].copy_(vis.spinors_dorsal_16x4.to(self.device) * ff_mult)
+
+        # Infer sparse sensory dictionary codes to fold into PKM query & predictive-coding error
+        aud_dict_res: Optional[float] = None
+        vis_dict_res: Optional[float] = None
+        aud_48_in: Optional[Tensor] = None
+        vis_48_in: Optional[Tensor] = None
+        if aud.source_tag != SourceTag.QUIET_ROOM:
+            aud_48_in = torch.cat([aud.cochlear_env_24, aud.attenuated_cochlear_24], dim=0).unsqueeze(0)
+            z_a1, e_a1 = self.dictionaries.a1_cochlear_dict.infer_sparse_code(aud_48_in)
+            aud_dict_res = float(e_a1.norm().item()) / max(1e-4, float(aud_48_in.norm().item()))
+            q_a1_pad = torch.nn.functional.pad(z_a1.reshape(-1), (0, max(0, 126 - int(z_a1.numel()))))[:126]
+        else:
+            q_a1_pad = None
+        if vis is not None:
+            vis_48_in = self.eyes._grid48(vis.fovea_rgb).unsqueeze(0)
+            z_v1, e_v1 = self.dictionaries.v1_contour_dict.infer_sparse_code(vis_48_in)
+            vis_dict_res = float(e_v1.norm().item()) / max(1e-4, float(vis_48_in.norm().item()))
+            q_v1_pad = torch.nn.functional.pad(z_v1.reshape(-1), (0, max(0, 126 - int(z_v1.numel()))))[:126]
+        else:
+            q_v1_pad = None
 
         # Route active Motes honoring homeostat k_active_budget & TRN floor quotas
         query_seed = torch.cat([aud.cochlear_env_24, aud.attenuated_cochlear_24], dim=0)
         q126 = query_seed.repeat(3)[:126]
         if vis is not None:
             q126 = q126 + 0.5 * vis.face_object_vec_128[:126]
+        if q_a1_pad is not None:
+            q126 = q126 + 0.25 * q_a1_pad
+        if q_v1_pad is not None:
+            q126 = q126 + 0.25 * q_v1_pad
         k_req = min(self._next_k_budget, self.pool.k_active_max, max(1, self.growth.awake_count))
         routing, routing_debt = self.router.route_query_with_debt(q126, k_active=max(1, k_req))
         virtual_active_ids = routing.vram_hit_ids
         if self.pager is not None and int(routing.prefetch_miss_ids.numel()) > 0:
+            miss_burst = routing.prefetch_miss_ids[: max(1, int(self.max_awake_prefetch_per_tick))]
             self.pager.prefetch_to_vram(  # type: ignore[attr-defined]
-                routing.prefetch_miss_ids,
+                miss_burst,
                 self.tick,
                 overlay=self.overlay,
                 router=self.router,
                 protected_ids=virtual_active_ids,
             )
+            if int(virtual_active_ids.numel()) == 0 and hasattr(self.pager, "page_table_vram"):
+                miss_cpu = miss_burst.detach().cpu().long()
+                miss_phys = self.pager.page_table_vram[miss_cpu]  # type: ignore[attr-defined]
+                loaded_m = miss_phys >= 0
+                if bool(loaded_m.any().item()):
+                    virtual_active_ids = miss_burst[loaded_m.to(miss_burst.device)]
         if self.pager is not None and hasattr(self.pager, "page_table_vram") and int(virtual_active_ids.numel()) > 0:
             phys = self.pager.page_table_vram[virtual_active_ids.detach().cpu().long()]  # type: ignore[attr-defined]
             valid_m = phys >= 0
@@ -922,41 +1130,64 @@ class ToriMind:
         else:
             active_ids = virtual_active_ids
 
+        # Bounded unrouted AHP refractory decay so Perturbed Phi=1 columns always recover.
+        # Branchless elementwise ops avoid CUDA nonzero/bool-mask __setitem__ cold stalls and host syncs.
+        next_ahp_age = torch.clamp_max(self._ahp_age_u16 + 1, 32000).to(torch.int16)
+        keep_ahp = (self.pool.col_ahp_mask != 0) & (next_ahp_age < 32)
+        self.pool.col_ahp_mask.mul_(keep_ahp.to(self.pool.col_ahp_mask.dtype))
+        self._ahp_age_u16.copy_(next_ahp_age * keep_ahp.to(torch.int16))
+
         d_left_base, _ = self.bilateral.hemispheric_d_base(0.5)
         j_scale_eff = 0.15 * self.growth.exc_gain * (self._puzzle_j_damp if self.enable_full_puzzle else 1.0)
-        step_sum = self.pool.step_sparse(
-            active_ids,
-            areal_ff=ff_band,
-            areal_fb=fb_band,
-            steps=max(1, int(cortical_inner_steps)),
-            dt=dt,
-            j_scale=j_scale_eff,
-            d_base=d_left_base,
-            use_cuda_kernel=self.use_cuda,
-            validate_ids=False,
-            clone_outputs=False,
-        )
-        self.btsp_ring.record_tick(self.tick, virtual_active_ids, mags=step_sum.phi_mean)
-
-        # Live AHP mask pulsing (engages refractory recirculation >= 0.88, releases <= 0.55)
-        act_long = active_ids.long()
-        phi_act = step_sum.phi_mean.to(self.device)
-        ahp_cur = self.pool.col_ahp_mask[act_long]
-        ahp_next = torch.where(phi_act >= 0.88, torch.ones_like(ahp_cur), ahp_cur)
-        ahp_next = torch.where(phi_act <= 0.55, torch.zeros_like(ahp_next), ahp_next)
-        self.pool.col_ahp_mask[act_long] = ahp_next
+        if int(active_ids.numel()) > 0:
+            step_sum = self.pool.step_sparse(
+                active_ids,
+                areal_ff=ff_band,
+                areal_fb=fb_band,
+                steps=max(1, int(cortical_inner_steps)),
+                dt=dt,
+                j_scale=j_scale_eff,
+                d_base=d_left_base,
+                use_cuda_kernel=self.use_cuda,
+                validate_ids=False,
+                clone_outputs=False,
+            )
+            self.btsp_ring.record_tick(self.tick, virtual_active_ids, mags=step_sum.phi_mean)
+            act_long = active_ids.long()
+            phi_act = step_sum.phi_mean.to(self.device)
+            ahp_cur = self.pool.col_ahp_mask[act_long]
+            ahp_next = torch.where(phi_act >= 0.88, torch.ones_like(ahp_cur), ahp_cur)
+            ahp_next = torch.where(phi_act <= 0.55, torch.zeros_like(ahp_next), ahp_next)
+            self.pool.col_ahp_mask[act_long] = ahp_next
+            self._ahp_age_u16[act_long] = torch.where(
+                ahp_next == 0,
+                torch.zeros_like(self._ahp_age_u16[act_long]),
+                self._ahp_age_u16[act_long],
+            )
+        else:
+            step_sum = SimpleNamespace(
+                phi_mean=torch.empty((0,), dtype=torch.float32, device=self.device),
+                g_plast=torch.empty((0,), dtype=torch.float32, device=self.device),
+                l23_err=torch.empty((0, 4), dtype=torch.float32, device=self.device),
+                l5_out=torch.empty((0, 4), dtype=torch.float32, device=self.device),
+            )
+            act_long = torch.empty((0,), dtype=torch.long, device=self.device)
+            phi_act = step_sum.phi_mean
 
         # Advance 64-area SLN-routed 8-tick FF_gamma / FB_beta delay ring (canonical V1 = 0, 1)
         l23_64 = torch.zeros((64, 4), dtype=torch.float32, device=self.device)
         l5_64 = torch.zeros((64, 4), dtype=torch.float32, device=self.device)
-        active_areas = self.pool.col_area_ids[act_long].long().clamp(0, 63)
-        l23_64.index_add_(0, active_areas, step_sum.l23_err.to(self.device))
-        l5_64.index_add_(0, active_areas, step_sum.l5_out.to(self.device))
-        counts = torch.zeros((64, 1), dtype=torch.float32, device=self.device)
-        counts.index_add_(0, active_areas, torch.ones((active_areas.shape[0], 1), dtype=torch.float32, device=self.device))
-        inv_c = torch.where(counts > 0, 1.0 / counts.clamp_min(1.0), torch.zeros_like(counts))
-        l23_64 = l23_64 * inv_c
-        l5_64 = l5_64 * inv_c
+        if int(act_long.numel()) > 0:
+            active_areas = self.pool.col_area_ids[act_long].long().clamp(0, 63)
+            l23_64.index_add_(0, active_areas, step_sum.l23_err.to(self.device))
+            l5_64.index_add_(0, active_areas, step_sum.l5_out.to(self.device))
+            counts = torch.zeros((64, 1), dtype=torch.float32, device=self.device)
+            counts.index_add_(0, active_areas, torch.ones((active_areas.shape[0], 1), dtype=torch.float32, device=self.device))
+            inv_c = torch.where(counts > 0, 1.0 / counts.clamp_min(1.0), torch.zeros_like(counts))
+            l23_64 = l23_64 * inv_c
+            l5_64 = l5_64 * inv_c
+        else:
+            active_areas = torch.empty((0,), dtype=torch.long, device=self.device)
         mask_visual = (V1_AREA_ID, V1_PERIPH_AREA_ID) if vis is None else ()
         self.connectome.step_delay_ring(
             l23_64,
@@ -1021,7 +1252,16 @@ class ToriMind:
         th_oct = q126[:8].detach().cpu().to(torch.float64)
         gnw_norm = float(associator_gnw_ignition(hl_oct, hr_oct, th_oct)["associator_norm"].item())
 
-        cur_pred_err = float(aud.cochlear_env_24.norm().item()) if aud.source_tag == SourceTag.OTHER_AGENT else (l23_norm_val / 8.0)
+        raw_pred_err = float(aud.cochlear_env_24.norm().item()) if aud.source_tag == SourceTag.OTHER_AGENT else (l23_norm_val / 8.0)
+        if aud_dict_res is not None or vis_dict_res is not None:
+            d_terms = [x for x in (aud_dict_res, vis_dict_res) if x is not None]
+            d_mean = sum(d_terms) / len(d_terms)
+            if aud.source_tag == SourceTag.OTHER_AGENT:
+                cur_pred_err = 0.85 * raw_pred_err + 0.15 * d_mean
+            else:
+                cur_pred_err = 0.65 * d_mean + 0.35 * min(1.0, raw_pred_err)
+        else:
+            cur_pred_err = raw_pred_err
         made_progress = (cur_pred_err <= self._prev_pred_err + 0.05) or (aud.source_tag == SourceTag.SELF_VOCAL)
         self._prev_pred_err = cur_pred_err
         stim_e = float(aud.cochlear_env_24.norm().item()) + (float(vis.face_object_vec_128.norm().item()) if vis is not None else 0.0)
@@ -1058,19 +1298,31 @@ class ToriMind:
         # Live backprop-free plasticity, PNN cascade, sensory dictionaries & mitotic lifecycle
         p_sig, b_sig = compute_signal_shift_stretch(l23_64, self._prev_l23_64)
         self._prev_l23_64 = l23_64.detach().clone()
-        act_slots = self.pool.col_awake_slots[act_long]
-        pnn_act = self.connectome.pnn_maturity_fp16[active_areas].float()
-        g_gate = (step_sum.g_plast.to(self.device) * (1.0 - pnn_act)).clamp(0.0, 1.0)
-        corr_stub = step_sum.l23_err.to(self.device).unsqueeze(1).repeat(1, 256, 2)[..., :6]
-        self.overlay.three_factor_step_shift_stretch_gated(
-            act_slots,
-            corr_stub,
-            mod_gain=bilat.neuromod.dopamine_da * bilat.neuromod.acetylcholine_ach,
-            stretch_p=p_sig,
-            shift_b=b_sig,
-            gate_vip_sst=g_gate,
-            lr=0.02,
-        )
+        if int(act_long.numel()) > 0:
+            act_slots = self.pool.col_awake_slots[act_long]
+            pnn_act = self.connectome.pnn_maturity_fp16[active_areas].float()
+            g_gate = (step_sum.g_plast.to(self.device) * (1.0 - pnn_act)).clamp(0.0, 1.0)
+            psi_act = self.pool.psi_pool[act_long].float()
+            psi_centered = psi_act - psi_act.mean(dim=1, keepdim=True)
+            nbr_centered = psi_centered[:, self._chord_nbr_idx, :]
+            psi_nbr = psi_act[:, self._chord_nbr_idx, :]
+            c_sym = (psi_centered.unsqueeze(2) * nbr_centered).sum(dim=-1)
+            c_stdp = (
+                psi_act[:, :, 0:1] * psi_nbr[:, :, :, 1]
+                - psi_act[:, :, 1:2] * psi_nbr[:, :, :, 0]
+                + psi_act[:, :, 2:3] * psi_nbr[:, :, :, 3]
+                - psi_act[:, :, 3:4] * psi_nbr[:, :, :, 2]
+            )
+            local_corr = c_sym + 0.5 * c_stdp
+            self.overlay.three_factor_step_shift_stretch_gated(
+                act_slots,
+                local_corr,
+                mod_gain=bilat.neuromod.dopamine_da * bilat.neuromod.acetylcholine_ach,
+                stretch_p=p_sig,
+                shift_b=b_sig,
+                gate_vip_sst=g_gate,
+                lr=0.02,
+            )
         self.tract_plasticity.step_tract_plasticity(
             l23_64,
             ach=bilat.neuromod.acetylcholine_ach,
@@ -1080,24 +1332,21 @@ class ToriMind:
             return_metrics=False,
         )
         self.connectome.step_pnn_critical_periods(l23_64.norm(dim=-1), dt=dt)
-        if aud.source_tag != SourceTag.QUIET_ROOM:
-            aud_48 = torch.cat([aud.cochlear_env_24, aud.attenuated_cochlear_24], dim=0).unsqueeze(0)
+        if aud_48_in is not None:
             self.dictionaries.step_auditory(
-                aud_48,
+                aud_48_in,
                 ach=bilat.neuromod.acetylcholine_ach,
                 pnn_maturity=float(self.connectome.pnn_maturity_fp16[A1_AREA_ID].item()),
             )
-        if vis is not None:
-            vis_48 = self.eyes._grid48(vis.fovea_rgb).unsqueeze(0)
+        if vis_48_in is not None:
             self.dictionaries.step_visual(
-                vis_48,
+                vis_48_in,
                 ach=bilat.neuromod.acetylcholine_ach,
                 pnn_maturity=float(self.connectome.pnn_maturity_fp16[V1_AREA_ID].item()),
             )
         if (self.tick % 4) == 0:
-            ids_phi_cpu = torch.stack([act_long.to(torch.float32), phi_act.to(torch.float32)], dim=1).detach().cpu()
-            ids_list = ids_phi_cpu[:, 0].to(torch.int64).tolist()
-            phi_list = ids_phi_cpu[:, 1].tolist()
+            ids_list = virtual_active_ids.detach().to(torch.int64).cpu().tolist()
+            phi_list = phi_act.detach().to(torch.float32).cpu().tolist()
             self.growth.step_lifecycle(
                 active_ids=ids_list,
                 pred_errors={cid: cur_pred_err for cid in ids_list},
@@ -1115,22 +1364,27 @@ class ToriMind:
                 pkm_specializer=self.pkm_specializer,
                 pool=self.pool,
                 col_ahp_mask=self.pool.col_ahp_mask,
+                pager=self.pager,
+                max_splits_per_tick=1,
             )
             if self.pkm_specializer.sister_pairs:
                 act_set = set(ids_list)
-                for pid, cid in self.pkm_specializer.sister_pairs[-16:]:
+                spec_done = 0
+                for pid, cid in self.pkm_specializer.sister_pairs[-4:]:
+                    if spec_done >= 2:
+                        break
                     if (pid in act_set or cid in act_set) and pid in self.pkm_specializer.keys_126 and cid in self.pkm_specializer.keys_126:
-                        p_area = int(self.pool.col_area_ids[pid].item()) & 63
-                        p_sub = self.router._col_subsystem.get(pid, CANONICAL_64_AREAS[p_area].subsystem)
+                        p_sub = self.router._col_subsystem.get(pid, "open_association_dmn")
                         self.pkm_specializer.specialize_sister_pair(
                             pid,
                             cid,
                             q126,
                             da=bilat.neuromod.dopamine_da,
-                            lp=max(0.05, bilat.neuromod.epistemic_coherence_drive + 0.1),
+                            lp=max(0.05, self.bilateral.homeostat.state.epistemic_coherence_drive + 0.1),
                             router=self.router,
                             subsystem=p_sub,
                         )
+                        spec_done += 1
 
         # Update proper-time autobiographical clock (dtau_ext vs dtau_int) & co-moving NOW horizon
         external_active = (aud.source_tag in (SourceTag.OTHER_AGENT, SourceTag.SELF_VOCAL)) or (vis is not None)
@@ -1159,6 +1413,8 @@ class ToriMind:
         w_log_p_mean = float(w_entry.log_p_baseline.mean().item())
         w_log_ratio_max = float(w_entry.sensory_log_ratio.abs().max().item())
         w_kl = float(w_entry.kl_surprise)
+        self.last_committed_tick = self.tick
+        self._in_flight_tick = None
 
         # Opt-in full-puzzle closed-loop feedback hooks (zero overhead when disabled)
         if self.enable_full_puzzle:
@@ -1201,9 +1457,35 @@ class ToriMind:
                 torch.cat([aud.cochlear_env_24, l5_mean_4.float()], dim=0),
                 (0, max(0, 64 - 28)),
             )[:64].to(cb_dev)
-            cb_res = self.cerebellum.forward_sparse(mossy_in)  # type: ignore[attr-defined]
+            dom_area = int(active_areas[0].item()) if int(active_areas.numel()) > 0 else 0
+            cb_n = max(1, int(getattr(self.cerebellum, "n_cells", 1)))
+            cb_offset = (
+                (dom_area * 635_376)
+                + (bucket_id * 4099)
+                + (317_688 if vis is not None else 0)
+            ) % cb_n
+            cb_res = self.cerebellum.forward_sparse(mossy_in, cell_offset=cb_offset)  # type: ignore[attr-defined]
             dent = cb_res["dentate_out"]
             self._last_cerebellum_out = dent
+            if (
+                hasattr(self.cerebellum, "adapt_climbing_error")
+                and (aud.source_tag != SourceTag.QUIET_ROOM or vis is not None or self._prev_g_spk)
+            ):
+                n_out_cb = int(getattr(self.cerebellum, "n_outputs", 16))
+                raw_tgt_cb = torch.nn.functional.pad(
+                    aud.cochlear_env_24[:n_out_cb] - aud.predicted_self_24[:n_out_cb],
+                    (0, max(0, n_out_cb - min(n_out_cb, 24))),
+                )[:n_out_cb].to(cb_dev)
+                if vis is not None and float(raw_tgt_cb.abs().max().item()) < 1e-4:
+                    raw_tgt_cb = vis.face_object_vec_128[:n_out_cb].to(cb_dev)
+                cb_err = (raw_tgt_cb - dent[:n_out_cb]).clamp(-2.0, 2.0)
+                self.cerebellum.adapt_climbing_error(  # type: ignore[attr-defined]
+                    cb_res["active_granule_ids"],
+                    cb_res["granule_activity"],
+                    cb_err,
+                    lr=0.15,
+                    cell_offset=cb_offset,
+                )
             if self.enable_full_puzzle and int(dent.numel()) >= 12:
                 self._last_vocal_cmd = torch.clamp(
                     self._last_vocal_cmd + 0.05 * dent[:12].detach().cpu().float(),
@@ -1211,16 +1493,71 @@ class ToriMind:
                     1.0,
                 )
 
+        # Online world-echo verification, delayed BTSP, caregiver observation & disjoint holdout reservation
+        if (aud.source_tag == SourceTag.OTHER_AGENT or vis is not None) and self.hypothesis_buffer:
+            if aud.source_tag == SourceTag.OTHER_AGENT and vis is not None:
+                self.observe_person(
+                    voice_cue=aud.voice_cue_128,
+                    face_cue=vis.face_object_vec_128,
+                    bond_delta=0.05,
+                )
+            cur_l5_flat = step_sum.l5_out.detach().cpu().float().reshape(-1)
+            if int(cur_l5_flat.numel()) > 0:
+                reps_e = (128 + cur_l5_flat.numel() - 1) // cur_l5_flat.numel()
+                l5_128 = cur_l5_flat.repeat(reps_e)[:128]
+                ln_e = float(l5_128.norm().item())
+                l5_128_u = l5_128 / ln_e if ln_e > 1e-6 else torch.zeros((128,), dtype=torch.float32)
+            else:
+                l5_128_u = torch.zeros((128,), dtype=torch.float32)
+            cue_128 = vis.face_object_vec_128 if vis is not None else aud.voice_cue_128
+            cn_e = float(cue_128.norm().item())
+            cue_u = cue_128 / cn_e if cn_e > 1e-6 else torch.zeros((128,), dtype=torch.float32)
+            echo_raw = 0.85 * l5_128_u + 0.15 * cue_u
+            en_e = float(echo_raw.norm().item())
+            if en_e > 1e-6:
+                echo_u = echo_raw / en_e
+                sens_key = torch.cat([q126.detach().cpu().float(), torch.tensor([stim_e, cur_pred_err])], dim=0)
+                sk_n = float(sens_key.norm().item())
+                sens_key_u = sens_key / sk_n if sk_n > 1e-6 else echo_u
+                for hid_chk in list(self.hypothesis_buffer.keys())[-4:]:
+                    if self._verified_episode_counter >= 1 and (self._verified_episode_counter % 5) == 4:
+                        # Reserve 20% disjoint holdout probe for non-vacuous blind sleep verification
+                        hyp_obj = self.hypothesis_buffer.get(hid_chk)
+                        if hyp_obj is not None:
+                            p_v = hyp_obj.pred_vec.detach().float().reshape(128)
+                            pn_v = float(p_v.norm().item())
+                            if pn_v > 1e-6 and (float(((p_v / pn_v) * echo_u).sum().item()) ** 2) >= 0.65:
+                                from mote.dream_node import BlindEvalProbe
+
+                                self.holdout_probes.append(
+                                    BlindEvalProbe(probe_id=f"holdout:{hid_chk}", key=sens_key_u.clone(), expected_value=echo_u.clone())
+                                )
+                                self.hypothesis_buffer.pop(hid_chk, None)
+                                self._verified_episode_counter += 1
+                                break
+                    ok_v, _ = self.verify_hypothesis_with_world_echo(
+                        hid_chk,
+                        echo_u,
+                        threshold=0.65,
+                        key_vec=sens_key_u,
+                    )
+                    if ok_v:
+                        self._verified_episode_counter += 1
+                        break
+
         # Quiet-room Default-Mode silent inner reflection -> staged strictly as HYPOTHESIS
         dmn_hid: Optional[str] = None
         if aud.source_tag == SourceTag.QUIET_ROOM and vis is None:
             self._chartres_node = chartres_next_shell(self._chartres_node)
             hid = f"dmn:{self.tick}"
             pred_128 = step_sum.l5_out.detach().cpu().float().reshape(-1)
-            reps = (128 + pred_128.numel() - 1) // pred_128.numel()
-            pred_vec = pred_128.repeat(reps)[:128]
-            pn = float(pred_vec.norm().item())
-            pred_u = pred_vec / pn if pn > 1e-6 else torch.zeros((128,), dtype=torch.float32)
+            if int(pred_128.numel()) > 0:
+                reps = (128 + pred_128.numel() - 1) // pred_128.numel()
+                pred_vec = pred_128.repeat(reps)[:128]
+                pn = float(pred_vec.norm().item())
+                pred_u = pred_vec / pn if pn > 1e-6 else torch.zeros((128,), dtype=torch.float32)
+            else:
+                pred_u = torch.zeros((128,), dtype=torch.float32)
             self.hypothesis_buffer[hid] = PendingHypothesis(
                 hypothesis_id=hid,
                 pred_vec=pred_u,
@@ -1229,6 +1566,8 @@ class ToriMind:
                 note="quiet_room_dmn_reflection",
             )
             dmn_hid = hid
+
+        self._prune_hypothesis_buffer()
 
         return ToriAwakeTickReport(
             tick=self.tick,

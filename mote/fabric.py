@@ -268,12 +268,13 @@ class DualSocketWhiteMatterFabric:
         timeout: float = 2.0,
         *,
         io_timeout: Optional[float] = None,
+        ch0_io_timeout: Optional[float] = None,
     ) -> None:
         c0 = socket.create_connection((self.host, port0), timeout=timeout)
         try:
             _tune_wave_socket(c0)
-            # Clear aggressive connect timeout immediately after handshake
-            c0.settimeout(io_timeout)
+            # Clear aggressive connect timeout immediately after handshake; enforce 40 Hz Ch-0 deadline.
+            c0.settimeout(ch0_io_timeout if io_timeout is None else io_timeout)
             c1 = socket.create_connection((self.ch1_host, port1), timeout=timeout)
             _tune_wave_socket(c1)
             c1.settimeout(io_timeout)
@@ -377,13 +378,16 @@ class DualSocketWhiteMatterFabric:
             self.dwell.mark_loaded(col_id, tick)
         return None
 
-    def recv_dma_ch1(self) -> bytes:
-        """Receive & reassemble a complete START..EOF Channel-1 DMA payload (handles > 64 KiB)."""
+    def recv_dma_ch1_with_meta(self) -> Tuple[int, int, int, bytes]:
+        """Receive & reassemble a complete START..EOF Channel-1 DMA payload with metadata."""
         sock = self._c1
         if sock is None:
             raise ConnectionError("Channel 1 disconnected.")
         buf = bytearray()
         expected_total: Optional[int] = None
+        col_id = -1
+        tick = 0
+        msg_id = 0
         while True:
             try:
                 ch, flags, _, chunk = recv_frame(sock)
@@ -395,13 +399,16 @@ class DualSocketWhiteMatterFabric:
             # Legacy single-chunk frame compatibility when no framing bits are set
             if flags == 0 and expected_total is None:
                 self.stats.ch1_bytes_recv += len(chunk)
-                return chunk
+                return -1, 0, 0, chunk
             if (flags & _FLAG_CH1_START) != 0:
                 if len(chunk) < _CH1_META_STRUCT.size:
                     raise ValueError("Truncated Ch1 START metadata header.")
-                _, _, total_bytes, _ = _CH1_META_STRUCT.unpack_from(chunk, 0)
+                c_i, t_u, total_bytes, m_u = _CH1_META_STRUCT.unpack_from(chunk, 0)
                 if total_bytes > MAX_FRAME_BYTES:
                     raise ValueError(f"Ch1 total_bytes {total_bytes} exceeds MAX_FRAME_BYTES={MAX_FRAME_BYTES}.")
+                col_id = int(c_i)
+                tick = int(t_u)
+                msg_id = int(m_u)
                 expected_total = int(total_bytes)
                 buf.extend(chunk[_CH1_META_STRUCT.size :])
             else:
@@ -412,7 +419,11 @@ class DualSocketWhiteMatterFabric:
             if (flags & _FLAG_CH1_EOF) != 0:
                 if expected_total is not None and len(buf) != expected_total:
                     raise ValueError(f"Ch1 payload truncated: got {len(buf)} B, expected {expected_total} B.")
-                return bytes(buf)
+                return col_id, tick, msg_id, bytes(buf)
+
+    def recv_dma_ch1(self) -> bytes:
+        """Receive & reassemble a complete START..EOF Channel-1 DMA payload (handles > 64 KiB)."""
+        return self.recv_dma_ch1_with_meta()[3]
 
     def close(self) -> None:
         self._drop_ch0()
