@@ -127,6 +127,7 @@ def _read_streaming_tensor_shard(
     destinations: Dict[str, Tensor],
     *,
     chunk_bytes: int = _STREAM_CHUNK_BYTES,
+    required_keys: Optional[set[str]] = None,
 ) -> Dict[str, Tensor]:
     """Verify SHA-256 & stream shard bytes directly into destination tensors (<= 64 MiB RAM)."""
     h = hashlib.sha256()
@@ -147,6 +148,10 @@ def _read_streaming_tensor_shard(
         h.update(manifest_raw)
         manifest = json.loads(manifest_raw.decode("utf-8"))
         specs: Dict[str, Dict[str, Any]] = manifest["tensors"]
+        if required_keys:
+            missing = sorted(set(required_keys) - set(specs.keys()))
+            if missing:
+                raise ValueError(f"Streaming shard {path.name} missing required tensors: {missing}")
 
         for name, spec in specs.items():
             nbytes = int(spec["nbytes"])
@@ -160,14 +165,20 @@ def _read_streaming_tensor_shard(
                 elem_sz = int(dst.element_size())
                 bytes_left = nbytes
                 pos_elem = 0
+                buf_ba = bytearray(min(nbytes, max(elem_sz, (int(chunk_bytes) // elem_sz) * elem_sz))) if nbytes > 0 else bytearray()
+                mv_all = memoryview(buf_ba)
                 while bytes_left > 0:
-                    take = min(bytes_left, max(elem_sz, (int(chunk_bytes) // elem_sz) * elem_sz))
-                    buf = fh.read(take)
-                    if len(buf) != take:
-                        raise ValueError(f"Truncated tensor payload for {name!r} in {path.name}")
-                    h.update(buf)
+                    take = min(bytes_left, len(buf_ba))
+                    mv = mv_all[:take]
+                    got = 0
+                    while got < take:
+                        nr = fh.readinto(mv[got:])
+                        if not nr:
+                            raise ValueError(f"Truncated tensor payload for {name!r} in {path.name}")
+                        got += nr
+                    h.update(mv)
                     n_el = take // elem_sz
-                    sl_t = torch.frombuffer(bytearray(buf), dtype=torch.uint8).view(dtype)
+                    sl_t = torch.frombuffer(mv, dtype=torch.uint8).view(dtype)
                     flat_dst[pos_elem : pos_elem + n_el].copy_(sl_t.to(dst.device))
                     pos_elem += n_el
                     bytes_left -= take
@@ -346,7 +357,29 @@ class BrainCheckpointManager:
             "diva_w_inv": tori.diva.w_inv.detach().cpu(),
             "diva_b_inv": tori.diva.b_inv.detach().cpu(),
             "crus_tap_weights": tori.ears.crus_filter.tap_weights.detach().cpu(),
+            "overlay_sr_step": int(getattr(tori.overlay, "_sr_step", 0)),
+            "opal_d1_go": tori.bilateral.opal.d1_go.detach().cpu(),
+            "opal_d2_nogo": tori.bilateral.opal.d2_nogo.detach().cpu(),
+            "opal_stn_brake": tori.bilateral.opal.stn_brake.detach().cpu(),
+            "witness_next_log_prior": tori.witness_ledger._next_log_prior.detach().cpu(),
+            "witness_last_recorded_tick": int(tori.witness_ledger._last_recorded_tick),
+            "comoving_now_state": tori.comoving_now.state.detach().cpu(),
+            "chartres_node": int(tori._chartres_node),
+            "qutrit_diag": tori.qutrit_deliberator.diag.detach().cpu(),
+            "qutrit_x12": tori.qutrit_deliberator.x12.detach().cpu(),
+            "qutrit_x23": tori.qutrit_deliberator.x23.detach().cpu(),
+            "qutrit_x13": tori.qutrit_deliberator.x13.detach().cpu(),
         }
+        cb_obj = getattr(tori, "cerebellum", None)
+        if cb_obj is not None:
+            extra_plastic["cerebellum"] = {
+                "cerebellum_mode": str(cb_obj.cerebellum_mode),
+                "n_cells": int(cb_obj.n_cells),
+                "sr_step": int(getattr(cb_obj, "_sr_step", 0)),
+                "zone_scales_fp16": cb_obj.zone_scales_fp16.detach().cpu(),
+                "cell_6bit_packed_u8": cb_obj.cell_6bit_packed_u8.detach().cpu(),
+                "cell_nf4_u8": cb_obj.cell_nf4_u8.detach().cpu(),
+            }
         if hasattr(tori, "dictionaries") and tori.dictionaries is not None:
             extra_plastic["dict_v1"] = tori.dictionaries.v1_contour_dict.atoms.detach().cpu()
             extra_plastic["dict_te"] = tori.dictionaries.te_object_dict.atoms.detach().cpu()
@@ -406,6 +439,10 @@ class BrainCheckpointManager:
                 "last_touch_tick": pager.last_touch_tick,
                 "warm_slab_u8": pager.warm_slab_u8,
             }
+            if hasattr(pager, "_warm_row_width_u8"):
+                s2_tensors["warm_row_width_u8"] = pager._warm_row_width_u8
+            if hasattr(pager, "page_table_warm_width_u8"):
+                s2_tensors["page_table_warm_width_u8"] = pager.page_table_warm_width_u8
             s2_tmp = self.shards_dir / f".stage_s2_e{new_epoch:06d}.mtck"
             s2_dig, _ = _write_streaming_tensor_shard(s2_tmp, s2_tensors, chunk_bytes=chunk_bytes)
             s2_name = f"s2_e{new_epoch:06d}_{s2_dig[:12]}.mtck"
@@ -414,6 +451,7 @@ class BrainCheckpointManager:
             shard_hashes[2] = s2_dig
             shard_formats["2"] = "mtck_stream_v1"
             pager_meta = {
+                "tile_format": str(getattr(pager, "tile_format", "")),
                 "allocated_virtual_motes": int(pager.allocated_virtual_motes),
                 "next_cold_page_id": int(pager.next_cold_page_id),
                 "cold_bytes_written": int(pager.cold_bytes_written),
@@ -423,6 +461,7 @@ class BrainCheckpointManager:
         sb = {
             "epoch": new_epoch,
             "wall_unix_s": saved_wall_s,
+            "tile_format": str(getattr(tori.pool, "tile_format", "v1")),
             "merkle_root": root,
             "shard_files": shard_files,
             "shard_formats": shard_formats,
@@ -508,8 +547,24 @@ class BrainCheckpointManager:
                         "bf16_overlay": tori.overlay.delta_w_bf16,
                         "bf16_elig": tori.overlay.elig_bf16,
                     }
+                saved_fmt = sb.get("tile_format")
+                live_fmt = str(getattr(tori.pool, "tile_format", "v1"))
+                if saved_fmt is not None and str(saved_fmt) != live_fmt:
+                    saved_v2 = str(saved_fmt) != "v1"
+                    live_v2 = bool(getattr(tori.pool, "is_v2", False))
+                    if saved_v2 != live_v2:
+                        raise ValueError(
+                            f"Checkpoint tile_format mismatch: saved={saved_fmt!r}, live={live_fmt!r}."
+                        )
+
                 if formats.get("0") == "mtck_stream_v1" or s0_fname.endswith(".mtck"):
-                    _read_streaming_tensor_shard(s0_path, hashes[0], s0_dsts, chunk_bytes=chunk_bytes)
+                    _read_streaming_tensor_shard(
+                        s0_path,
+                        hashes[0],
+                        s0_dsts,
+                        chunk_bytes=chunk_bytes,
+                        required_keys=set(s0_dsts.keys()),
+                    )
                 else:
                     s0_raw = s0_path.read_bytes()
                     if _sha256_bytes(s0_raw) != hashes[0]:
@@ -605,15 +660,50 @@ class BrainCheckpointManager:
                         tori.diva.b_inv.copy_(ep_pl["diva_b_inv"])
                     if "crus_tap_weights" in ep_pl:
                         tori.ears.crus_filter.tap_weights.copy_(ep_pl["crus_tap_weights"])
+                    if "overlay_sr_step" in ep_pl and hasattr(tori.overlay, "_sr_step"):
+                        tori.overlay._sr_step = int(ep_pl["overlay_sr_step"])
+                    if "opal_d1_go" in ep_pl:
+                        tori.bilateral.opal.d1_go.copy_(ep_pl["opal_d1_go"].to(tori.bilateral.opal.device))
+                        tori.bilateral.opal.d2_nogo.copy_(ep_pl["opal_d2_nogo"].to(tori.bilateral.opal.device))
+                        tori.bilateral.opal.stn_brake.copy_(ep_pl["opal_stn_brake"].to(tori.bilateral.opal.device))
+                    if "witness_next_log_prior" in ep_pl:
+                        tori.witness_ledger._next_log_prior = ep_pl["witness_next_log_prior"].clone()
+                        tori.witness_ledger._last_recorded_tick = int(ep_pl.get("witness_last_recorded_tick", -1))
+                        tori.witness_ledger._pending_tick = None
+                        tori.witness_ledger._pending_log_prior = None
+                    if "comoving_now_state" in ep_pl:
+                        tori.comoving_now.state.copy_(ep_pl["comoving_now_state"].to(tori.comoving_now.state.device))
+                    if "chartres_node" in ep_pl:
+                        tori._chartres_node = int(ep_pl["chartres_node"])
+                    if "qutrit_diag" in ep_pl:
+                        tori.qutrit_deliberator.diag.copy_(ep_pl["qutrit_diag"].to(tori.qutrit_deliberator.diag.device))
+                        tori.qutrit_deliberator.x12.copy_(ep_pl["qutrit_x12"].to(tori.qutrit_deliberator.x12.device))
+                        tori.qutrit_deliberator.x23.copy_(ep_pl["qutrit_x23"].to(tori.qutrit_deliberator.x23.device))
+                        tori.qutrit_deliberator.x13.copy_(ep_pl["qutrit_x13"].to(tori.qutrit_deliberator.x13.device))
+                    cb_pl = ep_pl.get("cerebellum")
+                    cb_obj = getattr(tori, "cerebellum", None)
+                    if isinstance(cb_pl, dict) and cb_obj is not None:
+                        if str(cb_pl.get("cerebellum_mode")) != str(cb_obj.cerebellum_mode) or int(cb_pl.get("n_cells", -1)) != int(cb_obj.n_cells):
+                            raise ValueError("Checkpoint cerebellum mode/size mismatch.")
+                        cb_obj._sr_step = int(cb_pl.get("sr_step", 0))
+                        cb_obj.zone_scales_fp16.copy_(cb_pl["zone_scales_fp16"].to(cb_obj.device))
+                        if cb_pl["cell_6bit_packed_u8"].shape == cb_obj.cell_6bit_packed_u8.shape:
+                            cb_obj.cell_6bit_packed_u8.copy_(cb_pl["cell_6bit_packed_u8"].to(cb_obj.device))
+                        if cb_pl["cell_nf4_u8"].shape == cb_obj.cell_nf4_u8.shape:
+                            cb_obj.cell_nf4_u8.copy_(cb_pl["cell_nf4_u8"].to(cb_obj.device))
                     if hasattr(tori, "dictionaries") and tori.dictionaries is not None:
                         if "dict_v1" in ep_pl:
                             tori.dictionaries.v1_contour_dict.atoms.copy_(ep_pl["dict_v1"])
+                            tori.dictionaries.v1_contour_dict._cached_lipschitz = None
                         if "dict_te" in ep_pl:
                             tori.dictionaries.te_object_dict.atoms.copy_(ep_pl["dict_te"])
+                            tori.dictionaries.te_object_dict._cached_lipschitz = None
                         if "dict_a1" in ep_pl:
                             tori.dictionaries.a1_cochlear_dict.atoms.copy_(ep_pl["dict_a1"])
+                            tori.dictionaries.a1_cochlear_dict._cached_lipschitz = None
                         if "dict_diva" in ep_pl:
                             tori.dictionaries.diva_sidetone_dict.atoms.copy_(ep_pl["dict_diva"])
+                            tori.dictionaries.diva_sidetone_dict._cached_lipschitz = None
 
                 if pager is not None and "2" in sb["shard_files"]:
                     s2_fname = sb["shard_files"]["2"]
@@ -629,9 +719,19 @@ class BrainCheckpointManager:
                         "last_touch_tick": pager.last_touch_tick,
                         "warm_slab_u8": pager.warm_slab_u8,
                     }
+                    if hasattr(pager, "_warm_row_width_u8"):
+                        s2_dsts["warm_row_width_u8"] = pager._warm_row_width_u8
+                    if hasattr(pager, "page_table_warm_width_u8"):
+                        s2_dsts["page_table_warm_width_u8"] = pager.page_table_warm_width_u8
                     if formats.get("2") == "mtck_stream_v1" or s2_fname.endswith(".mtck"):
-                        _read_streaming_tensor_shard(s2_path, hashes[2], s2_dsts, chunk_bytes=chunk_bytes)
                         pm = sb.get("pager_meta") or {}
+                        saved_pfmt = pm.get("tile_format")
+                        live_pfmt = str(getattr(pager, "tile_format", ""))
+                        if saved_pfmt and live_pfmt and str(saved_pfmt) != live_pfmt:
+                            raise ValueError(
+                                f"Checkpoint pager tile_format mismatch: saved={saved_pfmt!r}, live={live_pfmt!r}."
+                            )
+                        _read_streaming_tensor_shard(s2_path, hashes[2], s2_dsts, chunk_bytes=chunk_bytes)
                         pager.allocated_virtual_motes = int(pm.get("allocated_virtual_motes", 0))
                         pager.next_cold_page_id = int(pm.get("next_cold_page_id", 0))
                         pager.cold_bytes_written = int(pm.get("cold_bytes_written", 0))

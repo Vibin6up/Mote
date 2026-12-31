@@ -12,6 +12,7 @@ Matches the verified Hardware Phase 1 topology in `docs/PHASE1_LIVE_HARDWARE_AUD
 
 from __future__ import annotations
 
+import math
 import struct
 import threading
 import time
@@ -195,6 +196,7 @@ class RightHemisphereCompanionService:
             torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
         )[0]
         self._latest_orthant_mask: int = su2_orthant_bitmask(self.pool.psi_pool[: min(16, self.pool.n_motes), :16])
+        self._hr_state_lock = threading.Lock()
 
     def start_background(self) -> Tuple[int, int]:
         # Bind configured production ports (29500/29501) or ephemeral (0/0) for loopback tests
@@ -230,7 +232,7 @@ class RightHemisphereCompanionService:
                 while not self._stop_evt.is_set():
                     try:
                         payload = self.fabric.recv_wave_ch0()
-                    except (ConnectionError, OSError, ValueError):
+                    except (ConnectionError, OSError, ValueError, struct.error):
                         break
                     if len(payload) < 4:
                         continue
@@ -239,7 +241,10 @@ class RightHemisphereCompanionService:
                         self.fabric.send_wave_ch0(_CMD_HDR.pack(_CMD_PING))
                     elif cmd == _CMD_FANO_SYNC:
                         pkt = payload[4:]
-                        frame, tick = self.fano_sync.unpack_seed_packet(pkt)
+                        try:
+                            frame, tick = self.fano_sync.unpack_seed_packet(pkt)
+                        except (ValueError, struct.error):
+                            continue
                         self.last_fano_frame = frame
                         u_p = frame[0] + 0.5 * frame[2] - 0.3 * frame[5]
                         v_p = 0.4 * frame[1] + frame[3] + 0.7 * frame[6]
@@ -254,23 +259,31 @@ class RightHemisphereCompanionService:
                             )
                         )
                     elif cmd == _CMD_STEP_CHORD:
+                        if len(payload) != _CHORD_REQ.size:
+                            continue
                         vals = _CHORD_REQ.unpack(payload)
                         tick = int(vals[1])
                         hl_16 = torch.tensor(vals[2:18], dtype=torch.float32)
-                        hr_16 = self._latest_hr_16
+                        with self._hr_state_lock:
+                            hr_16 = self._latest_hr_16.clone()
+                            orthant_mask = self._latest_orthant_mask
                         sigma, _, _ = bilateral_16d_syndrome(hl_16, hr_16)
                         cos_lr = float((hl_16 * hr_16).sum().item()) / max(
                             1e-8, float(hl_16.norm().item() * hr_16.norm().item())
                         )
+                        if not math.isfinite(cos_lr):
+                            cos_lr = 0.0
+                        if not math.isfinite(sigma):
+                            sigma = 0.0
                         e_cons = 0.5 * (1.0 + max(-1.0, min(1.0, cos_lr)))
                         e_diss = 1.0 - e_cons
                         ch_vec = 0.5 * (hl_16[:4] + hr_16[:4])
                         cn = float(ch_vec.norm().item())
-                        cu = tuple(float(x / cn) for x in ch_vec.tolist()) if cn > 1e-8 else (1.0, 0.0, 0.0, 0.0)
+                        cu = tuple(float(x / cn) for x in ch_vec.tolist()) if (math.isfinite(cn) and cn > 1e-8) else (1.0, 0.0, 0.0, 0.0)
                         snap = self.seqlock.publish(
                             su2_chord=cu,
                             sigma_bilat=sigma,
-                            orthant_mask=self._latest_orthant_mask,
+                            orthant_mask=orthant_mask,
                             helmholtz_consonance=e_cons,
                             helmholtz_dissonance=e_diss,
                             motivator_urgency=min(1.0, sigma),
@@ -292,11 +305,17 @@ class RightHemisphereCompanionService:
                             use_cuda_kernel=self.use_cuda_kernel,
                         )
                         # Propagate Claustrum (43) activity across H_R's 64-area connectome delay ring
+                        # normalized by per-area active column count (matches ToriMind.step_awake_tick).
                         l23_64 = torch.zeros((64, 4), dtype=torch.float32, device=self.device)
                         l5_64 = torch.zeros((64, 4), dtype=torch.float32, device=self.device)
                         act_areas = self.pool.col_area_ids[active.long()].long().clamp(0, 63)
                         l23_64.index_add_(0, act_areas, hr_step.l23_err.to(self.device))
                         l5_64.index_add_(0, act_areas, hr_step.l5_out.to(self.device))
+                        counts = torch.zeros((64, 1), dtype=torch.float32, device=self.device)
+                        counts.index_add_(0, act_areas, torch.ones((act_areas.shape[0], 1), dtype=torch.float32, device=self.device))
+                        inv_c = torch.where(counts > 0, 1.0 / counts.clamp_min(1.0), torch.zeros_like(counts))
+                        l23_64 = l23_64 * inv_c
+                        l5_64 = l5_64 * inv_c
                         self.connectome.step_delay_ring(
                             l23_64,
                             l5_64,
@@ -336,7 +355,8 @@ class RightHemisphereCompanionService:
         link_u_lr_4: Optional[Tensor] = None,
     ) -> Dict[str, object]:
         """Consolidate `H_L` chord with `H_R`'s live `Claustrum_GNW` (`area_id=43`) state on `S^4`."""
-        hr_4 = self._latest_hr_16[:4].to(device=psi_left_4.device, dtype=psi_left_4.dtype)
+        with self._hr_state_lock:
+            hr_4 = self._latest_hr_16[:4].to(device=psi_left_4.device, dtype=psi_left_4.dtype).clone()
         if psi_left_4.dim() > 1:
             hr_4 = hr_4.unsqueeze(0).expand_as(psi_left_4)
         return claustrum_gnw_s4_cubature_consolidate(

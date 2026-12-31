@@ -563,7 +563,7 @@ class SCFoveatedCameraEyes:
         pointing_hint_xy: Optional[Tuple[float, float]] = None,
         saccade_enabled: bool = True,
     ) -> VisualTickOutput:
-        frame = torch.clamp(frame_rgb.detach().float(), 0.0, 1.0)
+        frame = torch.clamp(frame_rgb.detach().to(device=self._proj_ventral.device, dtype=torch.float32), 0.0, 1.0)
         if frame.dim() != 3 or frame.shape[2] != 3:
             raise ValueError(f"Expected (H, W, 3) RGB frame, got {tuple(frame.shape)}.")
 

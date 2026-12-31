@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import tempfile
 from dataclasses import dataclass, field
@@ -22,8 +23,18 @@ from mote.bilateral import (
     transverse_born_steer,
     transverse_steering_cmi_bits,
 )
-from mote.callosum import EpistemicQuestion
-from mote.column_engine import AreaPhasePortraitSwitch, SparseMoteColumnPool, Tier0ControlPlane
+from mote.callosum import (
+    EpistemicQuestion,
+    claustrum_gnw_s4_cubature_consolidate,
+    godement_su2_interchange_step,
+)
+from mote.column_engine import (
+    AreaPhasePortraitSwitch,
+    Laminar3DVorticityReport,
+    SparseMoteColumnPool,
+    Tier0ControlPlane,
+    compute_laminar_3d_vorticity_governor,
+)
 from mote.column_spec import BRAIN_SUBSYSTEM_ARCHITECTURE, ToriSeedConfig
 from mote.connectome_64 import AREA_INDEX_BY_NAME, CANONICAL_64_AREAS, WhiteMatterConnectome64
 from mote.cortical_plasticity import (
@@ -107,9 +118,8 @@ class LismanIdiartThetaGammaWM:
             (0.5, 0.5, -0.5, -0.5),
             (0.5, -0.5, -0.5, 0.5),
         ]
-        self.pos_rotors: List[Tensor] = [
-            torch.tensor(b, dtype=torch.float32) for b in basis
-        ]
+        self.pos_rotors_8x4: Tensor = torch.tensor(basis, dtype=torch.float32, device=self.slots.device)
+        self.pos_rotors: List[Tensor] = [self.pos_rotors_8x4[i] for i in range(8)]
 
     def clear(self) -> None:
         self.slots.zero_()
@@ -134,18 +144,25 @@ class LismanIdiartThetaGammaWM:
         return count
 
     def chunk_sequence_noncommutative(self, n_slots: Optional[int] = None, out_dim: int = 128) -> Tensor:
-        """Fold ordered slots via non-commuting quaternion rotors (`A then B != B then A`)."""
+        """Fold ordered slots via non-commuting quaternion rotors (`A then B != B then A`), device-native."""
         limit = 8 if n_slots is None else max(0, min(8, int(n_slots)))
-        acc = torch.zeros((512, 4), dtype=torch.float32)
+        dev = self.slots.device
+        if self.pos_rotors_8x4.device != dev:
+            self.pos_rotors_8x4 = self.pos_rotors_8x4.to(dev)
+        acc = torch.zeros((512, 4), dtype=torch.float32, device=dev)
         for s in range(limit):
             if not self.occupied[s]:
                 continue
-            item_q = self.slots[s].detach().cpu().float()
-            rot = self.pos_rotors[s].unsqueeze(0).expand_as(item_q)
+            item_q = self.slots[s].detach().float()
+            rot = self.pos_rotors_8x4[s].unsqueeze(0).expand_as(item_q)
             acc = acc + qmul_t(rot, item_q)
-        folded = acc.reshape(-1, out_dim).mean(dim=0)
+        flat = acc.reshape(-1)
+        if flat.numel() % out_dim != 0:
+            pad_n = out_dim - (flat.numel() % out_dim)
+            flat = torch.nn.functional.pad(flat, (0, pad_n))
+        folded = flat.reshape(-1, out_dim).mean(dim=0)
         nrm = float(folded.norm().item())
-        return folded / nrm if nrm > 1e-8 else torch.zeros((out_dim,), dtype=torch.float32)
+        return folded / nrm if (math.isfinite(nrm) and nrm > 1e-8) else torch.zeros((out_dim,), dtype=torch.float32, device=dev)
 
 
 class GODIVACompetitiveQueue:
@@ -236,6 +253,8 @@ class PagingSafeBTSPRing:
             cid = int(ids_cpu[idx].item())
             sm = int(signs_cpu[idx].item()) & 0x3F if signs_cpu is not None else 0x3F
             mag_f = float(mags_cpu[idx].item()) if mags_cpu is not None else 0.5
+            if not math.isfinite(mag_f):
+                mag_f = 0.0
             mag_q = max(1, min(255, int(round(max(0.0, min(1.0, mag_f)) * 255.0))))
             packed.append(self._pack_entry(cid, sm, mag_q))
         if packed:
@@ -282,6 +301,9 @@ class PagingSafeBTSPRing:
                     col_area_ids=pool.col_area_ids,
                     col_archetypes=pool.col_archetypes,
                     router=router,
+                    pool=pool,
+                    overlay=overlay,
+                    col_ahp_mask=pool.col_ahp_mask,
                 )
             slot = int(pool.col_awake_slots[cid].item())
             if slot < 0 or slot >= overlay.max_awake:
@@ -387,7 +409,8 @@ class OmegaLexicalGrounder:
             self.verified_lexicon[word_token] = top.ref_id
             if holon is not None:
                 dim = holon.dim
-                word_seed = abs(hash(word_token)) % (2 ** 31 - 1)
+                # Deterministic SHA-256 word seed (immune to PYTHONHASHSEED randomization across restarts).
+                word_seed = int.from_bytes(hashlib.sha256(word_token.encode("utf-8")).digest()[:4], "little") & 0x7FFFFFFF
                 gen = torch.Generator().manual_seed(word_seed)
                 wk = torch.randn((dim,), generator=gen, dtype=torch.float32)
                 holon.write_verified_episode(
@@ -600,8 +623,11 @@ class ToriMind:
         pool_capacity_motes: int = 512,
         store_dir: Optional[str | Path] = None,
         device: Optional[str] = None,
+        tile_format: Optional[str] = None,
+        enable_full_puzzle: bool = False,
     ) -> None:
         self.cfg = cfg or ToriSeedConfig()
+        self.enable_full_puzzle: bool = bool(enable_full_puzzle)
         if device is None:
             dev_str = "cuda:0" if torch.cuda.is_available() else "cpu"
         else:
@@ -621,9 +647,10 @@ class ToriMind:
         self.pool = SparseMoteColumnPool(
             n_motes=max(int(pool_capacity_motes), self.cfg.initial_motes),
             device=self.device,
-            spec=self.cfg.column_spec,
+            spec=self.cfg.column_spec if tile_format is None else None,
             control_plane=self.control_plane,
             max_awake=min(1024, max(256, int(pool_capacity_motes))),
+            tile_format=tile_format,
         )
         # Share pool.bf16_overlay directly so the SM_86 kernel reads live fast weights
         self.overlay = AwakePlasticityOverlay(
@@ -685,6 +712,10 @@ class ToriMind:
         self.dictionaries = CorticalPredictiveDictionarySuite()
         self.pkm_specializer = PostMitosisPKMSpecializer()
         self.pager: Optional[object] = None
+        self.cerebellum: Optional[object] = None
+        self._last_claustrum_cubature: Optional[Dict[str, object]] = None
+        self._last_vorticity_report: Optional[Laminar3DVorticityReport] = None
+        self._last_godement_defect: float = 0.0
         self.comoving_now = ComovingNowSkewPadeBuffer(n_modes=8, gamma_exit=0.35)
         self.witness_ledger = WitnessPriorRatioLedger(n_channels=64)
         self._witness_overwrite_ablation: bool = False
@@ -708,6 +739,10 @@ class ToriMind:
         if hasattr(pager, "bind_existing_resident_columns"):
             resident = sorted(int(x) for x in self.router._vram_resident)
             pager.bind_existing_resident_columns(resident, current_tick=self.tick)  # type: ignore[attr-defined]
+
+    def attach_cerebellum(self, cerebellum: object) -> None:
+        """Attach an optional MarrAlbus4ClawCerebellum (0.75 B/cell 6-bit or 2 B/cell NF4)."""
+        self.cerebellum = cerebellum
 
     def _init_neonatal_subsystems(self) -> None:
         n_seed = self.cfg.initial_motes
@@ -914,14 +949,22 @@ class ToriMind:
         joint_jac = self.motor_bus.build_joint_jacobian(voc_jac, self._last_visual_jac)
 
         # Bilateral H_L / H_R step (uses real PC #2 external_hr_chord_16 when connected!)
-        n_half = max(1, step_sum.l5_out.shape[0] // 2)
-        hl_l5 = step_sum.l5_out[:n_half]
-        hr_l5 = step_sum.l5_out[n_half:]
-        hl_oct = torch.cat([hl_l5.mean(dim=0), hl_l5.std(dim=0, unbiased=False)], dim=-1).detach().cpu().to(torch.float64)
+        n_l5 = int(step_sum.l5_out.shape[0])
+        if n_l5 == 0:
+            hl_l5 = torch.tensor([[0.5, 0.0, 0.0, 0.0]], dtype=torch.float32, device=self.device)
+            hr_l5 = hl_l5.clone()
+        elif n_l5 == 1:
+            hl_l5 = step_sum.l5_out
+            hr_l5 = step_sum.l5_out
+        else:
+            n_half = n_l5 // 2
+            hl_l5 = step_sum.l5_out[:n_half]
+            hr_l5 = step_sum.l5_out[n_half:]
+        hl_oct = torch.cat([hl_l5.mean(dim=0), hl_l5.std(dim=0, correction=0)], dim=-1).detach().cpu().to(torch.float64)
         if external_hr_chord_16 is not None:
             hr_oct = external_hr_chord_16[:8].detach().cpu().to(torch.float64)
         else:
-            hr_oct = torch.cat([hr_l5.mean(dim=0), hr_l5.std(dim=0, unbiased=False)], dim=-1).detach().cpu().to(torch.float64)
+            hr_oct = torch.cat([hr_l5.mean(dim=0), hr_l5.std(dim=0, correction=0)], dim=-1).detach().cpu().to(torch.float64)
         th_oct = q126[:8].detach().cpu().to(torch.float64)
         gnw_norm = float(associator_gnw_ignition(hl_oct, hr_oct, th_oct)["associator_norm"].item())
 
@@ -955,7 +998,7 @@ class ToriMind:
         self._next_k_budget = int(bilat.neuromod.k_active_budget)
         if bilat.ahp_reset_fired and bilat.neuromod.loop_break_area_idx >= 0:
             lb_area = bilat.neuromod.loop_break_area_idx
-            self.pool.col_ahp_mask[self.pool.col_area_ids == lb_area] = 1
+            self.pool.col_ahp_mask[(self.pool.col_area_ids == lb_area) & (self.pool.col_awake_slots >= 0)] = 1
         if bilat.question is not None:
             questions.append(bilat.question)
 
@@ -1066,6 +1109,35 @@ class ToriMind:
         w_log_ratio_max = float(w_entry.sensory_log_ratio.abs().max().item())
         w_kl = float(w_entry.kl_surprise)
 
+        # Opt-in full-puzzle telemetry & consolidation hooks (zero overhead when disabled)
+        if self.enable_full_puzzle:
+            hl_4 = hl_l5.detach().float().cpu().mean(dim=0)
+            hr_4 = hr_l5.detach().float().cpu().mean(dim=0)
+            th_4 = q126[:4].detach().float().cpu()
+            # Module 27 3D laminar vorticity governor from (v, omega, symmetric trace-free S)
+            v3 = hl_4[1:4].to(torch.float64).unsqueeze(0)
+            w3 = hr_4[1:4].to(torch.float64).unsqueeze(0)
+            s_raw = torch.outer(v3[0], w3[0]) + torch.outer(w3[0], v3[0])
+            s3 = (0.5 * s_raw - (torch.trace(0.5 * s_raw) / 3.0) * torch.eye(3, dtype=torch.float64)).unsqueeze(0)
+            self._last_vorticity_report = compute_laminar_3d_vorticity_governor(v3, s3, w3)
+            # Godement SU(2) interchange defect monitor (non-fatal telemetry)
+            def _unit_q(v: Tensor) -> Tensor:
+                vn = float(v.norm().item())
+                return (v / vn).to(torch.float64) if vn > 1e-8 else torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+            q_a, q_b, q_c = _unit_q(hl_4), _unit_q(hr_4), _unit_q(th_4)
+            god = godement_su2_interchange_step(q_a, q_b, q_c)
+            self._last_godement_defect = float(god["interchange_defect"])
+            if (self.tick % 4) == 0:
+                self._last_claustrum_cubature = claustrum_gnw_s4_cubature_consolidate(
+                    q_a, q_b, u_ball_3=th_4[1:4].to(torch.float64), loop_phase_t=float(self.tick) * dt
+                )
+        if self.cerebellum is not None and hasattr(self.cerebellum, "forward_sparse"):
+            mossy_in = torch.nn.functional.pad(
+                torch.cat([aud.cochlear_env_24, l5_mean_4.float()], dim=0),
+                (0, max(0, 64 - 28)),
+            )[:64]
+            self.cerebellum.forward_sparse(mossy_in)  # type: ignore[attr-defined]
+
         # Quiet-room Default-Mode silent inner reflection -> staged strictly as HYPOTHESIS
         dmn_hid: Optional[str] = None
         if aud.source_tag == SourceTag.QUIET_ROOM and vis is None:
@@ -1174,16 +1246,17 @@ class ToriMind:
                 entity_id=entity_id,
             )
             self.hypothesis_buffer.pop(hypothesis_id, None)
-            delay = max(0, min(127, self.tick - hyp.origin_tick))
-            self.btsp_ring.apply_delayed_btsp(
-                current_tick=self.tick,
-                delay_ticks=delay,
-                mod_gain=g_real,
-                pool=self.pool,
-                overlay=self.overlay,
-                growth=self.growth,
-                router=self.router,
-            )
+            age = self.tick - hyp.origin_tick
+            if 0 <= age <= 127:
+                self.btsp_ring.apply_delayed_btsp(
+                    current_tick=self.tick,
+                    delay_ticks=age,
+                    mod_gain=g_real,
+                    pool=self.pool,
+                    overlay=self.overlay,
+                    growth=self.growth,
+                    router=self.router,
+                )
             return True, g_real
         return False, g_real
 

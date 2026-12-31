@@ -2,7 +2,28 @@
   "package": "MoteInvariants",
   "lean_version": "4.14.0",
   "mathlib": false,
+  "files": {
+    "BiphasicCombinatorTesseractAnd3DLaminarVorticity.lean": "5c97693db1c7a08ae98c415183d976c2cce5544be538448b1f2ad1f7fce9bcd4",
+    "ColumnMoEAndClusterTopology.lean": "c2a2119568b2915a7379de523d3874a53831e1d31a887d3b0092ac1aedf25f6c",
+    "HalfAddressZeroCarryAndPlasticitySafety.lean": "7e482fbe8f3fe240e1ad645ab2367e53748b3d27279fee6958e600069dc5c346",
+    "HypergridPascalGrayAndAnchoring.lean": "1e642aad0dbbc246571e7a0f05e1b9819aaa5037b69bad1a20714d451aa1a58b",
+    "IsingLayerJSpaceAndWitnessShells.lean": "0773c43f54737669caad11aefd721c3e0af031834cd243b938da28b311aa5e29",
+    "OctonionicAgencyAndCommunicatingCells.lean": "97a464aa6afceae89ece83f772763ef79d84a220047730eaf3e6e10c036a9410",
+    "OzakiGramFreeGenomicTernaryAndGodement.lean": "851173717d651ad9cbc7f848e507f5b1cae4f641f6d46a91f1261d98c3feb22b",
+    "PostFP32TilesMooseLiftsAndWholeBrain2PC.lean": "8e59e50058d77eb1ac9ac2d4bc7abf539a4655c6b38474c43d4deebb5b04cd4c",
+    "QuaternionicHopfMinCycAndFermatJetRing.lean": "e91e0103c189dd2687f0c4ead08064a8c21b2a6d8e379f632ee78fab5a6e2835"
+  },
   "theorems": {
+    "BiphasicCombinatorTesseractAnd3DLaminarVorticity.lean": [
+      "tesseract_16_vertices_simultaneous_s3_and_clifford_torus_lock",
+      "nonerasing_w0_three_axis_conservation_cube_independence",
+      "starling_bohm_arbor_three_morphologies_and_finite_algebra_certificate",
+      "laminar_2d_vs_3d_vortex_stretching_dichotomy_and_scaling_gap",
+      "polynomial_sos_young_34_14_and_3d_viscous_absorption_floor",
+      "principal_strain_eigenframe_krylov_chirality_volume_bound",
+      "lamb_vector_helicity_ellipse_and_beltrami_soliton_lock",
+      "witness_v1_v2_v3_v4_trace_free_3d_gradients_sharp"
+    ],
     "ColumnMoEAndClusterTopology.lean": [
       "c6320p_parallel_imc_valid_counts_and_30_72_partitions",
       "sparse_mote_active_l2_footprint_independent_of_total_columns",
@@ -18,15 +39,23 @@
       "cow_shadow_epoch_zero_drift_rollback_and_zero_awake_nvme_writes",
       "entity_bond_consolidation_expands_retention_days_to_years"
     ],
-    "OctonionicAgencyAndCommunicatingCells.lean": [
-      "born_marginal_preserving_transverse_steering_and_equator_slack_peak",
-      "octonion_degen_norm_artin_two_body_vs_three_body_associator_cut",
-      "qutrit_rank2_coherent_negation_preserves_face_vs_rank1_erasure",
-      "fano_three_seed_logarithmic_seven_frame_lock_and_killing_metric",
-      "shared_operator_communicating_cells_rank1_tract_vs_pooled_bottleneck",
-      "zero_sfu_future_obligation_potential_epistemic_debt_monotonicity",
-      "okham_reflected_second_arm_angular_momentum_scale_lock_and_binomial_tail",
-      "affine_shift_stretch_plasticity_commutator_and_trace_det_phase_portraits"
+    "HalfAddressZeroCarryAndPlasticitySafety.lean": [
+      "half_address_split_lut_compression_and_xor_parity_drop_recovery",
+      "offset_balanced_unsigned_gemm_cancel_and_16384_mac_l1_overflow_guard",
+      "packed_modular_right_inverse_zero_carry_and_double_shear_adjugate_safety",
+      "orbit_shear_113x_quotient_and_rank1_radial_volume_jacobian",
+      "start_frozen_regulated_adapter_cancellation_vs_unregulated_phantom_drift",
+      "augmentation_ideal_vacuum_guard_zero_hallucination_and_exact_differential",
+      "transport_before_averaging_skew_phase_lock_and_non_nilpotent_resolvent",
+      "simplex_84_node_exact_degree7_cubature_and_dirichlet_linear_covariance"
+    ],
+    "HypergridPascalGrayAndAnchoring.lean": [
+      "hypergrid_2d_bipartite_anchor_skeleton_and_depth2_lchain_recovery",
+      "pascal_signed_binomial_inverse_block_stabilization_and_causal_gray_shear",
+      "clamped_lower_triangular_pl_shear_bijection_and_far_field_collar",
+      "source_positive_dag_anchoring_and_wavefront_layering_schedule_invariance",
+      "char_two_center_collapse_obstruction_vs_odd_ternary_and_koszul_parabolic_sign",
+      "overnight_192gib_asymmetric_2pc_full_nf4_86b_and_single_pc_86b_unlock"
     ],
     "IsingLayerJSpaceAndWitnessShells.lean": [
       "appendix_e_anisotropic_3d_to_2d_decoupling_kummer_parity_and_onsager_gap",
@@ -39,15 +68,15 @@
       "dehaene_j_space_centered_k_cone_triad_and_associative_witness_lever",
       "comoving_now_skew_pade_memory_unicursal_shell_and_witness_norm_lock"
     ],
-    "PostFP32TilesMooseLiftsAndWholeBrain2PC.lean": [
-      "post_fp32_half_tile_4096_quiescent_1536_and_2pc_86b_whole_brain_fit",
-      "self_correcting_bf16_residual_inv_sqrt_and_polar_express_mp_soft_floor",
-      "kim_shahidi_sym3_z2_faithful_spin32_lift_vs_adjoint_z2_erasure",
-      "monomial_octahedral_zero_multiply_lift_and_icosahedral_galois_conjugate_cancel",
-      "arkani_hamed_cohen_georgi_deconstructed_5d_moose_and_figure8_callosum",
-      "baker_log_prime_unique_factorization_and_pythagorean_comma_lock",
-      "raychaudhuri_vorticity_anti_collapse_and_spin8_triality_duality",
-      "prior_likelihood_log_ratio_identifiability_and_marr_albus_four_claw_sparsity"
+    "OctonionicAgencyAndCommunicatingCells.lean": [
+      "born_marginal_preserving_transverse_steering_and_equator_slack_peak",
+      "octonion_degen_norm_artin_two_body_vs_three_body_associator_cut",
+      "qutrit_rank2_coherent_negation_preserves_face_vs_rank1_erasure",
+      "fano_three_seed_logarithmic_seven_frame_lock_and_killing_metric",
+      "shared_operator_communicating_cells_rank1_tract_vs_pooled_bottleneck",
+      "zero_sfu_future_obligation_potential_epistemic_debt_monotonicity",
+      "okham_reflected_second_arm_angular_momentum_scale_lock_and_binomial_tail",
+      "affine_shift_stretch_plasticity_commutator_and_trace_det_phase_portraits"
     ],
     "OzakiGramFreeGenomicTernaryAndGodement.lean": [
       "genomic_ternary_768_tile_exact_2mib_and_current_2pc_128gib_86b_whole_brain_fit",
@@ -59,23 +88,15 @@
       "naturality_prism_one_shot_category_completion_and_split_surprise_detector",
       "genomic_zero_byte_prior_and_odd_antisymmetric_ternary_consolidation"
     ],
-    "HypergridPascalGrayAndAnchoring.lean": [
-      "hypergrid_2d_bipartite_anchor_skeleton_and_depth2_lchain_recovery",
-      "pascal_signed_binomial_inverse_block_stabilization_and_causal_gray_shear",
-      "clamped_lower_triangular_pl_shear_bijection_and_far_field_collar",
-      "source_positive_dag_anchoring_and_wavefront_layering_schedule_invariance",
-      "char_two_center_collapse_obstruction_vs_odd_ternary_and_koszul_parabolic_sign",
-      "overnight_192gib_asymmetric_2pc_full_nf4_86b_and_single_pc_86b_unlock"
-    ],
-    "HalfAddressZeroCarryAndPlasticitySafety.lean": [
-      "half_address_split_lut_compression_and_xor_parity_drop_recovery",
-      "offset_balanced_unsigned_gemm_cancel_and_16384_mac_l1_overflow_guard",
-      "packed_modular_right_inverse_zero_carry_and_double_shear_adjugate_safety",
-      "orbit_shear_113x_quotient_and_rank1_radial_volume_jacobian",
-      "start_frozen_regulated_adapter_cancellation_vs_unregulated_phantom_drift",
-      "augmentation_ideal_vacuum_guard_zero_hallucination_and_exact_differential",
-      "transport_before_averaging_skew_phase_lock_and_non_nilpotent_resolvent",
-      "simplex_84_node_exact_degree7_cubature_and_dirichlet_linear_covariance"
+    "PostFP32TilesMooseLiftsAndWholeBrain2PC.lean": [
+      "post_fp32_half_tile_4096_quiescent_1536_and_2pc_86b_whole_brain_fit",
+      "self_correcting_bf16_residual_inv_sqrt_and_polar_express_mp_soft_floor",
+      "kim_shahidi_sym3_z2_faithful_spin32_lift_vs_adjoint_z2_erasure",
+      "monomial_octahedral_zero_multiply_lift_and_icosahedral_galois_conjugate_cancel",
+      "arkani_hamed_cohen_georgi_deconstructed_5d_moose_and_figure8_callosum",
+      "baker_log_prime_unique_factorization_and_pythagorean_comma_lock",
+      "raychaudhuri_vorticity_anti_collapse_and_spin8_triality_duality",
+      "prior_likelihood_log_ratio_identifiability_and_marr_albus_four_claw_sparsity"
     ],
     "QuaternionicHopfMinCycAndFermatJetRing.lean": [
       "bilateral_quaternionic_hopf_s4_norm_z2_retention_and_mod12_heisenberg_nonsplit",
@@ -83,15 +104,5 @@
       "weil_finite_jet_truncation_and_fermat_65537_division_free_jetring_bound",
       "clifford_permutation_phase_class_bucketing_42x_reduction_and_koszul_jacobi"
     ]
-  },
-  "files": {
-    "ColumnMoEAndClusterTopology.lean": "c2a2119568b2915a7379de523d3874a53831e1d31a887d3b0092ac1aedf25f6c",
-    "OctonionicAgencyAndCommunicatingCells.lean": "97a464aa6afceae89ece83f772763ef79d84a220047730eaf3e6e10c036a9410",
-    "IsingLayerJSpaceAndWitnessShells.lean": "0773c43f54737669caad11aefd721c3e0af031834cd243b938da28b311aa5e29",
-    "PostFP32TilesMooseLiftsAndWholeBrain2PC.lean": "8e59e50058d77eb1ac9ac2d4bc7abf539a4655c6b38474c43d4deebb5b04cd4c",
-    "OzakiGramFreeGenomicTernaryAndGodement.lean": "851173717d651ad9cbc7f848e507f5b1cae4f641f6d46a91f1261d98c3feb22b",
-    "HypergridPascalGrayAndAnchoring.lean": "1e642aad0dbbc246571e7a0f05e1b9819aaa5037b69bad1a20714d451aa1a58b",
-    "HalfAddressZeroCarryAndPlasticitySafety.lean": "7e482fbe8f3fe240e1ad645ab2367e53748b3d27279fee6958e600069dc5c346",
-    "QuaternionicHopfMinCycAndFermatJetRing.lean": "e91e0103c189dd2687f0c4ead08064a8c21b2a6d8e379f632ee78fab5a6e2835"
   }
 }

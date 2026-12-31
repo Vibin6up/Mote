@@ -67,9 +67,15 @@ from mote.cerebellum_4claw import (
 )
 from mote.column_engine import (
     AreaPhasePortraitSwitch,
+    Laminar3DVorticityReport,
     SharedOperator64AreaCohort,
     classify_area_phase_portrait,
+    compute_laminar_3d_vorticity_governor,
     mote_laminar_sparse_step_v2_pytorch,
+)
+from mote.full_audit import (
+    format_full_audit_report,
+    run_full_mote_audit,
 )
 from mote.functional_eval import (
     FUNCTIONAL_CONDITIONS,
@@ -84,6 +90,8 @@ from mote.fabric import (
     unpack_rank1_tract_projection,
 )
 from mote.growth import (
+    FiniteSAlgebraCertificate,
+    certify_productive_arbor_seed,
     clamped_pl_lower_triangular_shear,
     clamped_pl_lower_triangular_unshear,
     euler_binomial_tail_weights,
@@ -674,4 +682,11 @@ __all__ = [
     "validate_feedback_safe_weighted_rank",
     "verify_packed_modular_right_inverse_certificate",
     "wit_product_streaming_verify_fold",
+    # v1.2.0 / QCPF v2.2.0 Module 27 & Full-Puzzle Integration Audit exports
+    "FiniteSAlgebraCertificate",
+    "Laminar3DVorticityReport",
+    "certify_productive_arbor_seed",
+    "compute_laminar_3d_vorticity_governor",
+    "format_full_audit_report",
+    "run_full_mote_audit",
 ]

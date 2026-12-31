@@ -82,8 +82,22 @@ class CallosumSnapshot:
 
     def is_valid(self, tol: float = 1e-3) -> bool:
         qw, qx, qy, qz = self.su2_chord
+        if not all(
+            math.isfinite(float(v))
+            for v in (
+                qw,
+                qx,
+                qy,
+                qz,
+                self.sigma_bilat,
+                self.helmholtz_consonance,
+                self.helmholtz_dissonance,
+                self.motivator_urgency,
+            )
+        ):
+            return False
         q_norm = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
-        if abs(q_norm - 1.0) > tol:
+        if not math.isfinite(q_norm) or abs(q_norm - 1.0) > tol:
             return False
         return self.compute_crc32() == (int(self.crc32) & 0xFFFFFFFF)
 

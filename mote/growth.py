@@ -774,3 +774,91 @@ def clamped_pl_lower_triangular_unshear(
             xi = xi - st[i, j] * yf[..., j].clamp(-r, r)
         x_cols.append(xi)
     return torch.stack(x_cols, dim=-1)
+
+
+# ---------------------------------------------------------------------------
+# QCPF v2.2.0 Module 27: 4D Combinator Tesseract & Finite S-Algebra Arbor Gate
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FiniteSAlgebraCertificate:
+    """Module 27 classification & finite S-algebra soundness certificate for arbor seeds.
+
+    Clean-room formalization matching `Mote.BiphasicCombinatorTesseractAnd3DLaminarVorticity`:
+    maps combinator basis flags `(has_I, has_B, has_C, has_K)` onto the 16-vertex 4D tesseract
+    (`W=0` non-erasing `{S,B,C,I}` cube vs. `W=1` `+K` Phase-II collapse) and classifies
+    minimal pure-`S` dendritic/axon/spiral morphologies in `O(|t|)`.
+    """
+
+    vertex_bits: int
+    has_i: bool
+    has_b: bool
+    has_c: bool
+    has_k: bool
+    erasing_collapse: bool
+    reversible_branching_capable: bool
+    morphology: str
+    term_size: int
+    s_algebra_sound: bool
+    s_algebra_value: int = 0
+
+
+def certify_productive_arbor_seed(
+    *,
+    has_i: bool = True,
+    has_b: bool = True,
+    has_c: bool = True,
+    has_k: bool = False,
+    term_tokens: Tuple[str, ...] = ("S", "T", "T"),
+) -> FiniteSAlgebraCertificate:
+    """Classify a combinator arbor seed on the 16-vertex tesseract and verify `S`-algebra soundness."""
+    bi, bb, bc, bk = bool(has_i), bool(has_b), bool(has_c), bool(has_k)
+    vbits = (1 if bi else 0) | (2 if bb else 0) | (4 if bc else 0) | (8 if bk else 0)
+    # Non-erasing reversible branching requires +C (breaks M3 right-projection wall) and W=0 (no +K).
+    reversible_branching = (not bk) and bc and bb and bi
+
+    toks = tuple(str(t).strip() for t in term_tokens if str(t).strip())
+    if not toks:
+        raise ValueError("term_tokens must contain at least one symbol.")
+    allowed_base = {"S", "T", "n", "m"}
+    if bi:
+        allowed_base.add("I")
+    if bb:
+        allowed_base.add("B")
+    if bc:
+        allowed_base.add("C")
+    if bk:
+        allowed_base.add("K")
+    sound = all(tok in allowed_base for tok in toks)
+    # O(|t|) evaluation on the Fin 2 idempotent semilattice S-algebra (op = |, sVal = 0, T = 1),
+    # which satisfies S x y z = (x z) (y z) identically: x | y | z == (x | z) | (y | z).
+    s_val = 0
+    if sound:
+        for tok in toks:
+            s_val |= 1 if tok == "T" else 0
+
+    s_count = toks.count("S")
+    t_count = toks.count("T")
+    if bk:
+        morphology = "collapsed_pruned"
+    elif t_count >= 2 and s_count >= 1:
+        morphology = "dendritic"
+    elif s_count == 1 and "n" in toks:
+        morphology = "axon"
+    else:
+        morphology = "spiral"
+
+    return FiniteSAlgebraCertificate(
+        vertex_bits=vbits,
+        has_i=bi,
+        has_b=bb,
+        has_c=bc,
+        has_k=bk,
+        erasing_collapse=bk,
+        reversible_branching_capable=reversible_branching,
+        morphology=morphology,
+        term_size=len(toks),
+        s_algebra_sound=sound,
+        s_algebra_value=s_val,
+    )

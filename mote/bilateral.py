@@ -358,10 +358,12 @@ class BilateralHemisphereController:
 
         # True 16D harmonic chord syndrome (catches higher-harmonic zero-mean phase divergence!)
         sigma, _, _ = bilateral_16d_syndrome(l16_cpu, r16_cpu)
+        if not math.isfinite(sigma):
+            sigma = 0.0
         ly_split = lee_yang_callosal_commitment_split(l16_cpu, r16_cpu)
         chord_vec = 0.5 * (l16_cpu[:4] + r16_cpu[:4])
         chord_norm = float(chord_vec.norm().item())
-        if chord_norm > 1e-8:
+        if math.isfinite(chord_norm) and chord_norm > 1e-8:
             chord_u = tuple(float(x) for x in (chord_vec / chord_norm).tolist())
         else:
             chord_u = (1.0, 0.0, 0.0, 0.0)
@@ -369,6 +371,8 @@ class BilateralHemisphereController:
         cos_lr = float((l16_cpu * r16_cpu).sum().item()) / max(
             1e-8, float(l16_cpu.norm().item() * r16_cpu.norm().item())
         )
+        if not math.isfinite(cos_lr):
+            cos_lr = 0.0
         e_cons = 0.5 * (1.0 + max(-1.0, min(1.0, cos_lr)))
         e_diss = 1.0 - e_cons
 

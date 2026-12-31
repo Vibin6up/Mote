@@ -166,3 +166,17 @@ Key Conceptual & Scientific Attribution:
         2026): Koszul binary commutator Jacobi closure.
       * Giotopoulos, G., Khavkine, I., Sati, H., & Schreiber, U. (SIGMA
         22:124, Dec 2026): finite Weil-jet truncation.
+  - QCPF v2.2.0 Module 27 (clean-room mathematical literature references;
+    zero external code or prose copied, zero consciousness claims, zero claims
+    regarding the open Clay Millennium 3D Navier-Stokes global regularity problem):
+    * Davis, N. E. (github.com/sigilante/lean-ski, MIT, 2026;
+      github.com/sigilante/paper-combinators cited strictly as mathematical
+      literature reference only, zero code or prose copied): 16-vertex 4D
+      combinator tesseract (W=0 non-erasing {S, B, C, I} 3-axis conservation
+      cube vs. W=1 +K Phase-II collapse), pure-S Bohm-tree morphologies
+      (spiral, axon, dendritic), and O(|t|) finite S-algebra soundness.
+    * Dunn, J. (@staccoverflow, github.com/staccDOTsol/navier-stokes-3d-core-lean,
+      MIT, Dec 2026): 2D-vs-3D vortex-stretching dichotomy, polynomial SOS Young
+      3/4-1/4 viscous absorption floor, principal-strain Krylov chirality
+      discriminant bound, V4 Lamb-vector/helicity soliton-steering ellipse, and
+      V1-V4 trace-free 3D gradient witnesses.

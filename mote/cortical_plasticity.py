@@ -65,7 +65,10 @@ def bf16_self_correcting_inv_sqrt(
     d = int(a_spd.shape[0])
     dev = a_spd.device
     a_sym = 0.5 * (a_spd.float() + a_spd.float().T)
+    a_sym = torch.nan_to_num(a_sym, nan=0.0, posinf=1e6, neginf=-1e6)
     s0 = max(float(a_sym.abs().amax().item()), float(eps))
+    if not math.isfinite(s0) or s0 <= 0.0:
+        s0 = float(eps)
     a_unit = a_sym / s0
     # Overflow/underflow-safe SVD-free upper bound: ||A||_2 <= ||(A/s0)^2||_F^{1/2} * s0
     frob_unit_sq = float((a_unit @ a_unit).norm().item())
@@ -641,14 +644,20 @@ class LocalPredictiveCodingDictionary:
         atoms = torch.randn((self.d_in, self.n_atoms), generator=gen, dtype=torch.float32)
         self.atoms = atoms / atoms.norm(dim=0, keepdim=True).clamp_min(1e-6)
         self._prev_x: Optional[Tensor] = None
+        self._cached_lipschitz: Optional[float] = None
+
+    def _get_lipschitz(self) -> float:
+        if self._cached_lipschitz is None:
+            self._cached_lipschitz = float((self.atoms.T @ self.atoms).norm(p=2).item())
+        return self._cached_lipschitz
 
     def infer_sparse_code(self, x: Tensor) -> Tuple[Tensor, Tensor]:
         """Infer sparse latent code `z` via Lipschitz-stable local ISTA iterations; return `(z, recon_error)`."""
         vec = x.detach().float().cpu().reshape(-1, self.d_in)  # (B, D)
         b = vec.shape[0]
         z = torch.zeros((b, self.n_atoms), dtype=torch.float32)
-        # Bound step size strictly by 1 / L where L = ||D||_2^2 (guaranteed ISTA convergence)
-        lipschitz = float((self.atoms.T @ self.atoms).norm(p=2).item())
+        # Bound step size strictly by 1 / L where L = ||D||_2^2 (cached until atoms update!)
+        lipschitz = self._get_lipschitz()
         step = min(self.ista_lr, 0.9 / max(1.0, lipschitz))
         lam = self.sparsity_lambda * step
         for _ in range(self.ista_steps):
@@ -695,6 +704,7 @@ class LocalPredictiveCodingDictionary:
         self.atoms = self.atoms + (float(lr) * gate) * delta
         # Oja unit-column normalization prevents unbounded weight growth
         self.atoms = self.atoms / self.atoms.norm(dim=0, keepdim=True).clamp_min(1e-6)
+        self._cached_lipschitz = None
 
         _, err_after_t = self.infer_sparse_code(x)
         err_after = float(err_after_t.pow(2).sum(dim=-1).mean().item())

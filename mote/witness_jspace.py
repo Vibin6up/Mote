@@ -338,9 +338,9 @@ class MassPoint3:
 def project_reward_orthogonal_witness(q_witness: Tensor, xi_reward: Tensor) -> Tensor:
     """C2 Witness norm lock: remove reward component parallel to q so <q, q + xi_orth> == ||q||^2."""
     q = q_witness.detach().to(dtype=torch.float64)
-    xi = xi_reward.detach().to(dtype=torch.float64)
+    xi = xi_reward.detach().to(device=q.device, dtype=torch.float64)
     q2 = float((q * q).sum().item())
-    if q2 <= 1e-15:
+    if q2 <= 1e-15 or not math.isfinite(q2):
         return xi
     coef = float((q * xi).sum().item()) / q2
     return xi - coef * q

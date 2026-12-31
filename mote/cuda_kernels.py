@@ -29,11 +29,13 @@ class KernelResourceReport:
     max_spill_stores: int
     max_spill_loads: int
     max_registers: int
+    ptxas_verified: bool = True
 
     @property
     def zero_spills(self) -> bool:
         return (
-            self.max_stack_bytes == 0
+            self.ptxas_verified
+            and self.max_stack_bytes == 0
             and self.max_spill_stores == 0
             and self.max_spill_loads == 0
         )
@@ -63,11 +65,13 @@ def parse_ptxas_spills(ptxas_stderr: str) -> Dict[str, int]:
     spill_s = [int(m) for m in re.findall(r"(\d+)\s+bytes\s+spill\s+stores", ptxas_stderr)]
     spill_l = [int(m) for m in re.findall(r"(\d+)\s+bytes\s+spill\s+loads", ptxas_stderr)]
     regs = [int(m) for m in re.findall(r"Used\s+(\d+)\s+registers", ptxas_stderr)]
+    verified = bool(stack_vals or spill_s or spill_l or regs)
     return {
         "max_stack_bytes": max(stack_vals, default=0),
         "max_spill_stores": max(spill_s, default=0),
         "max_spill_loads": max(spill_l, default=0),
         "max_registers": max(regs, default=0),
+        "ptxas_verified": verified,
     }
 
 
@@ -204,6 +208,46 @@ def build_and_load_sm86_lib(force_rebuild: bool = False) -> tuple[ctypes.CDLL, K
     ]
     lib.launch_mote_laminar_sparse_step.restype = ctypes.c_int
 
+    if hasattr(lib, "launch_mote_laminar_sparse_step_v2"):
+        lib.launch_mote_laminar_sparse_step_v2.argtypes = [
+            ctypes.c_void_p,  # psi_pool_bf16
+            ctypes.c_void_p,  # nf4_domega_u32
+            ctypes.c_void_p,  # scales_meta_fp16
+            ctypes.c_void_p,  # bf16_overlay
+            ctypes.c_void_p,  # active_ids
+            ctypes.c_void_p,  # col_area_ids
+            ctypes.c_void_p,  # col_archetypes
+            ctypes.c_void_p,  # col_awake_slots
+            ctypes.c_void_p,  # col_ahp_mask
+            ctypes.c_void_p,  # areal_ff
+            ctypes.c_void_p,  # areal_fb
+            ctypes.c_void_p,  # out_phi_mean
+            ctypes.c_void_p,  # out_g_plast
+            ctypes.c_void_p,  # out_l23_err
+            ctypes.c_void_p,  # out_l5_out
+            ctypes.c_int,     # device_id
+            ctypes.c_int,     # n_motes
+            ctypes.c_int,     # max_awake
+            ctypes.c_int,     # K_active
+            ctypes.c_int,     # steps
+            ctypes.c_int,     # ff_stride
+            ctypes.c_int,     # fb_stride
+            ctypes.c_float,   # dt
+            ctypes.c_float,   # gamma
+            ctypes.c_float,   # lambda_anc
+            ctypes.c_float,   # j_scale
+            ctypes.c_float,   # g_pv
+            ctypes.c_float,   # g_bac
+            ctypes.c_float,   # d_base
+            ctypes.c_float,   # wk_kappa
+            ctypes.c_float,   # phi_max
+            ctypes.c_float,   # gamma_ahp
+            ctypes.c_float,   # step_gain
+            ctypes.c_int,     # polish_enabled
+            ctypes.c_void_p,  # cudaStream_t
+        ]
+        lib.launch_mote_laminar_sparse_step_v2.restype = ctypes.c_int
+
     report = KernelResourceReport(
         so_path=str(chosen_so),
         ptxas_log=ptxas_log,
@@ -241,112 +285,6 @@ def configure_tier0_l2_persist(
             _stream_ptr(stream),
         )
     )
-
-
-def launch_laminar_sparse_step_v2(
-    *,
-    psi_pool_bf16: torch.Tensor,
-    nf4_domega_u32: torch.Tensor,
-    scales_meta_fp16: torch.Tensor,
-    bf16_overlay: Optional[torch.Tensor],
-    active_ids: torch.Tensor,
-    col_area_ids: torch.Tensor,
-    col_archetypes: torch.Tensor,
-    col_awake_slots: torch.Tensor,
-    col_ahp_mask: torch.Tensor,
-    areal_ff: Optional[torch.Tensor],
-    areal_fb: Optional[torch.Tensor],
-    out_phi_mean: torch.Tensor,
-    out_g_plast: torch.Tensor,
-    out_l23_err: torch.Tensor,
-    out_l5_out: torch.Tensor,
-    n_motes: int,
-    max_awake: int,
-    steps: int = 1,
-    ff_stride: Optional[int] = None,
-    fb_stride: Optional[int] = None,
-    dt: float = 0.025,
-    gamma: float = 0.8,
-    lambda_anc: float = 0.35,
-    j_scale: float = 0.15,
-    g_pv: float = 0.8,
-    g_bac: float = 0.45,
-    d_base: float = 0.5,
-    wk_kappa: float = 0.25,
-    phi_max: float = 0.96,
-    gamma_ahp: float = 1.2,
-    step_gain: float = 1.0,
-    polish_enabled: bool = True,
-    stream: Optional[torch.cuda.Stream] = None,
-) -> int:
-    """Launch v2 post-FP32 4,096 B active-tile sparse kernel (k_active <= 512, 1-pass FMA polish)."""
-    if not (psi_pool_bf16.is_cuda and psi_pool_bf16.is_contiguous() and psi_pool_bf16.dtype == torch.bfloat16):
-        raise ValueError("psi_pool_bf16 must be a contiguous CUDA bfloat16 tensor.")
-    if tuple(psi_pool_bf16.shape) != (int(n_motes), 256, 4):
-        raise ValueError(f"Expected psi_pool_bf16 shape ({n_motes}, 256, 4), got {tuple(psi_pool_bf16.shape)}.")
-    if not (nf4_domega_u32.is_cuda and nf4_domega_u32.is_contiguous() and nf4_domega_u32.dtype == torch.int32):
-        raise ValueError("nf4_domega_u32 must be a contiguous CUDA int32 tensor.")
-    if tuple(nf4_domega_u32.shape) != (int(n_motes), 256):
-        raise ValueError(f"Expected nf4_domega_u32 shape ({n_motes}, 256), got {tuple(nf4_domega_u32.shape)}.")
-    if not (scales_meta_fp16.is_cuda and scales_meta_fp16.is_contiguous() and scales_meta_fp16.dtype == torch.float16):
-        raise ValueError("scales_meta_fp16 must be a contiguous CUDA float16 tensor.")
-    if tuple(scales_meta_fp16.shape) != (int(n_motes), 512):
-        raise ValueError(f"Expected scales_meta_fp16 shape ({n_motes}, 512), got {tuple(scales_meta_fp16.shape)}.")
-    ff_st = int(areal_ff.shape[1]) if (ff_stride is None and areal_ff is not None) else int(ff_stride or 64)
-    fb_st = int(areal_fb.shape[1]) if (fb_stride is None and areal_fb is not None) else int(fb_stride or 32)
-    lib, _ = build_and_load_sm86_lib()
-    if not hasattr(lib, "launch_mote_laminar_sparse_step_v2"):
-        raise RuntimeError("Loaded CUDA library does not export launch_mote_laminar_sparse_step_v2.")
-    dev_idx = psi_pool_bf16.device.index or 0
-    k_active = int(active_ids.numel())
-    return int(
-        lib.launch_mote_laminar_sparse_step_v2(
-            _ptr(psi_pool_bf16),
-            _ptr(nf4_domega_u32),
-            _ptr(scales_meta_fp16),
-            _ptr(bf16_overlay),
-            _ptr(active_ids),
-            _ptr(col_area_ids),
-            _ptr(col_archetypes),
-            _ptr(col_awake_slots),
-            _ptr(col_ahp_mask),
-            _ptr(areal_ff),
-            _ptr(areal_fb),
-            _ptr(out_phi_mean),
-            _ptr(out_g_plast),
-            _ptr(out_l23_err),
-            _ptr(out_l5_out),
-            int(dev_idx),
-            int(n_motes),
-            int(max_awake),
-            k_active,
-            int(steps),
-            ff_st,
-            fb_st,
-            ctypes.c_float(dt),
-            ctypes.c_float(gamma),
-            ctypes.c_float(lambda_anc),
-            ctypes.c_float(j_scale),
-            ctypes.c_float(g_pv),
-            ctypes.c_float(g_bac),
-            ctypes.c_float(d_base),
-            ctypes.c_float(wk_kappa),
-            ctypes.c_float(phi_max),
-            ctypes.c_float(gamma_ahp),
-            ctypes.c_float(step_gain),
-            int(1 if polish_enabled else 0),
-            _stream_ptr(stream),
-        )
-    )
-
-
-def build_prebuilt_sm86_so(out_path: Optional[Path] = None) -> tuple[Path, KernelResourceReport]:
-    """Compile `mote_column_moe_sm86.so` (zero-spill verified) for distribution to PC #2."""
-    _, report = build_and_load_sm86_lib(force_rebuild=True)
-    target = Path(out_path) if out_path is not None else (_BUILD_DIR / "mote_column_moe_sm86.so")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(report.so_path, target)
-    return target, report
 
 
 def reset_tier0_l2_persist(
@@ -540,4 +478,7 @@ def build_prebuilt_sm86_so(out_path: Optional[Path] = None) -> tuple[Path, Kerne
     target = Path(out_path) if out_path is not None else (_BUILD_DIR / "mote_column_moe_sm86.so")
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(report.so_path, target)
+    src_log = Path(report.so_path).with_suffix(".ptxas.log")
+    if src_log.is_file():
+        shutil.copy2(src_log, target.with_suffix(".ptxas.log"))
     return target, report

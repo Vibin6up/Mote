@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import signal
 import sys
 import time
@@ -14,8 +15,14 @@ from typing import List, Optional
 import torch
 
 from mote.brain_checkpoint import BrainCheckpointManager
-from mote.column_spec import MOTE_ACTIVE_BYTES, SensoryVocalCradleSpec, ToriSeedConfig, VocalTractPlantSpec
-from mote.dream_node import ShadowDreamVerifierNode
+from mote.column_spec import (
+    MOTE_ACTIVE_BYTES,
+    VALID_TILE_FORMATS,
+    SensoryVocalCradleSpec,
+    ToriSeedConfig,
+    VocalTractPlantSpec,
+)
+from mote.dream_node import BlindEvalProbe, ShadowDreamVerifierNode
 from mote.live_devices import PipeWireDuplexAudioAdapter, V4L2CameraAdapter
 from mote.observatory import ToriBrainObservatory
 from mote.phase1_cluster import (
@@ -83,6 +90,14 @@ def _cmd_scale_bench(args: argparse.Namespace) -> int:
     res = run_five_rung_scale_benchmark(device=dev, dma_iters=int(args.dma_iters))
     print(format_five_rung_report(res))
     return 0
+
+
+def _cmd_full_audit(args: argparse.Namespace) -> int:
+    from mote.full_audit import format_full_audit_report, run_full_mote_audit
+
+    res = run_full_mote_audit(device=args.device, quick=bool(args.quick))
+    print(format_full_audit_report(res))
+    return 0 if bool(res.get("ok", False)) else 1
 
 
 def compute_dynamic_pool_motes(
@@ -163,7 +178,14 @@ def _cmd_awake(args: argparse.Namespace) -> int:
             f"initial_frontier={[n.node_id for n in zpd_sched.frontier()[:3]]}"
         )
     ckpt_dir = Path(args.ckpt_dir) if args.ckpt_dir else None
-    tori = ToriMind(cfg=cfg, pool_capacity_motes=n_motes, device=dev, store_dir=ckpt_dir)
+    tori = ToriMind(
+        cfg=cfg,
+        pool_capacity_motes=n_motes,
+        device=dev,
+        store_dir=ckpt_dir,
+        tile_format=(args.tile_format or None),
+        enable_full_puzzle=bool(args.enable_full_puzzle),
+    )
     tori.assign_canonical_64_areas()
 
     ckpt_mgr: Optional[BrainCheckpointManager] = None
@@ -220,12 +242,23 @@ def _cmd_awake(args: argparse.Namespace) -> int:
             audio.write_speaker_frame(last_summary.report.speaker_pcm)
 
             if last_summary.report.bilateral.neuromod.recommended_mode == "REST_CONSOLIDATE":
-                dream.run_sleep_cycle(tori, replay_episodes=[], blind_probes=[])
+                # Keep blind regression check non-vacuous during live sleep consolidation.
+                dream_probes = [
+                    BlindEvalProbe(
+                        probe_id=f"holdout:{eid}",
+                        key=k_vec,
+                        expected_value=tori.holon._values[eid],
+                    )
+                    for eid, k_vec in list(tori.holon._keys.items())[:8]
+                    if eid in tori.holon._values
+                ]
+                dream.run_sleep_cycle(tori, replay_episodes=[], blind_probes=dream_probes)
 
             if zpd_sched is not None:
                 front = zpd_sched.frontier()
                 if front:
-                    lp_cur = max(0.0, float(last_summary.report.bilateral.neuromod.lp_reward))
+                    lp_raw = float(last_summary.report.bilateral.neuromod.learning_progress)
+                    lp_cur = max(0.0, lp_raw) if math.isfinite(lp_raw) else 0.0
                     zpd_sched.update_lp(front[0].node_id, lp_cur)
 
             if args.report_every > 0 and (t_idx % int(args.report_every)) == 0:
@@ -289,6 +322,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Optional external read-only SHA-256-pinned Tier-B mount (spec_id:path:sha256)",
     )
+    p_aw.add_argument(
+        "--tile-format",
+        choices=VALID_TILE_FORMATS,
+        default="",
+        help="Optional active tile format override (defaults to ToriSeedConfig default)",
+    )
+    p_aw.add_argument(
+        "--enable-full-puzzle",
+        action="store_true",
+        help="Enable integrated Claustrum S^4/Delta_5 cubature, 3D laminar vorticity & full-puzzle hooks",
+    )
     p_aw.set_defaults(func=_cmd_awake)
 
     p_zpd = sub.add_parser("zpd-validate", help="Validate ZPD manifest licenses, Tarjan SCC acyclicity & Tier-B pins")
@@ -305,6 +349,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sb.add_argument("--device", default="auto")
     p_sb.add_argument("--dma-iters", type=int, default=8)
     p_sb.set_defaults(func=_cmd_scale_bench)
+
+    p_fa = sub.add_parser("full-audit", help="Run unified Mote v1.2.0 subsystem, codec, Lean & live GPU audit")
+    p_fa.add_argument("--device", default="auto")
+    p_fa.add_argument("--quick", action="store_true", help="Skip heavy DMA/full-size sweeps for fast CI checks")
+    p_fa.set_defaults(func=_cmd_full_audit)
 
     return parser
 

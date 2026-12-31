@@ -270,21 +270,27 @@ class ToriMotivationalHomeostat:
         # 2. Per-area frontier-gated Learning Progress + Goldilocks ~85% ZPD envelope
         alpha_f = 1.0 - math.exp(-safe_dt / self.tau_lp_fast_s)
         alpha_s = 1.0 - math.exp(-safe_dt / self.tau_lp_slow_s)
-        e_norm = max(0.0, min(1.0, float(pred_error)))
+        safe_pred = float(pred_error) if math.isfinite(float(pred_error)) else 0.0
+        safe_sig = float(sigma_bilat) if math.isfinite(float(sigma_bilat)) else 0.0
+        safe_stim_init = float(stim_energy) if math.isfinite(float(stim_energy)) else 0.0
+        e_norm = max(0.0, min(1.0, safe_pred))
         st.total_elapsed_s += safe_dt
         # Warm-start area EMAs on first active sensory visit (prevents silent-tick 1.8 h lockout!).
-        active_sense = (float(stim_energy) > 1e-3) and (e_norm > 1e-3)
+        active_sense = (safe_stim_init > 1e-3) and (e_norm > 1e-3)
         if active_sense and ((st.area_seen_mask >> a) & 1) == 0:
             st.area_seen_mask |= 1 << a
             st.err_ema_fast_area[a] = e_norm
             st.err_ema_slow_area[a] = e_norm
             st.competence_frontier_area[a] = max(e_norm, 0.15)
-            st.sigma_ema_fast_area[a] = max(0.0, float(sigma_bilat))
-            st.sigma_ema_slow_area[a] = max(0.0, float(sigma_bilat))
+            st.sigma_ema_fast_area[a] = max(0.0, safe_sig)
+            st.sigma_ema_slow_area[a] = max(0.0, safe_sig)
         e_f = (1.0 - alpha_f) * st.err_ema_fast_area[a] + alpha_f * e_norm
-        e_s = (1.0 - alpha_s) * st.err_ema_slow_area[a] + alpha_s * e_norm
-        st.err_ema_fast_area[a] = e_f
-        st.err_ema_slow_area[a] = e_s
+        if not sleeping:
+            e_s = (1.0 - alpha_s) * st.err_ema_slow_area[a] + alpha_s * e_norm
+            st.err_ema_fast_area[a] = e_f
+            st.err_ema_slow_area[a] = e_s
+        else:
+            e_s = st.err_ema_slow_area[a]
 
         frontier = st.competence_frontier_area[a]
         # Positive LP strictly requires improving BELOW the consolidated competence frontier!
@@ -294,10 +300,11 @@ class ToriMotivationalHomeostat:
         w_zpd = goldilocks_zpd_weight(e_s)
         lp_reward = self.alpha_lp * w_zpd * lp_clean
         # Slowly relax frontier upward only at forgetting rate; ratchet down only on active input!
-        if active_sense:
-            st.competence_frontier_area[a] = min(frontier, e_s) + 1e-4 * safe_dt * (1.0 - frontier)
-        else:
-            st.competence_frontier_area[a] = frontier + 1e-4 * safe_dt * (1.0 - frontier)
+        if not sleeping:
+            if active_sense:
+                st.competence_frontier_area[a] = min(frontier, e_s) + 1e-4 * safe_dt * (1.0 - frontier)
+            else:
+                st.competence_frontier_area[a] = frontier + 1e-4 * safe_dt * (1.0 - frontier)
 
         if lp_clean > 1e-3:
             st.curiosity_appetite = max(0.0, st.curiosity_appetite - 0.12 * lp_clean)
@@ -312,18 +319,21 @@ class ToriMotivationalHomeostat:
         )
 
         # 4. Anchor-locked epistemic coherence resolution (NEVER rewards averting gaze!)
-        sig_f = (1.0 - alpha_f) * st.sigma_ema_fast_area[a] + alpha_f * max(0.0, float(sigma_bilat))
-        sig_s = (1.0 - alpha_s) * st.sigma_ema_slow_area[a] + alpha_s * max(0.0, float(sigma_bilat))
-        st.sigma_ema_fast_area[a] = sig_f
-        st.sigma_ema_slow_area[a] = sig_s
-        same_anchor = (a == st.last_area_idx) and (stim_energy > 1e-3)
-        epist_res_rpe = (
-            self.kappa_sigma_resolve * max(0.0, sig_s - sig_f)
-            if same_anchor
-            else 0.0
-        )
-        st.epistemic_coherence_drive = max(0.0, min(1.0, float(sigma_bilat) * 2.0))
-        st.last_area_idx = a
+        if not sleeping:
+            sig_f = (1.0 - alpha_f) * st.sigma_ema_fast_area[a] + alpha_f * max(0.0, safe_sig)
+            sig_s = (1.0 - alpha_s) * st.sigma_ema_slow_area[a] + alpha_s * max(0.0, safe_sig)
+            st.sigma_ema_fast_area[a] = sig_f
+            st.sigma_ema_slow_area[a] = sig_s
+            same_anchor = (a == st.last_area_idx) and (stim_energy > 1e-3)
+            epist_res_rpe = (
+                self.kappa_sigma_resolve * max(0.0, sig_s - sig_f)
+                if same_anchor
+                else 0.0
+            )
+            st.epistemic_coherence_drive = max(0.0, min(1.0, safe_sig * 2.0))
+            st.last_area_idx = a
+        else:
+            epist_res_rpe = 0.0
 
         # 5. PKM-bucket sensory habituation (SSA) + elapsed-time dishabituation (LRU-capped at 4096)
         orient_gain = 1.0
@@ -384,8 +394,9 @@ class ToriMotivationalHomeostat:
 
         # 8. Overwhelm shield: boost PV/SST divisive damping under high sensory*NE*sigma load
         # Phasic prediction-error surprise boosts NE arousal so overwhelm protection is reachable live
+        safe_stim = float(stim_energy) if math.isfinite(float(stim_energy)) else 0.0
         ne_eff = min(1.0, st.norepinephrine_ne + 0.35 * min(1.5, e_norm))
-        overwhelm_load = min(1.0, max(0.0, stim_energy) * ne_eff * min(1.0, sigma_bilat * 2.0))
+        overwhelm_load = min(1.0, max(0.0, safe_stim) * ne_eff * min(1.0, max(0.0, safe_sig) * 2.0))
         pv_boost = (
             min(2.0, (overwhelm_load - self.overwhelm_threshold) * 4.0)
             if overwhelm_load > self.overwhelm_threshold

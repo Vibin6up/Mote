@@ -53,7 +53,7 @@ class TestMoteFoundationInvariants(unittest.TestCase):
         self.assertEqual(lock["package"], "MoteInvariants")
         self.assertEqual(lock["lean_version"], "4.14.0")
         self.assertFalse(lock["mathlib"])
-        self.assertEqual(len(lock["files"]), 8)
+        self.assertEqual(len(lock["files"]), 9)
 
         lake_bin = shutil.which("lake")
         if lake_bin is None:
@@ -78,15 +78,45 @@ class TestMoteFoundationInvariants(unittest.TestCase):
             self.assertEqual(digest, expected_hash, f"SHA-256 mismatch on {filename}")
 
             text = raw.decode("utf-8")
-            code_only = re.sub(r"/-.*?-/", "", text, flags=re.DOTALL)
-            code_only = re.sub(r"--.*$", "", code_only, flags=re.MULTILINE)
-            self.assertNotRegex(code_only, r"\bsorry\b")
-            self.assertNotRegex(code_only, r"\badmit\b")
-            self.assertNotRegex(code_only, r"\baxiom\b")
+            # Nested Lean /- ... -/ comment stripper + -- line comment stripper
+            out_chars: list[str] = []
+            i = 0
+            n = len(text)
+            depth = 0
+            while i < n:
+                if depth == 0 and text[i : i + 2] == "--":
+                    j = text.find("\n", i + 2)
+                    i = n if j < 0 else j
+                    continue
+                if text[i : i + 2] == "/-":
+                    depth += 1
+                    i += 2
+                    continue
+                if depth > 0 and text[i : i + 2] == "-/":
+                    depth -= 1
+                    i += 2
+                    continue
+                if depth == 0:
+                    out_chars.append(text[i])
+                i += 1
+            code_only = "".join(out_chars)
+            for banned in (
+                r"\bsorry\b",
+                r"\badmit\b",
+                r"\baxiom\b",
+                r"\bunsafe\b",
+                r"\bextern\b",
+                r"\bimplemented_by\b",
+                r"\bnative_decide\b",
+                r"\bbv_decide\b",
+                r"\bset_option\b",
+                r"\bpartial\b",
+            ):
+                self.assertNotRegex(code_only, banned)
             for thm in lock["theorems"][filename]:
                 self.assertIn(f"theorem {thm}", text)
                 total_theorems += 1
-        self.assertEqual(total_theorems, 64)
+        self.assertEqual(total_theorems, 72)
 
     def test_02_c6320p_dual_imc_and_flat_mcdram_rules(self) -> None:
         for invalid in (0, 3, 5, 7):

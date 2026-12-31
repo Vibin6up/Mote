@@ -45,12 +45,50 @@ _TWO_SPARSE_LUT_TO_CODE: Dict[Tuple[int, int, int, int], int] = {
 }
 
 
+_COMB4_POS_CACHE: Dict[Tuple[int, str, Optional[int]], Tensor] = {}
+_LUT81_CACHE: Dict[Tuple[str, Optional[int]], Tensor] = {}
+_LUT33_I8_CACHE: Dict[Tuple[str, Optional[int]], Tensor] = {}
+
+
+def _dev_key_cb(device: torch.device | str) -> Tuple[str, Optional[int]]:
+    d = torch.device(device)
+    return (d.type, d.index)
+
+
+def _lut81_device(device: torch.device) -> Tensor:
+    k = _dev_key_cb(device)
+    t = _LUT81_CACHE.get(k)
+    if t is None:
+        t = _ENCODED_81_TO_33.to(device=device)
+        _LUT81_CACHE[k] = t
+    return t
+
+
+def _lut33_i8_device(device: torch.device) -> Tensor:
+    k = _dev_key_cb(device)
+    t = _LUT33_I8_CACHE.get(k)
+    if t is None:
+        t = torch.tensor(TWO_SPARSE_4ZONE_TERNARY_LUT33, dtype=torch.int8, device=device)
+        _LUT33_I8_CACHE[k] = t
+    return t
+
+
+def _comb4_pos_table(m: int, device: torch.device) -> Tensor:
+    k = (int(m), device.type, device.index)
+    t = _COMB4_POS_CACHE.get(k)
+    if t is None:
+        t = torch.tensor(list(itertools.combinations(range(int(m)), 4)), dtype=torch.long, device=device)
+        _COMB4_POS_CACHE[k] = t
+    return t
+
+
 def encode_2sparse_4zone_6bit(vec_nx4: Tensor) -> Tensor:
-    """Bijectively encode 2-sparse 4-zone ternary vectors `{-1, 0, +1}^4` into `6-bit` codes `[0, 32]`.
+    """Device-native bijection: 2-sparse 4-zone ternary `{-1, 0, +1}^4` -> `6-bit` codes `[0, 32]`.
 
     Any row with `nnz > 2` projects cleanly onto its top-2 magnitude zones before encoding.
     """
-    t = vec_nx4.detach().cpu().to(torch.float32)
+    t = vec_nx4.detach().to(dtype=torch.float32)
+    dev = t.device
     single = t.dim() == 1
     if single:
         if int(t.numel()) != 4:
@@ -58,28 +96,21 @@ def encode_2sparse_4zone_6bit(vec_nx4: Tensor) -> Tensor:
         t = t.unsqueeze(0)
     elif t.dim() != 2 or int(t.shape[1]) != 4:
         raise ValueError(f"Expected shape (N, 4) or (4,), got {tuple(t.shape)}.")
-    # Clamp strictly to {-1, 0, +1} keeping at most 2 non-zero zones by magnitude.
     n = int(t.shape[0])
     if n == 0:
-        return torch.empty((0,), dtype=torch.uint8)
+        return torch.empty((0,), dtype=torch.uint8, device=dev)
     if not bool(torch.isfinite(t).all().item()):
         raise ValueError("Non-finite NaN/Inf values in encode_2sparse_4zone_6bit input.")
     s = torch.sign(t).to(torch.int64)
     nnz = (s != 0).sum(dim=-1)
     if bool((nnz > 2).any().item()):
-        s = s.clone()
-        over = (nnz > 2).nonzero(as_tuple=False).reshape(-1).tolist()
-        for idx in over:
-            row_abs = t[idx].abs()
-            top2 = torch.topk(row_abs, k=2).indices
-            mask = torch.zeros((4,), dtype=torch.bool)
-            mask[top2] = True
-            s[idx] = torch.where(mask, s[idx], torch.zeros_like(s[idx]))
-    # Encode directly via precomputed 3^4 = 81 lookup table for pure vectorized speed!
-    lut_81 = _ENCODED_81_TO_33
-    pows = torch.tensor((27, 9, 3, 1), dtype=torch.int64)
+        top2 = torch.topk(t.abs(), k=2, dim=-1).indices
+        mask = torch.zeros_like(s, dtype=torch.bool)
+        mask.scatter_(1, top2, True)
+        s = torch.where(mask, s, torch.zeros_like(s))
+    pows = torch.tensor((27, 9, 3, 1), dtype=torch.int64, device=dev)
     b3_idx = ((s + 1) * pows.unsqueeze(0)).sum(dim=-1)
-    codes = lut_81[b3_idx].to(torch.uint8)
+    codes = _lut81_device(dev)[b3_idx].to(torch.uint8)
     return codes[0] if single else codes
 
 
@@ -95,32 +126,34 @@ _ENCODED_81_TO_33: Tensor = _build_lut81_to_33()
 
 
 def decode_2sparse_4zone_6bit(codes_u8: Tensor) -> Tensor:
-    """Decode `6-bit` codes `[0, 32]` back to exact `(N, 4)` `int8` 2-sparse ternary vectors."""
-    c = codes_u8.detach().cpu().to(torch.int64)
+    """Device-native decode of `6-bit` codes `[0, 32]` -> exact `(N, 4)` `int8` ternary vectors."""
+    c = codes_u8.detach().to(dtype=torch.int64)
+    dev = c.device
     single = c.dim() == 0
     if single:
         c = c.unsqueeze(0)
     if c.numel() > 0 and (bool((c < 0).any().item()) or bool((c >= 33).any().item())):
         raise ValueError("6-bit 2-sparse cerebellar codes must lie strictly in [0, 32].")
-    tbl = torch.tensor(TWO_SPARSE_4ZONE_TERNARY_LUT33, dtype=torch.int8)
+    tbl = _lut33_i8_device(dev)
     out = tbl[c.reshape(-1)].reshape(*c.shape, 4)
     return out[0] if single else out
 
 
 def pack_6bit_codes_to_bytes(codes_u8: Tensor) -> Tensor:
-    """Pack `N` `6-bit` codes into exact `ceil(3N / 4)` bytes (`4` cells per `3` bytes = `0.75 B/cell`)."""
-    c = codes_u8.detach().cpu().to(torch.uint8).reshape(-1)
+    """Device-native pack of `N` `6-bit` codes into exact `ceil(3N / 4)` bytes (`0.75 B/cell`)."""
+    c = codes_u8.detach().to(dtype=torch.uint8).reshape(-1)
+    dev = c.device
     n = int(c.numel())
     if n == 0:
-        return torch.empty((0,), dtype=torch.uint8)
+        return torch.empty((0,), dtype=torch.uint8, device=dev)
     if bool((c >= 64).any().item()):
         raise ValueError("6-bit codes must lie in [0, 63].")
     pad = (-n) % 4
     if pad:
-        c = torch.cat([c, torch.zeros((pad,), dtype=torch.uint8)], dim=0)
+        c = torch.cat([c, torch.zeros((pad,), dtype=torch.uint8, device=dev)], dim=0)
     g = c.to(torch.int32).view(-1, 4)
     c0, c1, c2, c3 = g[:, 0], g[:, 1], g[:, 2], g[:, 3]
-    out = torch.empty((int(g.shape[0]) * 3,), dtype=torch.uint8)
+    out = torch.empty((int(g.shape[0]) * 3,), dtype=torch.uint8, device=dev)
     out[0::3] = (c0 | ((c1 & 0x03) << 6)).to(torch.uint8)
     out[1::3] = (((c1 >> 2) & 0x0F) | ((c2 & 0x0F) << 4)).to(torch.uint8)
     out[2::3] = (((c2 >> 4) & 0x03) | (c3 << 2)).to(torch.uint8)
@@ -128,18 +161,19 @@ def pack_6bit_codes_to_bytes(codes_u8: Tensor) -> Tensor:
 
 
 def unpack_6bit_codes_from_bytes(packed_u8: Tensor, n_cells: int) -> Tensor:
-    """Unpack exact `ceil(3N / 4)` bytes back into `N` `6-bit` `uint8` codes."""
+    """Device-native unpack of exact `ceil(3N / 4)` bytes back into `N` `6-bit` `uint8` codes."""
     n = int(n_cells)
+    dev = packed_u8.device
     if n == 0:
-        return torch.empty((0,), dtype=torch.uint8)
+        return torch.empty((0,), dtype=torch.uint8, device=dev)
     expected = (n * 3 + 3) // 4
-    raw = packed_u8.detach().cpu().to(torch.uint8).reshape(-1)
+    raw = packed_u8.detach().to(dtype=torch.uint8).reshape(-1)
     if int(raw.numel()) < expected:
         raise ValueError(f"Expected >= {expected} packed bytes for {n} cells, got {raw.numel()}.")
     raw = raw[:expected]
     pad_b = (-expected) % 3
     if pad_b:
-        raw = torch.cat([raw, torch.zeros((pad_b,), dtype=torch.uint8)], dim=0)
+        raw = torch.cat([raw, torch.zeros((pad_b,), dtype=torch.uint8, device=dev)], dim=0)
     g = raw.to(torch.int32).view(-1, 3)
     b0, b1, b2 = g[:, 0], g[:, 1], g[:, 2]
     c0 = b0 & 0x3F
@@ -249,15 +283,16 @@ def _quantize_nf4_nibble_sr(
     *,
     step_seed: int = 0,
 ) -> Tensor:
-    """Quantize normalized tensor in `[-1, 1]` to 4-bit NF4 indices using unbiased Philox SR."""
-    x = val_norm.float().clamp(-1.0, 1.0)
+    """Quantize normalized tensor in `[-1, 1]` to 4-bit NF4 indices using unbiased Philox SR (NaN-safe)."""
+    x = torch.nan_to_num(val_norm.float(), nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
     idx_hi = torch.searchsorted(lut, x).clamp(min=1, max=15)
     idx_lo = idx_hi - 1
     lo_val = lut[idx_lo]
     hi_val = lut[idx_hi]
     prob_hi = ((x - lo_val) / (hi_val - lo_val).clamp_min(1e-8)).clamp(0.0, 1.0)
     u = philox_2x32_uniform(x.shape, device=x.device, step_seed=step_seed)
-    return torch.where(u < prob_hi, idx_hi, idx_lo).to(torch.uint8)
+    res = torch.where(u < prob_hi, idx_hi, idx_lo).to(torch.uint8)
+    return torch.where(torch.isfinite(val_norm), res, torch.zeros_like(res))
 
 
 class MarrAlbus4ClawCerebellum:
@@ -406,18 +441,11 @@ class MarrAlbus4ClawCerebellum:
 
     def _active_granule_ids(self, mossy_64: Tensor, top_m: int) -> Tuple[Tensor, Tensor]:
         m = max(4, min(12, int(top_m)))
-        top_vals, top_idx = torch.topk(mossy_64.abs(), k=m)
-        sorted_pos = torch.argsort(top_idx)
-        s_idx = top_idx[sorted_pos]
+        _, top_idx = torch.topk(mossy_64.abs(), k=m)
+        s_idx, _ = torch.sort(top_idx)
         s_raw = mossy_64[s_idx]
-        idx_cpu = s_idx.detach().cpu().tolist()
-        pos_list = list(itertools.combinations(range(m), 4))
-        tuples = torch.tensor(
-            [[idx_cpu[a], idx_cpu[b], idx_cpu[c], idx_cpu[d]] for a, b, c, d in pos_list],
-            dtype=torch.int64,
-            device=self.device,
-        )
-        pos_t = torch.tensor(pos_list, dtype=torch.long, device=self.device)
+        pos_t = _comb4_pos_table(m, self.device)
+        tuples = s_idx[pos_t]
         g_ids = rank_4claw_tuple(tuples)
         assert isinstance(g_ids, Tensor)
         # RMS-free conjunctive activity preserves bipolar [+2,+2,-2,-2] magnitude while keeping dominant sign.

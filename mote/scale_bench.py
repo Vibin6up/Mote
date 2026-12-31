@@ -130,12 +130,12 @@ def _bench_k512_step(device: torch.device, *, steps_inner: int = 8, n_iters: int
         active = torch.arange(MOTE_V2_K_ACTIVE_MAX, dtype=torch.int32, device=device)
         use_cuda = device.type == "cuda" and torch.cuda.is_available()
         # Warm-up
-        pool.step_sparse(active, steps=steps_inner, use_cuda_kernel=use_cuda)
+        pool.step_sparse(active, steps=steps_inner, use_cuda_kernel=use_cuda, validate_ids=False)
         if use_cuda:
             torch.cuda.synchronize(device)
         t0 = time.perf_counter()
         for _ in range(n_iters):
-            res = pool.step_sparse(active, steps=steps_inner, use_cuda_kernel=use_cuda)
+            res = pool.step_sparse(active, steps=steps_inner, use_cuda_kernel=use_cuda, validate_ids=False)
         if use_cuda:
             torch.cuda.synchronize(device)
         dt = max(1e-9, time.perf_counter() - t0)
@@ -263,10 +263,16 @@ def _bench_codecs(batch_motes: int = 64, *, device: torch.device | str = "cpu") 
         torch.cuda.synchronize(dev)
     dt_v3_slab = max(1e-9, time.perf_counter() - ts0)
 
-    # 6-bit cerebellar pass
-    cb = MarrAlbus4ClawCerebellum(n_cells=65_536, cerebellum_mode=CEREBELLUM_MODE_SPARSE_TERNARY_6BIT)
+    # 6-bit cerebellar pass (device-native)
+    cb = MarrAlbus4ClawCerebellum(n_cells=65_536, cerebellum_mode=CEREBELLUM_MODE_SPARSE_TERNARY_6BIT, device=dev)
+    mossy = torch.randn((64,), generator=gen).to(dev)
+    _ = cb.forward_sparse(mossy)
+    if use_cuda:
+        torch.cuda.synchronize(dev)
     t2 = time.perf_counter()
-    cb_out = cb.forward_sparse(torch.randn((64,), generator=gen))
+    cb_out = cb.forward_sparse(mossy)
+    if use_cuda:
+        torch.cuda.synchronize(dev)
     dt_cb = max(1e-9, time.perf_counter() - t2)
 
     return {

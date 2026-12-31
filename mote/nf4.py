@@ -9,9 +9,10 @@ from typing import Dict, Optional, Tuple
 import torch
 from torch import Tensor
 
-# IEEE-754 float16 minimum positive normal (2^-14): prevents underflow to exact 0.0 during packing
-# and preserves exact exponent-1 halving in bud_nf4_zero_shock.
+# IEEE-754 float16 minimum positive normal (2^-14) and maximum finite (65504.0):
+# prevents underflow to exact 0.0 and overflow to +Inf -> 0 * Inf = NaN during packing.
 FP16_MIN_NORMAL: float = 6.103515625e-5
+FP16_MAX_FINITE: float = 65504.0
 
 # Standard 16-entry NormalFloat4 (Dettmers et al., 2023) quantile codebook; index 7 is exact 0.0.
 NF4_LUT16_LIST: Tuple[float, ...] = (
@@ -97,11 +98,11 @@ def _quantize_to_nf4_indices(
     generator: Optional[torch.Generator] = None,
 ) -> Tensor:
     """Quantize normalized tensor in [-1, 1] to 4-bit NF4 indices [0, 15] (zero 5D broadcast)."""
-    x = torch.clamp(normed.float(), min=-1.0, max=1.0)
+    x = torch.clamp(torch.nan_to_num(normed.float(), nan=0.0, posinf=1.0, neginf=-1.0), min=-1.0, max=1.0)
     if not stochastic_round:
         thr = _nf4_mid15_tensor(x.device)
         idx = torch.bucketize(x, thr, right=False).to(torch.int32)
-        return torch.where(torch.isnan(x), torch.zeros_like(idx), idx)
+        return torch.where(torch.isnan(normed), torch.zeros_like(idx), idx)
 
     idx_hi = torch.searchsorted(lut, x).clamp(min=1, max=15)
     idx_lo = idx_hi - 1
@@ -110,7 +111,8 @@ def _quantize_to_nf4_indices(
     denom = (hi_val - lo_val).clamp_min(1e-8)
     prob_hi = ((x - lo_val) / denom).clamp(0.0, 1.0)
     u = torch.rand(x.shape, device=x.device, dtype=torch.float32, generator=generator)
-    return torch.where(u < prob_hi, idx_hi, idx_lo).to(torch.int32)
+    res = torch.where(u < prob_hi, idx_hi, idx_lo).to(torch.int32)
+    return torch.where(torch.isfinite(normed), res, torch.zeros_like(res))
 
 
 def pack_nf4_uint32(
@@ -127,9 +129,9 @@ def pack_nf4_uint32(
         raise ValueError(f"Element count {flat.numel()} must be divisible by group_size={group_size}.")
 
     n_groups = flat.numel() // group_size
-    grouped = flat.view(n_groups, group_size)
+    grouped = torch.nan_to_num(flat.view(n_groups, group_size), nan=0.0, posinf=FP16_MAX_FINITE, neginf=-FP16_MAX_FINITE)
     absmax = grouped.abs().amax(dim=-1, keepdim=True)
-    scales_fp16 = absmax.squeeze(-1).clamp_min(FP16_MIN_NORMAL).to(torch.float16)
+    scales_fp16 = absmax.squeeze(-1).clamp(min=FP16_MIN_NORMAL, max=FP16_MAX_FINITE).to(torch.float16)
     safe_scales = scales_fp16.float().unsqueeze(-1)
 
     lut = nf4_lut16_tensor(weights.device)
@@ -161,7 +163,7 @@ def unpack_nf4_uint32(
         cols.append(lut[nib.long()])
     vals = torch.stack(cols, dim=-1).reshape(-1)
     n_groups = vals.numel() // group_size
-    grouped = vals.view(n_groups, group_size) * scales_fp16.float().reshape(n_groups, 1)
+    grouped = vals.view(n_groups, group_size) * scales_fp16.to(device=packed_u32.device, dtype=torch.float32).reshape(n_groups, 1)
     return grouped.reshape(orig_shape)
 
 
@@ -176,9 +178,14 @@ def pack_mote_taps_nf4_u32(
     if weights_c_s_t.dim() != 3 or weights_c_s_t.shape[1] != 256 or weights_c_s_t.shape[2] != 6:
         raise ValueError(f"Expected (C, 256, 6), got {tuple(weights_c_s_t.shape)}.")
     c_count = weights_c_s_t.shape[0]
-    warped = weights_c_s_t.detach().float().view(c_count, 8, 32, 6)
+    warped = torch.nan_to_num(
+        weights_c_s_t.detach().float().view(c_count, 8, 32, 6),
+        nan=0.0,
+        posinf=FP16_MAX_FINITE,
+        neginf=-FP16_MAX_FINITE,
+    )
     absmax = warped.abs().amax(dim=(2, 3))
-    scales_fp16 = absmax.clamp_min(FP16_MIN_NORMAL).to(torch.float16)
+    scales_fp16 = absmax.clamp(min=FP16_MIN_NORMAL, max=FP16_MAX_FINITE).to(torch.float16)
     safe_scales = scales_fp16.float().view(c_count, 8, 1, 1)
 
     lut = nf4_lut16_tensor(weights_c_s_t.device)
@@ -214,8 +221,8 @@ def bud_nf4_zero_shock(
     packed_u32: Tensor,
     scales_fp16: Tensor,
 ) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-    """Exact zero-quantization-shock NF4 mitotic budding: clone nibbles, halve fp16 scales."""
-    half_s = (scales_fp16.float() * 0.5).to(torch.float16)
+    """Exact zero-quantization-shock NF4 mitotic budding: clone nibbles, halve fp16 scales safely."""
+    half_s = (scales_fp16.float() * 0.5).clamp(min=FP16_MIN_NORMAL, max=FP16_MAX_FINITE).to(torch.float16)
     return packed_u32.clone(), packed_u32.clone(), half_s, half_s.clone()
 
 
@@ -399,11 +406,13 @@ class AwakePlasticityOverlay:
 
         new_elig = elig_sub[inv]
         if isinstance(mod_gain, Tensor):
-            mg = mod_gain[valid].float().view(-1, 1, 1)
+            mg = mod_gain.to(device=self.device, dtype=torch.float32)
+            mg = mg[valid].view(-1, 1, 1) if mg.dim() > 0 else float(mg.item())
         else:
             mg = float(mod_gain)
         if isinstance(gate_vip_sst, Tensor):
-            gv = gate_vip_sst[valid].float().view(-1, 1, 1)
+            gv = gate_vip_sst.to(device=self.device, dtype=torch.float32)
+            gv = gv[valid].view(-1, 1, 1) if gv.dim() > 0 else float(gv.item())
         else:
             gv = float(gate_vip_sst)
 
@@ -779,8 +788,8 @@ def pack_spinors_nf3_384b(psi_bx256x4: Tensor) -> Tuple[Tensor, Tensor]:
             torch.empty((0, 384), dtype=torch.uint8, device=dev),
             torch.empty((0, 8), dtype=torch.float16, device=dev),
         )
-    grp = psi_f.view(b, 8, 32, 4)
-    scales_fp16 = grp.abs().amax(dim=(2, 3)).clamp_min(FP16_MIN_NORMAL).to(torch.float16)
+    grp = torch.nan_to_num(psi_f.view(b, 8, 32, 4), nan=0.0, posinf=FP16_MAX_FINITE, neginf=-FP16_MAX_FINITE)
+    scales_fp16 = grp.abs().amax(dim=(2, 3)).clamp(min=FP16_MIN_NORMAL, max=FP16_MAX_FINITE).to(torch.float16)
     safe_sc = scales_fp16.float().view(b, 8, 1, 1)
     x = torch.clamp(grp / safe_sc, -1.0, 1.0)
     t0, t1, t2, t3, t4, t5, t6 = NF3_MIDPOINTS_7

@@ -160,10 +160,15 @@ def detect_host_simd_isa() -> str:
 
 def _pack_omega_256x12b(omega_bx256: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
     """Vectorized pack of (B, 256) float32 omega spectra into (B, 384) uint8 (12 bits/spinor)."""
-    om = omega_bx256.detach().float().cpu().reshape(-1, 256)
+    om = torch.nan_to_num(
+        omega_bx256.detach().float().cpu().reshape(-1, 256),
+        nan=0.0,
+        posinf=65504.0,
+        neginf=-65504.0,
+    )
     b = int(om.shape[0])
-    om_min = om.amin(dim=-1)
-    om_span = (om.amax(dim=-1) - om_min).clamp_min(1e-6)
+    om_min = om.amin(dim=-1).clamp(min=-65504.0, max=65504.0)
+    om_span = (om.amax(dim=-1) - om_min).clamp(min=1e-6, max=65504.0)
     # Match quantized fp16 metadata values exactly for reconstruction fidelity
     om_min_f16 = om_min.to(torch.float16)
     om_span_f16 = om_span.to(torch.float16)
@@ -310,10 +315,15 @@ def unpack_mote_batch_from_2560b(rows_bx2560_u8: Tensor) -> Dict[str, Tensor]:
 
 def _pack_u6_256(omega_bx256: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
     """Vectorized pack of (B, 256) float32 omega into (B, 192) uint8 (6 bits/spinor)."""
-    om = omega_bx256.detach().float().cpu().reshape(-1, 256)
+    om = torch.nan_to_num(
+        omega_bx256.detach().float().cpu().reshape(-1, 256),
+        nan=0.0,
+        posinf=65504.0,
+        neginf=-65504.0,
+    )
     b = int(om.shape[0])
-    om_min = om.amin(dim=-1)
-    om_span = (om.amax(dim=-1) - om_min).clamp_min(1e-6)
+    om_min = om.amin(dim=-1).clamp(min=-65504.0, max=65504.0)
+    om_span = (om.amax(dim=-1) - om_min).clamp(min=1e-6, max=65504.0)
     om_min_f16 = om_min.to(torch.float16)
     om_span_f16 = om_span.to(torch.float16)
     om_min_q = om_min_f16.float().unsqueeze(-1)
@@ -369,14 +379,21 @@ def pack_mote_batch_to_1536b_v2(
     if b == 0:
         return out
 
-    lut = nf4_lut16_tensor("cpu")
-    psi_f = psi_bx256x4.detach().float().cpu().reshape(b, 8, 32, 4)
-    psi_absmax = psi_f.abs().amax(dim=(2, 3)).clamp_min(FP16_MIN_NORMAL)
+    from mote.nf4 import _nf4_mid15_tensor
+
+    psi_f = torch.nan_to_num(
+        psi_bx256x4.detach().float().cpu().reshape(b, 8, 32, 4),
+        nan=0.0,
+        posinf=65504.0,
+        neginf=-65504.0,
+    )
+    psi_absmax = psi_f.abs().amax(dim=(2, 3)).clamp(min=FP16_MIN_NORMAL, max=65504.0)
     psi_scales_fp16 = psi_absmax.to(torch.float16)
     safe_ps = psi_scales_fp16.float().view(b, 8, 1, 1)
     psi_norm = torch.clamp(psi_f / safe_ps, -1.0, 1.0)
-    # Nearest NF4 nibble (4 bits per component -> 16 bits per spinor)
-    nib4 = (psi_norm.unsqueeze(-1) - lut).abs().argmin(dim=-1).to(torch.int32).view(b, 256, 4)
+    # Fast O(log 16) bucketize quantization (replaces 5D (B,8,32,4,16) argmin broadcast!).
+    thr = _nf4_mid15_tensor("cpu")
+    nib4 = torch.bucketize(psi_norm, thr, right=False).to(torch.int32).view(b, 256, 4)
     b_lo = (nib4[:, :, 0] | (nib4[:, :, 1] << 4)).to(torch.uint8)
     b_hi = (nib4[:, :, 2] | (nib4[:, :, 3] << 4)).to(torch.uint8)
     out[:, 0:512:2] = b_lo
@@ -522,9 +539,14 @@ def pack_mote_batch_to_4096b_v2(
     psi_bf = psi_bx256x4_bf16.detach().cpu().to(torch.bfloat16).reshape(b, 256, 4).contiguous()
     out[:, :2048] = psi_bf.view(torch.uint8).reshape(b, 2048)
 
-    om = omega_bx256.detach().float().cpu().reshape(b, 256)
-    om_min_f16 = om.amin(dim=-1).to(torch.float16)
-    om_span_f16 = (om.amax(dim=-1) - om.amin(dim=-1)).clamp_min(1e-6).to(torch.float16)
+    om = torch.nan_to_num(
+        omega_bx256.detach().float().cpu().reshape(b, 256),
+        nan=0.0,
+        posinf=65504.0,
+        neginf=-65504.0,
+    )
+    om_min_f16 = om.amin(dim=-1).clamp(min=-65504.0, max=65504.0).to(torch.float16)
+    om_span_f16 = (om.amax(dim=-1) - om.amin(dim=-1)).clamp(min=1e-6, max=65504.0).to(torch.float16)
     d_om_u8 = torch.clamp(
         ((om - om_min_f16.float().unsqueeze(-1)) / om_span_f16.float().clamp_min(1e-6).unsqueeze(-1) * 255.0).round(),
         0,
@@ -668,10 +690,15 @@ def pack_mote_batch_to_768b_v3(
     psi_384, psi_sc_fp16 = pack_spinors_nf3_384b(psi_bx256x4)
     out[:, 320:704] = psi_384
 
-    om_full = omega_bx256.detach().to(device=dev, dtype=torch.float32).reshape(b, 256)
+    om_full = torch.nan_to_num(
+        omega_bx256.detach().to(device=dev, dtype=torch.float32).reshape(b, 256),
+        nan=0.0,
+        posinf=65504.0,
+        neginf=-65504.0,
+    )
     om_warp = om_full.view(b, 8, 32).mean(dim=-1)
-    om_min = om_warp.amin(dim=-1)
-    om_span = (om_warp.amax(dim=-1) - om_min).clamp_min(1e-6)
+    om_min = om_warp.amin(dim=-1).clamp(min=-65504.0, max=65504.0)
+    om_span = (om_warp.amax(dim=-1) - om_min).clamp(min=1e-6, max=65504.0)
     om_min_f16 = om_min.to(torch.float16)
     om_span_f16 = om_span.to(torch.float16)
     d_om_warp_u8 = torch.clamp(
@@ -886,7 +913,15 @@ class MultiTierSlabPager:
         self.awake_mode: bool = True
 
         self.use_cuda = (self.pool.device.type == "cuda") and torch.cuda.is_available()
-        should_pin = self.use_cuda if pin_warm_memory is None else (bool(pin_warm_memory) and self.use_cuda)
+        # Cap auto-pinning at 64 MiB so multi-GiB whole-brain warm slabs never hit RLIMIT_MEMLOCK.
+        _est_slab_bytes = self.warm_ram_capacity_motes * (
+            MOTE_V2_QUIESCENT_BYTES if self.is_v3_hybrid else self.quiescent_bytes
+        )
+        should_pin = (
+            (self.use_cuda and _est_slab_bytes <= 64 * 1024 * 1024)
+            if pin_warm_memory is None
+            else (bool(pin_warm_memory) and self.use_cuda)
+        )
         self.prefetch_stream: Optional[torch.cuda.Stream] = (
             torch.cuda.Stream(device=self.pool.device) if self.use_cuda else None
         )
@@ -1392,10 +1427,12 @@ class MultiTierSlabPager:
                     two_o_val = int(unpacked["two_o_code"][0].item()) & 0xFF
                     self.pool.scales_meta_fp16[target_vs, 17:18].view(torch.uint8)[0] = two_o_val
                     self.pool.nf4_domega_u32[target_vs].copy_(unpacked["nf4_taps_u32"][0].to(dev, non_blocking=True))
-                    self.pool.encode_v2_omega(target_vs, unpacked["omega_256"][0])
                     self.pool.col_area_ids[target_vs].copy_(unpacked["area_id"][0].to(dev, non_blocking=True))
                     self.pool.col_archetypes[target_vs].copy_(unpacked["archetype"][0].to(dev, non_blocking=True))
                     self.pool.col_ahp_mask[target_vs].copy_(unpacked["ahp_mask"][0].to(dev, non_blocking=True))
+                # Encode unpacked omega_256 outside stream-copy block only if missing from metadata.
+                if "om_min_fp16" not in unpacked:
+                    self.pool.encode_v2_omega(target_vs, unpacked["omega_256"][0])
             elif self.is_post_fp32:
                 self.pool.psi_pool_bf16[target_vs].copy_(unpacked["psi"][0].to(dev, dtype=torch.bfloat16))
                 self.pool.scales_meta_fp16[target_vs, :8].copy_(unpacked["scales_fp16"][0].to(dev))
@@ -1489,34 +1526,44 @@ class MultiTierSlabPager:
                     f"Cold NVMe quota exceeded: {projected} B > {self.max_nvme_quota_bytes} B."
                 )
             written_pages: List[int] = []
+            pending_updates: List[Tuple[int, int, int, int]] = []
+            orig_next_cold_page_id = self.next_cold_page_id
+            prev_awake = self.cold_store.awake_mode
             self.cold_store.awake_mode = False
-            self.cold_store.begin_shadow_epoch()
-            for batch_slots in batches:
-                page_id = self.next_cold_page_id
-                self.next_cold_page_id += 1
-                row_blobs: List[bytes] = []
-                gids_b: List[int] = []
-                for ws in batch_slots:
-                    w = int(self._warm_row_width_u8[ws].item())
-                    if w == 1:
-                        row_blobs.append(self.warm_slab_u8[ws, :MOTE_V3_QUIESCENT_BYTES].numpy().tobytes())
-                    else:
-                        row_blobs.append(self.warm_slab_u8[ws].numpy().tobytes())
-                    gids_b.append(self._dec_gid(int(self.warm_owner[ws].item())))
-                ext_bytes, sub_offsets = pack_hybrid_2mib_extent(row_blobs, page_id=page_id)
-                for ws, gid, sub_off in zip(batch_slots, gids_b, sub_offsets):
-                    self.page_table_cold[gid] = encode_cold_extent_ref(
-                        page_id, sub_off, slots_per_extent=MOTES_PER_COLD_EXTENT_V3
-                    )
-                    self.page_table_warm[gid] = -1
-                    self.page_table_warm_width_u8[gid] = 0
-                    self.warm_owner[ws] = -1
-                    self._free_warm_stack.append(ws)
-                self.cold_store.stage_dirty_extent(page_id, ext_bytes)
-                self.cold_bytes_written += EXTENT_ALIGN_BYTES
-                written_pages.append(page_id)
-            self.cold_store.commit_shadow_epoch(external_gate_passed=True)
-            self.cold_store.awake_mode = True
+            try:
+                self.cold_store.begin_shadow_epoch()
+                for b_idx, batch_slots in enumerate(batches):
+                    page_id = orig_next_cold_page_id + b_idx
+                    row_blobs: List[bytes] = []
+                    gids_b: List[int] = []
+                    for ws in batch_slots:
+                        w = int(self._warm_row_width_u8[ws].item())
+                        if w == 1:
+                            row_blobs.append(self.warm_slab_u8[ws, :MOTE_V3_QUIESCENT_BYTES].numpy().tobytes())
+                        else:
+                            row_blobs.append(self.warm_slab_u8[ws].numpy().tobytes())
+                        gids_b.append(self._dec_gid(int(self.warm_owner[ws].item())))
+                    ext_bytes, sub_offsets = pack_hybrid_2mib_extent(row_blobs, page_id=page_id)
+                    for ws, gid, sub_off in zip(batch_slots, gids_b, sub_offsets):
+                        pending_updates.append((ws, gid, page_id, sub_off))
+                    self.cold_store.stage_dirty_extent(page_id, ext_bytes)
+                    written_pages.append(page_id)
+                committed, _, _ = self.cold_store.commit_shadow_epoch(external_gate_passed=True)
+                if not committed:
+                    raise OSError("Hybrid cold shadow epoch failed to commit.")
+            finally:
+                self.cold_store.awake_mode = prev_awake
+            # Only mutate page tables, page counter & free warm slots AFTER commit succeeds!
+            self.next_cold_page_id = orig_next_cold_page_id + len(batches)
+            for ws, gid, page_id, sub_off in pending_updates:
+                self.page_table_cold[gid] = encode_cold_extent_ref(
+                    page_id, sub_off, slots_per_extent=MOTES_PER_COLD_EXTENT_V3
+                )
+                self.page_table_warm[gid] = -1
+                self.page_table_warm_width_u8[gid] = 0
+                self.warm_owner[ws] = -1
+                self._free_warm_stack.append(ws)
+            self.cold_bytes_written += n_extents * EXTENT_ALIGN_BYTES
             return written_pages
 
         n_extents = (len(valid_slots) + self.motes_per_cold_extent - 1) // self.motes_per_cold_extent
@@ -1527,32 +1574,42 @@ class MultiTierSlabPager:
             )
 
         written_pages = []
+        pending_std: List[Tuple[int, int, int, int]] = []
+        orig_next_cold_page_id = self.next_cold_page_id
+        prev_awake = self.cold_store.awake_mode
         self.cold_store.awake_mode = False
-        self.cold_store.begin_shadow_epoch()
-        fmt_ver = 3 if self.is_v3_genomic else (2 if self.is_v2 else 1)
-        for off in range(0, len(valid_slots), self.motes_per_cold_extent):
-            batch_slots = valid_slots[off : off + self.motes_per_cold_extent]
-            page_id = self.next_cold_page_id
-            self.next_cold_page_id += 1
-            buf = bytearray(EXTENT_ALIGN_BYTES)
-            _EXTENT_HDR_STRUCT.pack_into(buf, 0, _EXTENT_MAGIC, fmt_ver, page_id, len(batch_slots))
-            for r_idx, ws in enumerate(batch_slots):
-                pos = COLD_EXTENT_HEADER_BYTES + r_idx * self.quiescent_bytes
-                buf[pos : pos + self.quiescent_bytes] = self.warm_slab_u8[ws].numpy().tobytes()
-                gid = self._dec_gid(int(self.warm_owner[ws].item()))
-                self.page_table_cold[gid] = encode_cold_extent_ref(
-                    page_id, r_idx, slots_per_extent=self.motes_per_cold_extent
-                )
-                self.page_table_warm[gid] = -1
-                self.page_table_warm_width_u8[gid] = 0
-                self.warm_owner[ws] = -1
-                self._free_warm_stack.append(ws)
-            self.cold_store.stage_dirty_extent(page_id, bytes(buf))
-            self.cold_bytes_written += EXTENT_ALIGN_BYTES
-            written_pages.append(page_id)
+        try:
+            self.cold_store.begin_shadow_epoch()
+            fmt_ver = 3 if self.is_v3_genomic else (2 if self.is_v2 else 1)
+            for e_idx, off in enumerate(range(0, len(valid_slots), self.motes_per_cold_extent)):
+                batch_slots = valid_slots[off : off + self.motes_per_cold_extent]
+                page_id = orig_next_cold_page_id + e_idx
+                buf = bytearray(EXTENT_ALIGN_BYTES)
+                _EXTENT_HDR_STRUCT.pack_into(buf, 0, _EXTENT_MAGIC, fmt_ver, page_id, len(batch_slots))
+                for r_idx, ws in enumerate(batch_slots):
+                    pos = COLD_EXTENT_HEADER_BYTES + r_idx * self.quiescent_bytes
+                    buf[pos : pos + self.quiescent_bytes] = self.warm_slab_u8[ws].numpy().tobytes()
+                    gid = self._dec_gid(int(self.warm_owner[ws].item()))
+                    pending_std.append((ws, gid, page_id, r_idx))
+                self.cold_store.stage_dirty_extent(page_id, bytes(buf))
+                written_pages.append(page_id)
 
-        self.cold_store.commit_shadow_epoch(external_gate_passed=True)
-        self.cold_store.awake_mode = True
+            committed, _, _ = self.cold_store.commit_shadow_epoch(external_gate_passed=True)
+            if not committed:
+                raise OSError("Cold shadow epoch failed to commit.")
+        finally:
+            self.cold_store.awake_mode = prev_awake
+        # Only mutate page tables, page counter & free warm slots AFTER commit succeeds!
+        self.next_cold_page_id = orig_next_cold_page_id + n_extents
+        for ws, gid, page_id, r_idx in pending_std:
+            self.page_table_cold[gid] = encode_cold_extent_ref(
+                page_id, r_idx, slots_per_extent=self.motes_per_cold_extent
+            )
+            self.page_table_warm[gid] = -1
+            self.page_table_warm_width_u8[gid] = 0
+            self.warm_owner[ws] = -1
+            self._free_warm_stack.append(ws)
+        self.cold_bytes_written += n_extents * EXTENT_ALIGN_BYTES
         return written_pages
 
     def residency_summary(self) -> Dict[str, int | str]:

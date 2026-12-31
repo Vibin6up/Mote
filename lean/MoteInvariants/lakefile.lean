@@ -21,5 +21,6 @@ lean_lib «MoteInvariants» where
     `OzakiGramFreeGenomicTernaryAndGodement,
     `HypergridPascalGrayAndAnchoring,
     `HalfAddressZeroCarryAndPlasticitySafety,
-    `QuaternionicHopfMinCycAndFermatJetRing
+    `QuaternionicHopfMinCycAndFermatJetRing,
+    `BiphasicCombinatorTesseractAnd3DLaminarVorticity
   ]

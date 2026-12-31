@@ -157,15 +157,16 @@ void mote_laminar_sparse_step_kernel(
 
     const float omega_raw = omega_pool[col_base + tid];
     const float omega_eff = (warp_id == 4 || warp_id == 5) ? (0.25f * omega_raw) : omega_raw;
-    const float fib_t = 0.5f * dt * omega_eff;
+    const float fib_t_raw = 0.5f * dt * omega_eff;
+    const float fib_t = isfinite(fib_t_raw) ? fminf(1e6f, fmaxf(-1e6f, fib_t_raw)) : 0.0f;
     const float fib_inv = __frcp_rn(fmaf(fib_t, fib_t, 1.0f));
     const float rf_w = fmaf(-fib_t, fib_t, 1.0f) * fib_inv;
     const float rf_z = (2.0f * fib_t) * fib_inv;
 
-    const float4 ff_drv = (warp_id <= 1 && areal_ff != nullptr)
+    const float4 ff_drv = (warp_id <= 1 && areal_ff != nullptr && ff_stride >= 64)
         ? areal_ff[area_id * ff_stride + tid]
         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const float4 fb_drv = (warp_id == 4 && areal_fb != nullptr)
+    const float4 fb_drv = (warp_id == 4 && areal_fb != nullptr && fb_stride >= 32)
         ? areal_fb[area_id * fb_stride + lane_id]
         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float fb_energy = fmaf(fb_drv.x, fb_drv.x, fmaf(fb_drv.y, fb_drv.y, fmaf(fb_drv.z, fb_drv.z, fb_drv.w * fb_drv.w)));
@@ -294,9 +295,9 @@ void mote_laminar_sparse_step_kernel(
             psi.w * rf_w + psi.x * rf_z
         );
 
-        // Zero-spinor re-seed prevents permanent trap at Phi == 0.0 (enforcing Theorem 6)
+        // Zero-spinor + NaN/Inf re-seed prevents permanent trap or NaN poisoning (enforcing Theorem 6)
         float phi_raw = fmaf(psi.x, psi.x, fmaf(psi.y, psi.y, fmaf(psi.z, psi.z, psi.w * psi.w)));
-        if (phi_raw < 1e-12f) {
+        if (!(phi_raw >= 1e-12f && isfinite(phi_raw))) {
             psi = make_float4(0.2f, 0.0f, 0.0f, 0.0f);
             phi_raw = 0.04f;
         }
@@ -484,8 +485,10 @@ void mote_laminar_sparse_step_v2_kernel(
     const int64_t meta_base = static_cast<int64_t>(col_id) * 512LL;
     const float w_scale = __half2float(scales_meta_fp16[meta_base + warp_id]);
     const float w_out_s = __half2float(scales_meta_fp16[meta_base + 8]);
-    const float om_min = __half2float(scales_meta_fp16[meta_base + 9]);
-    const float om_span = __half2float(scales_meta_fp16[meta_base + 10]);
+    const float om_min_raw = __half2float(scales_meta_fp16[meta_base + 9]);
+    const float om_span_raw = __half2float(scales_meta_fp16[meta_base + 10]);
+    const float om_min = isfinite(om_min_raw) ? om_min_raw : 0.0f;
+    const float om_span = isfinite(om_span_raw) ? om_span_raw : 0.0f;
 
     const int64_t col_base = static_cast<int64_t>(col_id) * 256LL;
     const int64_t psi_off = (col_base + tid) * 4LL;
@@ -500,15 +503,16 @@ void mote_laminar_sparse_step_v2_kernel(
     const uint32_t d_om_u8 = (packed_word >> 24) & 0xFFu;
     const float omega_raw = fmaf(static_cast<float>(d_om_u8) * (1.0f / 255.0f), om_span, om_min);
     const float omega_eff = (warp_id == 4 || warp_id == 5) ? (0.25f * omega_raw) : omega_raw;
-    const float fib_t = 0.5f * dt * omega_eff;
+    const float fib_t_raw = 0.5f * dt * omega_eff;
+    const float fib_t = isfinite(fib_t_raw) ? fminf(1e6f, fmaxf(-1e6f, fib_t_raw)) : 0.0f;
     const float fib_inv = __frcp_rn(fmaf(fib_t, fib_t, 1.0f));
     const float rf_w = fmaf(-fib_t, fib_t, 1.0f) * fib_inv;
     const float rf_z = (2.0f * fib_t) * fib_inv;
 
-    const float4 ff_drv = (warp_id <= 1 && areal_ff != nullptr)
+    const float4 ff_drv = (warp_id <= 1 && areal_ff != nullptr && ff_stride >= 64)
         ? areal_ff[area_id * ff_stride + tid]
         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const float4 fb_drv = (warp_id == 4 && areal_fb != nullptr)
+    const float4 fb_drv = (warp_id == 4 && areal_fb != nullptr && fb_stride >= 32)
         ? areal_fb[area_id * fb_stride + lane_id]
         : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float fb_energy = fmaf(fb_drv.x, fb_drv.x, fmaf(fb_drv.y, fb_drv.y, fmaf(fb_drv.z, fb_drv.z, fb_drv.w * fb_drv.w)));
@@ -794,6 +798,7 @@ extern "C" int mote_configure_l2_persist(
     int device_id,
     cudaStream_t stream
 ) {
+    if (tier0_ptr == nullptr || tier0_bytes == 0) return 0;
     cudaError_t err = cudaSetDevice(device_id);
     if (err != cudaSuccess) return static_cast<int>(err);
 
