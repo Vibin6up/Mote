@@ -433,3 +433,189 @@ def inflate_quiescent_2560b_psi(blob: bytes, device: torch.device | str = "cpu")
     hdr = raw[1024:1152].clone()
     nf4 = raw[1152:2560].clone()
     return psi_i8.reshape(256, 4).to(device), hdr.to(device), nf4.to(device)
+
+
+# ---------------------------------------------------------------------------
+# QCPF v2.0.0 Module 24: 2D Hypergrid t1+t2-1 Anchor Skeleton & 3D Pairwise
+# ---------------------------------------------------------------------------
+
+
+def _hg_qmul(a: Tensor, b: Tensor) -> Tensor:
+    aw, ax, ay, az = a.unbind(dim=-1)
+    bw, bx, by, bz = b.unbind(dim=-1)
+    return torch.stack(
+        (
+            aw * bw - ax * bx - ay * by - az * bz,
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+        ),
+        dim=-1,
+    )
+
+
+def _hg_qconj(q: Tensor) -> Tensor:
+    return torch.cat((q[..., :1], -q[..., 1:]), dim=-1)
+
+
+class Hypergrid2DAnchorSkeleton:
+    """2D Hypergrid `V_2`-free spanning-tree canonical L-chain (`canonChain2`) anchor table.
+
+    Stores ONLY `t1 + t2 - 1` anchor entries (`(x, 0)` for `x in [0, t1)` and `(t1 - 1, y)`
+    for `y in [0, t2)` sharing pivot `(t1 - 1, 0)`):
+      - `[8]x[8]`:     `15` vs `64`     (`4.27x` compression)
+      - `[64]x[64]`:   `127` vs `4,096` (`32.25x` compression)
+      - `[256]x[256]`: `511` vs `65,536` (`128.25x` compression)
+    Recovers any `(x, y)` in uniform **depth 2** (exact additive log-gain or flat `SU(2)` rotor).
+    """
+
+    def __init__(self, row_col0: Tensor, rowlast_col: Tensor) -> None:
+        if row_col0.shape[0] <= 0 or rowlast_col.shape[0] <= 0:
+            raise ValueError("Hypergrid dimensions t1, t2 must be positive.")
+        if tuple(row_col0.shape[1:]) != tuple(rowlast_col.shape[1:]):
+            raise ValueError(
+                f"Anchor feature shapes mismatch: {tuple(row_col0.shape[1:])} vs {tuple(rowlast_col.shape[1:])}."
+            )
+        self.t1 = int(row_col0.shape[0])
+        self.t2 = int(rowlast_col.shape[0])
+        self.row_col0 = row_col0.clone()
+        self.rowlast_col = rowlast_col.clone()
+        # Keep pivot consistent at (t1 - 1, 0)
+        self.rowlast_col[0].copy_(self.row_col0[self.t1 - 1])
+
+    @classmethod
+    def from_full_grid(cls, grid_t1_t2: Tensor) -> "Hypergrid2DAnchorSkeleton":
+        t1 = int(grid_t1_t2.shape[0])
+        return cls(grid_t1_t2[:, 0], grid_t1_t2[t1 - 1, :])
+
+    @property
+    def anchor_count(self) -> int:
+        return self.t1 + self.t2 - 1
+
+    @property
+    def full_grid_count(self) -> int:
+        return self.t1 * self.t2
+
+    @property
+    def compression_ratio(self) -> float:
+        return float(self.full_grid_count) / float(self.anchor_count)
+
+    @staticmethod
+    def bipartite_forest_saturation_limit(t1: int, t2: int) -> int:
+        a, b = int(t1), int(t2)
+        return 0 if (a <= 0 or b <= 0) else a + b - 1
+
+    @staticmethod
+    def has_induced_v2_poset(cells: Sequence[Tuple[int, int]]) -> bool:
+        """Exact induced `V_2` fork detector (`a < b`, `a < c`, `b || c` in 2D product poset)."""
+        n = len(cells)
+        for i in range(n):
+            x0, y0 = cells[i]
+            for j in range(n):
+                if j == i:
+                    continue
+                x1, y1 = cells[j]
+                if not (x0 <= x1 and y0 <= y1 and (x0 < x1 or y0 < y1)):
+                    continue
+                for k in range(j + 1, n):
+                    if k == i:
+                        continue
+                    x2, y2 = cells[k]
+                    if not (x0 <= x2 and y0 <= y2 and (x0 < x2 or y0 < y2)):
+                        continue
+                    if not ((x1 <= x2 and y1 <= y2) or (x2 <= x1 and y2 <= y1)):
+                        return True
+        return False
+
+    def _check_idx(self, x_idx: int, y_idx: int) -> Tuple[int, int]:
+        xi, yi = int(x_idx), int(y_idx)
+        if not (0 <= xi < self.t1 and 0 <= yi < self.t2):
+            raise IndexError(f"Hypergrid index ({xi}, {yi}) out of range [0, {self.t1}) x [0, {self.t2}).")
+        return xi, yi
+
+    def recover_additive(self, x_idx: int, y_idx: int) -> Tensor:
+        """Depth-2 additive cross-ratio recovery `M(x, 0) + M(t1-1, y) - M(t1-1, 0)`."""
+        xi, yi = self._check_idx(x_idx, y_idx)
+        return self.row_col0[xi] + self.rowlast_col[yi] - self.row_col0[self.t1 - 1]
+
+    def recover_full_grid(self) -> Tensor:
+        pivot = self.row_col0[self.t1 - 1]
+        a = self.row_col0.unsqueeze(1)
+        b = self.rowlast_col.unsqueeze(0)
+        return a + b - pivot
+
+    def recover_su2_rotor(self, x_idx: int, y_idx: int) -> Tensor:
+        """Depth-2 non-Abelian `SU(2)` flat-gauge recovery `g_x * g_last^* * h_y / ||g_last||^2`."""
+        xi, yi = self._check_idx(x_idx, y_idx)
+        if int(self.row_col0.shape[-1]) != 4:
+            raise ValueError(f"recover_su2_rotor requires trailing dim 4, got {tuple(self.row_col0.shape)}.")
+        gx = self.row_col0[xi].to(torch.float64)
+        gl = self.row_col0[self.t1 - 1].to(torch.float64)
+        hy = self.rowlast_col[yi].to(torch.float64)
+        nsq = (gl * gl).sum(dim=-1, keepdim=True)
+        if bool((nsq <= 1e-12).any().item()):
+            raise ValueError("Degenerate zero-norm SU(2) pivot in Hypergrid2DAnchorSkeleton.")
+        return _hg_qmul(gx, _hg_qmul(_hg_qconj(gl), hy)) / nsq
+
+    def detect_v2_novelty(
+        self,
+        x_idx: int,
+        y_idx: int,
+        observed_val: Tensor | float,
+        *,
+        threshold: float = 0.15,
+    ) -> Dict[str, object]:
+        """Flag non-factorizable `V_2` novelty whenever observation diverges from depth-2 skeleton."""
+        pred = self.recover_additive(x_idx, y_idx)
+        p_dt = torch.float64 if pred.dtype == torch.float64 else torch.float32
+        obs = torch.as_tensor(observed_val, dtype=p_dt, device=pred.device)
+        if tuple(obs.shape) != tuple(pred.shape):
+            raise ValueError(f"observed_val shape {tuple(obs.shape)} != predicted shape {tuple(pred.shape)}.")
+        if not bool(torch.isfinite(obs).all().item()):
+            return {"is_novel_v2": True, "residual": float("inf"), "threshold": float(threshold), "predicted": pred}
+        residual = float((obs - pred.to(p_dt)).norm().item())
+        return {
+            "is_novel_v2": residual > float(threshold),
+            "residual": residual,
+            "threshold": float(threshold),
+            "predicted": pred,
+        }
+
+
+class Hypergrid3DPairwiseAnchorRouter:
+    """Factor 3D `[K] x [K] x [K]` PKM anchor calibration pairwise into two 2D skeletons."""
+
+    def __init__(self, skel_01: Hypergrid2DAnchorSkeleton, skel_12: Hypergrid2DAnchorSkeleton) -> None:
+        if skel_01.t2 != skel_12.t1:
+            raise ValueError(f"Shared axis mismatch: skel_01.t2={skel_01.t2} != skel_12.t1={skel_12.t1}.")
+        self.skel_01 = skel_01
+        self.skel_12 = skel_12
+
+    @classmethod
+    def from_full_volume(cls, vol_t1_t2_t3: Tensor) -> "Hypergrid3DPairwiseAnchorRouter":
+        """Build consistent pairwise 2D skeletons from slices `M[:, :, 0]` and `M[-1, :, :]`."""
+        skel_01 = Hypergrid2DAnchorSkeleton.from_full_grid(vol_t1_t2_t3[:, :, 0])
+        skel_12 = Hypergrid2DAnchorSkeleton.from_full_grid(vol_t1_t2_t3[-1, :, :])
+        return cls(skel_01, skel_12)
+
+    @property
+    def anchor_count(self) -> int:
+        return self.skel_01.anchor_count + self.skel_12.anchor_count
+
+    @property
+    def full_volume_count(self) -> int:
+        return self.skel_01.t1 * self.skel_01.t2 * self.skel_12.t2
+
+    @property
+    def compression_ratio(self) -> float:
+        return float(self.full_volume_count) / float(self.anchor_count)
+
+    def recover_pairwise(self, i0: int, i1: int, i2: int) -> Tensor:
+        """Cancellation-free depth-3 pairwise recovery `A_01(i0, i1) + (A_12(t1-1, i2) - A_12(t1-1, 0))`."""
+        k1 = self.skel_12.t1 - 1
+        i2_c = int(i2)
+        if not (0 <= i2_c < self.skel_12.t2):
+            raise IndexError(f"Hypergrid z index {i2_c} out of range [0, {self.skel_12.t2}).")
+        return self.skel_01.recover_additive(i0, i1) + (
+            self.skel_12.rowlast_col[i2_c] - self.skel_12.row_col0[k1]
+        )

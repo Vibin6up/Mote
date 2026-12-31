@@ -611,3 +611,176 @@ def oct8_spin8_triality_check(x: Tensor, y: Tensor, z: Tensor, *, tol: float = 1
         "err_right": err_r,
         "scale": scale,
     }
+
+
+# ---------------------------------------------------------------------------
+# QCPF v1.5.0 Module 23: 4D SU(2) Godement framing & zero-bias [Maybe Spinor]
+# ---------------------------------------------------------------------------
+
+_MAYBE_MAGIC_BF16 = b"MSPB"
+_MAYBE_MAGIC_FP32 = b"MSPF"
+_MAYBE_HDR = struct.Struct("<4sHHI")  # magic, n_total, n_active, crc32
+_MAYBE_HDR_PREFIX = struct.Struct("<4sHH")  # authenticated header prefix (magic, n_total, n_active)
+
+
+def godement_su2_interchange_step(
+    u_left_4: Tensor,
+    psi_wire_4: Tensor,
+    r_right_4: Tensor,
+) -> Dict[str, Tensor | float]:
+    """Verify associative 4D `SU(2)` Godement callosal framing `(u * psi) * r == u * (psi * r)`.
+
+    Reports exact float64 interchange defect (so BF16/FP16/FP32 inputs don't produce spurious
+    mantissa rounding error) and contrasts it against the 8D octonion associator tear `= 2.0`.
+    """
+    for name, t in (("u_left_4", u_left_4), ("psi_wire_4", psi_wire_4), ("r_right_4", r_right_4)):
+        if t.dim() < 1 or int(t.shape[-1]) != 4:
+            raise ValueError(f"Expected {name} trailing dim == 4, got {tuple(t.shape)}.")
+    dev = u_left_4.device
+    p_t = psi_wire_4.to(device=dev)
+    r_t = r_right_4.to(device=dev)
+    res_dtype = torch.promote_types(torch.promote_types(u_left_4.dtype, p_t.dtype), r_t.dtype)
+    if not res_dtype.is_floating_point:
+        res_dtype = torch.float32
+    lhs = _qmul_cd(_qmul_cd(u_left_4.to(res_dtype), p_t.to(res_dtype)), r_t.to(res_dtype))
+    if lhs.numel() == 0:
+        defect = 0.0
+    else:
+        u64, p64, r64 = u_left_4.detach().to(torch.float64), p_t.detach().to(torch.float64), r_t.detach().to(torch.float64)
+        lhs64 = _qmul_cd(_qmul_cd(u64, p64), r64)
+        rhs64 = _qmul_cd(u64, _qmul_cd(p64, r64))
+        defect = float((lhs64 - rhs64).abs().max().item())
+    e1 = torch.zeros((8,), dtype=torch.float64)
+    e2 = torch.zeros((8,), dtype=torch.float64)
+    e4 = torch.zeros((8,), dtype=torch.float64)
+    e1[1] = 1.0
+    e2[2] = 1.0
+    e4[4] = 1.0
+    oct_tear = float(octonion_associator(e1, e2, e4).norm().item())
+    return {
+        "result": lhs,
+        "interchange_defect": defect,
+        "octonion_8d_tear_ref": oct_tear,
+    }
+
+
+def pack_sparse_maybe_spinors(
+    spinors_nx4: Tensor,
+    *,
+    active_eps: float = 1e-7,
+    use_bf16: bool = True,
+) -> bytes:
+    """Zero-bias distributive `[Maybe Spinor] -> SparsePacket` wire compaction (`4x-12x` smaller).
+
+    Header `<4sHHI` (12 B): `magic` (`MSPB` BF16 8 B/active or `MSPF` FP32 16 B/active),
+    `n_total`, `n_active`, `crc32` over `(magic, n_total, n_active) + payload`. Inactive slots
+    transmit `0 B`; non-finite NaN/Inf inputs raise `ValueError`.
+    """
+    if spinors_nx4.dim() != 2 or int(spinors_nx4.shape[1]) != 4:
+        raise ValueError(f"Expected (N, 4) spinor tensor, got {tuple(spinors_nx4.shape)}.")
+    eps = float(active_eps)
+    if not math.isfinite(eps) or eps < 0.0:
+        raise ValueError(f"active_eps must be finite and non-negative, got {active_eps}.")
+    s = spinors_nx4.detach().cpu().float()
+    if not bool(torch.isfinite(s).all().item()):
+        raise ValueError("Cannot pack non-finite NaN/Inf spinors.")
+    n_total = int(s.shape[0])
+    if n_total > 65_535:
+        raise ValueError(f"n_total={n_total} exceeds uint16 limit 65,535.")
+    active_mask = s.abs().amax(dim=-1) > eps
+    active_idx = active_mask.nonzero(as_tuple=False).reshape(-1)
+    n_active = int(active_idx.numel())
+    magic = _MAYBE_MAGIC_BF16 if use_bf16 else _MAYBE_MAGIC_FP32
+    if n_active == 0:
+        body = b""
+    else:
+        idx_bytes = active_idx.to(torch.uint16).contiguous().numpy().astype("<u2", copy=False).tobytes()
+        vals = s[active_idx].contiguous()
+        if use_bf16:
+            vals_bf = vals.to(torch.bfloat16)
+            if not bool(torch.isfinite(vals_bf.float()).all().item()):
+                raise ValueError("BF16 overflow packing sparse spinor values.")
+            val_bytes = vals_bf.contiguous().view(torch.uint8).numpy().tobytes()
+        else:
+            val_bytes = vals.to(torch.float32).contiguous().view(torch.uint8).numpy().tobytes()
+        body = idx_bytes + val_bytes
+    hdr_prefix = _MAYBE_HDR_PREFIX.pack(magic, n_total, n_active)
+    crc = zlib.crc32(hdr_prefix + body) & 0xFFFFFFFF
+    return _MAYBE_HDR.pack(magic, n_total, n_active, crc) + body
+
+
+def unpack_sparse_maybe_spinors(
+    packet: bytes,
+    *,
+    device: torch.device | str = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> Tensor:
+    """Verify full-header+body CRC32 and unpack a zero-bias `[Maybe Spinor]` sparse packet."""
+    if len(packet) < _MAYBE_HDR.size:
+        raise ValueError(f"Truncated Maybe-Spinor packet ({len(packet)} B < {_MAYBE_HDR.size} B).")
+    magic, n_total, n_active, expected_crc = _MAYBE_HDR.unpack_from(packet, 0)
+    if magic == _MAYBE_MAGIC_BF16:
+        val_elem_b = 2
+        val_dtype = torch.bfloat16
+    elif magic == _MAYBE_MAGIC_FP32:
+        val_elem_b = 4
+        val_dtype = torch.float32
+    else:
+        raise ValueError(f"Invalid Maybe-Spinor magic: {magic!r}.")
+    if n_active > n_total:
+        raise ValueError(f"Maybe-Spinor n_active={n_active} exceeds n_total={n_total}.")
+    body = packet[_MAYBE_HDR.size :]
+    expected_len = n_active * (2 + 4 * val_elem_b)
+    if len(body) != expected_len:
+        raise ValueError(f"Maybe-Spinor payload length {len(body)} != expected {expected_len}.")
+    hdr_prefix = _MAYBE_HDR_PREFIX.pack(magic, n_total, n_active)
+    if (zlib.crc32(hdr_prefix + body) & 0xFFFFFFFF) != expected_crc:
+        raise ValueError("CRC32 mismatch on Maybe-Spinor sparse packet.")
+    out = torch.zeros((n_total, 4), dtype=dtype, device=device)
+    if n_active > 0:
+        idx_raw = body[: n_active * 2]
+        val_raw = body[n_active * 2 :]
+        idx = torch.tensor(struct.unpack(f"<{n_active}H", idx_raw), dtype=torch.long)
+        if bool((idx >= n_total).any().item()):
+            raise IndexError("Maybe-Spinor active index out of range.")
+        if n_active > 1 and not bool((idx[1:] > idx[:-1]).all().item()):
+            if int(torch.unique(idx).numel()) != n_active:
+                raise ValueError("Duplicate active indices in Maybe-Spinor packet.")
+        vals = torch.frombuffer(bytearray(val_raw), dtype=torch.uint8).view(val_dtype).reshape(n_active, 4)
+        if not bool(torch.isfinite(vals.float()).all().item()):
+            raise ValueError("Non-finite NaN/Inf payload in Maybe-Spinor packet.")
+        out[idx.to(device)] = vals.to(device=device, dtype=dtype)
+    return out
+
+
+def sparse_zero_bias_linear(
+    weight_out_x_n: Tensor,
+    packet_or_spinors: bytes | bytearray | memoryview | Tensor,
+    *,
+    active_eps: float = 1e-7,
+) -> Tensor:
+    """Distributive zero-bias linear map `W @ x` summing exclusively over active (`Just`) slots."""
+    if weight_out_x_n.dim() != 2:
+        raise ValueError(f"Expected 2D weight_out_x_n (out, N), got shape {tuple(weight_out_x_n.shape)}.")
+    out_dtype = (
+        weight_out_x_n.dtype
+        if weight_out_x_n.is_floating_point() and weight_out_x_n.dtype in (torch.float32, torch.float64)
+        else torch.float32
+    )
+    w = weight_out_x_n.detach().to(dtype=out_dtype)
+    if isinstance(packet_or_spinors, (bytes, bytearray, memoryview)):
+        x = unpack_sparse_maybe_spinors(bytes(packet_or_spinors), device=w.device, dtype=out_dtype)
+    else:
+        x = packet_or_spinors.detach().to(device=w.device, dtype=out_dtype)
+    if x.dim() not in (1, 2):
+        raise ValueError(f"Expected 1D (N,) or 2D (N, D) spinors, got shape {tuple(x.shape)}.")
+    if int(w.shape[1]) != int(x.shape[0]):
+        raise ValueError(f"Shape mismatch: weight cols {w.shape[1]} != input slots {x.shape[0]}.")
+    if not bool(torch.isfinite(x).all().item()):
+        raise ValueError("Non-finite NaN/Inf values in sparse_zero_bias_linear input.")
+    eps = max(0.0, float(active_eps))
+    slot_mag = x.abs() if x.dim() == 1 else x.abs().amax(dim=-1)
+    active = (slot_mag > eps).nonzero(as_tuple=False).reshape(-1)
+    if active.numel() == 0:
+        return torch.zeros((int(w.shape[0]), *x.shape[1:]), dtype=out_dtype, device=w.device)
+    return w[:, active] @ x[active]

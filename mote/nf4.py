@@ -453,3 +453,224 @@ class AwakePlasticityOverlay:
         self.delta_w_bf16[awake_slot].zero_()
         self.elig_bf16[awake_slot].zero_()
         return delta_norm
+
+
+# ---------------------------------------------------------------------------
+# QCPF v1.5.0 / v2.0.0 Genomic-Ternary (768 B/Mote = 3.0 B/n) codec helpers
+# ---------------------------------------------------------------------------
+
+# 8-entry symmetric Lloyd-Max NormalFloat3 codebook (3 bits/component -> 4 x NF3 = 12 bits/spinor)
+NF3_LUT8_LIST: Tuple[float, ...] = (
+    -1.0,
+    -0.58,
+    -0.28,
+    -0.09,
+    0.09,
+    0.28,
+    0.58,
+    1.0,
+)
+
+_POW3_6: Tuple[int, ...] = (1, 3, 9, 27, 81, 243)
+
+
+def nf3_lut8_tensor(device: torch.device | str = "cpu") -> Tensor:
+    return torch.tensor(NF3_LUT8_LIST, dtype=torch.float32, device=device)
+
+
+def ternary_deadzone_snap(delta: Tensor, tau: Tensor | float) -> Tensor:
+    """Odd-antisymmetric ternary dead-zone snap mapping R -> {-1, 0, +1} (`int8`).
+
+    - `delta >=  tau` -> `+1`
+    - `delta <= -tau` -> `-1`
+    - `|delta| < tau` -> `0` (sparse silent consolidation)
+    Satisfies `snap(-d) == -snap(d)` identically for all `tau > 0`.
+    """
+    d = delta.detach().float()
+    t = torch.as_tensor(tau, dtype=torch.float32, device=d.device)
+    if not bool((t > 0.0).all().item()):
+        raise ValueError("ternary_deadzone_snap threshold tau must be strictly positive and finite.")
+    out = torch.zeros(d.shape, dtype=torch.int8, device=d.device)
+    out = torch.where(d >= t, torch.ones_like(out), out)
+    out = torch.where(d <= -t, -torch.ones_like(out), out)
+    return out
+
+
+def pack_base3_6tap_10bit(ternary_bx256x6: Tensor) -> Tensor:
+    """Losslessly pack `(B, 256, 6)` ternary taps `{-1, 0, +1}` into `(B, 320)` `uint8`.
+
+    Uses exact base-3 encoding (`3^6 = 729 < 1,024 = 2^10`) packing 4 x 10-bit codes into
+    5 bytes across 64 groups (`64 * 5 = 320 B/Mote`, zero wasted code space).
+    """
+    t = ternary_bx256x6.detach().cpu().to(torch.int64)
+    if t.dim() != 3 or int(t.shape[1]) != 256 or int(t.shape[2]) != 6:
+        raise ValueError(f"Expected (B, 256, 6) ternary tensor, got {tuple(t.shape)}.")
+    b = int(t.shape[0])
+    if b == 0:
+        return torch.empty((0, 320), dtype=torch.uint8)
+    if bool(((t < -1) | (t > 1)).any().item()):
+        raise ValueError("Ternary taps must lie strictly in {-1, 0, +1}.")
+    digits = t + 1  # {0, 1, 2}
+    pows = torch.tensor(_POW3_6, dtype=torch.int64)
+    codes = (digits * pows.view(1, 1, 6)).sum(dim=-1)  # (B, 256) in [0, 728]
+    c4 = codes.view(b, 64, 4)
+    c0, c1, c2, c3 = c4[:, :, 0], c4[:, :, 1], c4[:, :, 2], c4[:, :, 3]
+    out = torch.empty((b, 320), dtype=torch.uint8)
+    out[:, 0::5] = (c0 & 0xFF).to(torch.uint8)
+    out[:, 1::5] = (((c0 >> 8) & 0x03) | ((c1 & 0x3F) << 2)).to(torch.uint8)
+    out[:, 2::5] = (((c1 >> 6) & 0x0F) | ((c2 & 0x0F) << 4)).to(torch.uint8)
+    out[:, 3::5] = (((c2 >> 4) & 0x3F) | ((c3 & 0x03) << 6)).to(torch.uint8)
+    out[:, 4::5] = ((c3 >> 2) & 0xFF).to(torch.uint8)
+    return out
+
+
+def unpack_base3_6tap_10bit(packed_bx320_u8: Tensor) -> Tensor:
+    """Losslessly unpack `(B, 320)` `uint8` base-3 10-bit codes -> `(B, 256, 6)` `int8`."""
+    raw = packed_bx320_u8.detach().cpu().contiguous()
+    if raw.dim() != 2 or int(raw.shape[1]) != 320:
+        raise ValueError(f"Expected (B, 320) uint8 tensor, got {tuple(raw.shape)}.")
+    b = int(raw.shape[0])
+    if b == 0:
+        return torch.empty((0, 256, 6), dtype=torch.int8)
+    b0 = raw[:, 0::5].to(torch.int64)
+    b1 = raw[:, 1::5].to(torch.int64)
+    b2 = raw[:, 2::5].to(torch.int64)
+    b3 = raw[:, 3::5].to(torch.int64)
+    b4 = raw[:, 4::5].to(torch.int64)
+    c0 = b0 | ((b1 & 0x03) << 8)
+    c1 = ((b1 >> 2) & 0x3F) | ((b2 & 0x0F) << 6)
+    c2 = ((b2 >> 4) & 0x0F) | ((b3 & 0x3F) << 4)
+    c3 = ((b3 >> 6) & 0x03) | (b4 << 2)
+    codes = torch.stack((c0, c1, c2, c3), dim=-1).reshape(b, 256)
+    if bool((codes >= 729).any().item()):
+        raise ValueError("Invalid base-3 10-bit code >= 729 encountered during unpack.")
+    pows = torch.tensor(_POW3_6, dtype=torch.int64).view(1, 1, 6)
+    digits = (codes.unsqueeze(-1) // pows) % 3
+    return (digits - 1).to(torch.int8)
+
+
+def pack_spinors_nf3_384b(psi_bx256x4: Tensor) -> Tuple[Tensor, Tensor]:
+    """Pack `(B, 256, 4)` spinors into `(B, 384)` `uint8` (`4 x NF3` = `12 bits/n`) + `(B, 8)` `FP16` scales."""
+    if psi_bx256x4.dim() != 3 or int(psi_bx256x4.shape[1]) != 256 or int(psi_bx256x4.shape[2]) != 4:
+        raise ValueError(f"Expected (B, 256, 4) spinor tensor, got {tuple(psi_bx256x4.shape)}.")
+    psi_f = psi_bx256x4.detach().float().cpu()
+    b = int(psi_f.shape[0])
+    if b == 0:
+        return torch.empty((0, 384), dtype=torch.uint8), torch.empty((0, 8), dtype=torch.float16)
+    lut = nf3_lut8_tensor("cpu")
+    grp = psi_f.view(b, 8, 32, 4)
+    scales_fp16 = grp.abs().amax(dim=(2, 3)).clamp_min(FP16_MIN_NORMAL).to(torch.float16)
+    safe_sc = scales_fp16.float().view(b, 8, 1, 1)
+    normed = torch.clamp(grp / safe_sc, -1.0, 1.0)
+    idx = (normed.unsqueeze(-1) - lut).abs().argmin(dim=-1).to(torch.int32).reshape(b, 128, 8)
+    # Pack 8 x 3-bit indices (24 bits) into 3 bytes (128 * 3 = 384 B).
+    i0, i1, i2, i3 = idx[:, :, 0], idx[:, :, 1], idx[:, :, 2], idx[:, :, 3]
+    i4, i5, i6, i7 = idx[:, :, 4], idx[:, :, 5], idx[:, :, 6], idx[:, :, 7]
+    out = torch.empty((b, 384), dtype=torch.uint8)
+    out[:, 0::3] = (i0 | (i1 << 3) | ((i2 & 0x03) << 6)).to(torch.uint8)
+    out[:, 1::3] = (((i2 >> 2) & 0x01) | (i3 << 1) | (i4 << 4) | ((i5 & 0x01) << 7)).to(torch.uint8)
+    out[:, 2::3] = (((i5 >> 1) & 0x03) | (i6 << 2) | (i7 << 5)).to(torch.uint8)
+    return out, scales_fp16
+
+
+def unpack_spinors_nf3_384b(packed_bx384_u8: Tensor, psi_scales_bx8_fp16: Tensor) -> Tensor:
+    """Unpack `(B, 384)` `uint8` `4 x NF3` spinors + `(B, 8)` `FP16` scales -> `(B, 256, 4)` `float32`."""
+    raw = packed_bx384_u8.detach().cpu().contiguous()
+    if raw.dim() != 2 or int(raw.shape[1]) != 384:
+        raise ValueError(f"Expected (B, 384) uint8 tensor, got {tuple(raw.shape)}.")
+    b = int(raw.shape[0])
+    if b == 0:
+        return torch.empty((0, 256, 4), dtype=torch.float32)
+    lut = nf3_lut8_tensor("cpu")
+    b0 = raw[:, 0::3].to(torch.int32)
+    b1 = raw[:, 1::3].to(torch.int32)
+    b2 = raw[:, 2::3].to(torch.int32)
+    i0 = b0 & 0x07
+    i1 = (b0 >> 3) & 0x07
+    i2 = ((b0 >> 6) & 0x03) | ((b1 & 0x01) << 2)
+    i3 = (b1 >> 1) & 0x07
+    i4 = (b1 >> 4) & 0x07
+    i5 = ((b1 >> 7) & 0x01) | ((b2 & 0x03) << 1)
+    i6 = (b2 >> 2) & 0x07
+    i7 = (b2 >> 5) & 0x07
+    idx = torch.stack((i0, i1, i2, i3, i4, i5, i6, i7), dim=-1).reshape(b, 8, 32, 4).long()
+    sc = psi_scales_bx8_fp16.detach().cpu().float().reshape(b, 8, 1, 1)
+    return (lut[idx] * sc).reshape(b, 256, 4)
+
+
+def _base_laminar_taps_cpu() -> Tensor:
+    """Canonical (256, 6) laminar microcircuit NF4 base weights (exact match to column_engine default)."""
+    lut = nf4_lut16_tensor("cpu")
+    w = torch.zeros((256, 6), dtype=torch.float32)
+    for tid in range(256):
+        warp = tid >> 5
+        nibs = [7, 7, 7, 7, 7, 7]
+        if warp <= 5:
+            nibs[0] = 9
+            nibs[1] = 9
+        if warp in (2, 3, 4, 5):
+            nibs[4] = 13
+        if warp in (0, 1):
+            nibs[5] = 10
+        for k in range(6):
+            w[tid, k] = lut[nibs[k]] * 0.25
+    return w
+
+
+_BASE_LAMINAR_TAPS_CPU: Tensor = _base_laminar_taps_cpu()
+_W_DNA_PRIOR_CACHE: Dict[Tuple[int, int, int], Tensor] = {}
+
+
+def genomic_w_dna_prior(
+    area_id: Tensor | int,
+    archetype: Tensor | int,
+    *,
+    device: torch.device | str = "cpu",
+    genome_key: int = 0x51A7BEEF,
+) -> Tensor:
+    """Deterministic zero-byte (`0 B`) Philox genomic bottleneck prior `w_DNA`.
+
+    Returns `(256, 6)` float32 for scalar `int` inputs or `(B, 256, 6)` for 1-D batched
+    `area_id` / `archetype` tensors. Applies the strictly causal feedforward mask for
+    `archetype == 2` (cerebellar microzone). Identical across runs and hardware nodes.
+    """
+    is_scalar = isinstance(area_id, int) and isinstance(archetype, int)
+    if is_scalar:
+        a_t = torch.tensor([int(area_id) & 63], dtype=torch.int64)
+        ar_t = torch.tensor([int(archetype) & 3], dtype=torch.int64)
+    else:
+        a_t = torch.as_tensor(area_id, dtype=torch.int64).detach().cpu().reshape(-1) & 63
+        ar_t = torch.as_tensor(archetype, dtype=torch.int64).detach().cpu().reshape(-1) & 3
+        if int(a_t.numel()) != int(ar_t.numel()):
+            raise ValueError(f"area_id length {a_t.numel()} != archetype length {ar_t.numel()}.")
+    b = int(a_t.numel())
+    if b == 0:
+        return torch.empty((0, 256, 6), dtype=torch.float32, device=device)
+
+    gk = int(genome_key) & 0xFFFFFFFF
+    dev = torch.device(device)
+    out = torch.empty((b, 256, 6), dtype=torch.float32, device=dev)
+    a_list = a_t.tolist()
+    ar_list = ar_t.tolist()
+    offsets = (-1, 1, -3, 3, -32, 32)
+    tid = torch.arange(256, device="cpu")
+    for i in range(b):
+        ai, ari = int(a_list[i]), int(ar_list[i])
+        ck = (gk, ai, ari)
+        w_cpu = _W_DNA_PRIOR_CACHE.get(ck)
+        if w_cpu is None:
+            seed = (ai * 131 + ari * 17) & 0xFFFFFFFF
+            u = philox_2x32_uniform((256, 6), device="cpu", step_seed=seed, key=gk)
+            w_cpu = _BASE_LAMINAR_TAPS_CPU * (0.75 + 0.50 * u)
+            if ari == 2:
+                w_cpu = w_cpu.clone()
+                for k, off in enumerate(offsets):
+                    if k in (1, 3, 5):
+                        w_cpu[:, k] = 0.0
+                    else:
+                        w_cpu[(tid + off) < 0, k] = 0.0
+            if len(_W_DNA_PRIOR_CACHE) >= 512:
+                _W_DNA_PRIOR_CACHE.clear()
+            _W_DNA_PRIOR_CACHE[ck] = w_cpu
+        out[i] = w_cpu if dev.type == "cpu" else w_cpu.to(dev)
+    return out[0] if is_scalar else out

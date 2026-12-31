@@ -2,7 +2,21 @@
 
 *Home of **`Tori`** — **Toroidal Omega Resonant Intelligence***
 
-`Mote` (`v0.9.0`, Apache-2.0) is a clean-room, sparse, growing bilateral neural architecture designed within [LocalRSI](https://github.com/Vibin6up/LocalRSI) (*RSI in every home*). It breaks past the `4.25 MiB` whole-brain cache ceiling of `Holofield v4.6.0` by factorizing cortical tissue into uniform **`256`-spinor 8-warp laminar toroidal microcolumns ("motes")** routed via an **`818 KiB` pinned Tier-0 L2 control plane** (`GA102` `4.125 MiB` max persisting ceiling) — supporting both the immutable **`v1_fp32` (`8,192 B / 2,560 B`, `k_active = 256`)** default tiles and opt-in **`v2_post_fp32` (`4,096 B / 1,536 B`, `k_active = 512`, `1,365` Motes/`2 MiB` exact)** tiles paired with the procedural **`69.03B` Marr–Albus 4-claw cerebellum** (`0 B` mossy weights, `2 B/cell` NF4). Sprints `M0`–`M5` (`Gates M-01..M-06`), **Phase-1 Brain Sprints `B1`–`B5` (`Gates B-01..B-05`)**, **`QCPF v1.3.0` Module 21 (`Gate T-01`)**, and **`QCPF v1.4.0` Module 22 (`Gate T-02` / `v0.9.0`)** are complete (`4` Lean modules / `38` zero-`Mathlib` theorems, `64 regs` / `0 B` `SM_86` spills on `v2`, `63 regs` / `0 B` spills on `v1`, `BF16` *Polar Express* `MP-2S`, `Sym^3`/`2O`/`2I` lifts, figure-8 `SU(2)` Moose links, log-prime carriers, prior-ratio Witness ledger, and clean-room `C0–C6` functional ablation harness — ready for live indoor 2-PC wake-up).
+`Mote` (`v1.0.0`, Apache-2.0 — *Whole-Brain Substrate 1.0*) is a clean-room, sparse, growing bilateral neural architecture designed within [LocalRSI](https://github.com/Vibin6up/LocalRSI) (*RSI in every home*). It breaks past the `4.25 MiB` whole-brain cache ceiling of `Holofield v4.6.0` by factorizing cortical tissue into uniform **`256`-spinor 8-warp laminar toroidal microcolumns ("motes")** routed via an **`818 KiB` pinned Tier-0 L2 control plane** (`GA102` `4.125 MiB` max persisting ceiling) — supporting **`v1_fp32` (`8,192 B / 2,560 B`, `k_active = 256`)** default fallback tiles, **`v2_post_fp32` / `v2_full_nf4_86b` (`4,096 B / 1,536 B`, `k_active = 512`, `1,365` Motes/`2 MiB` exact)** tiles, **`v3_genomic_ternary` (`4,096 B / 768 B = 3.0 B/n`, `2,730` Motes/`2 MiB` exact)**, and **`v3_hybrid_pfc_nf4`** unified `2 MiB` slabs paired with the procedural **`69.03B` Marr–Albus 4-claw cerebellum** (`0 B` mossy weights; `2 B/cell` NF4 or **`0.75 B/cell` 6-bit 2-sparse ternary** = **`48.22 GiB`**). Sprints `M0`–`M5` (`Gates M-01..M-06`), **Phase-1 Brain Sprints `B1`–`B5` (`Gates B-01..B-05`)**, **`QCPF v1.3.0` Module 21 (`Gate T-01`)**, **`QCPF v1.4.0` Module 22 (`Gate T-02`)**, and **`QCPF v2.0.0` Modules 23–24 (`Gate T-03` / `v1.0.0`)** are complete (`6` Lean modules / `52` zero-`Mathlib` theorems, symmetric 2-GEMM `BF16 -> FP32` Ozaki *Polar Express*, Gram-free pre-whitened Lie-group `MP-2S`, `4D` `SU(2)` Godement callosal framing + zero-bias `[Maybe Spinor]` sparse `Ch1` RPC, 2D Hypergrid `t1 + t2 - 1` spanning-tree anchor skeleton, Pascal Lax Gray causal stream fusion, and source-positive DAG anchoring).
+
+## Special Thanks & Breadcrumbs
+
+Special thanks to **[@cirnosad](https://x.com/cirnosad)** (*Korobochka*) on X for *SpinorFlow*, *Relativistic Soliton Mechanics* (2025), *Quantum Mechanics from the Schwinger Limit* (2025), and dropping the breadcrumbs that started this trail — and to **Νίκος Μπούκας ([@MpoukasNikos](https://x.com/MpoukasNikos))** for key breadcrumbs guiding `QCPF`, [`Holofield`](https://github.com/Vibin6up/Holofield), and `Mote` *(strictly clean-room mathematical literature & breadcrumb attribution; zero external source code, PTX, weights, or prose copied)*.
+
+## 5-Rung Whole-Brain Substrate Scaling (`v1.0.0` / `QCPF v2.0.0`)
+
+| Rung | Scale Target | Warm Mode | RAM Required | Fit & Readiness |
+| :---: | :--- | :--- | :---: | :--- |
+| **1** | **`2.20B`** (Raven/Parrot) | `100%` VRAM (`16 B/n`) | `0 B` DDR (`32.78 GiB` VRAM) | Fits `2× RTX 3090` (`41 GiB`) live |
+| **2** | **`6.38B`** (Full Macaque) | `v2_full_nf4_86b` / `v3_genomic_ternary` | `20.28 GiB` / `10.14 GiB` | Live on `2×64 GiB + 2×3090` |
+| **3** | **`19.08B`** (Human `17.08B` + `2.0B` cb) | `v2_full_nf4_86b` / `v3_genomic_ternary` | `81.47 GiB` / `41.44 GiB` | Live on `2×64 GiB + 2×3090` |
+| **4** | **`86.11B`** (Whole Human Brain) | **`v3_genomic_ternary` + `6-bit` cb** | **`88.25 GiB`** | **Fits `2×64 GiB + 2×3090` (`~109 GiB` avail, `0` swap!)** |
+| **5** | **`86.11B`** (Full-`NF4` Cortex + `0.75 B` cb) | **`v2_full_nf4_86b` (auto `>= 160 GiB`)** | **`128.30 GiB`** | **Auto-ready for `192 GiB` (`128+64`); solo PC `86.11B` ready on `128 GiB` `6upLabs PC`** |
 
 > **Why `Tori` — Toroidal Omega Resonant Intelligence?**
 > - **$\Omega(\cdot)$ (Big-Omega):** Minimal asymptotic arithmetic tensor complexity per step (zero-SFU quaternion/Cayley FMA floor).
@@ -28,11 +42,11 @@
 - [docs/PHASE1_LIVE_HARDWARE_AUDIT.md](docs/PHASE1_LIVE_HARDWARE_AUDIT.md) — Exact read-only hardware audit of PC #1 (`9950X`, dual `RTL8126` `5GbE`) & PC #2 (`HermesPC` `1950X`), direct `10.10.10.0/30` link, and incoming `5GbE` card upgrade notes.
 - [docs/TORI_BRAIN_BLUEPRINT.md](docs/TORI_BRAIN_BLUEPRINT.md) — Complete Phase-1 full-brain blueprint (`64` areas, `34,816 B` white-matter delay bus, 3-scope plasticity, Kelly–Lochbaum vocal tract, flat slab pager, and Sprints `B1–B5`).
 - [ARCHITECTURE_MASTER_PLAN.md](ARCHITECTURE_MASTER_PLAN.md) — `256`-spinor `Mote` tile anatomy, 5-tier hierarchy, gyrencephalic budding/ATP homeostasis, and two-phase roadmap (`M0`–`M6`).
-- `lean/MoteInvariants/` — Zero-Mathlib Lean `v4.14.0` formal proofs (`ColumnMoEAndClusterTopology.lean`, `OctonionicAgencyAndCommunicatingCells.lean`, `IsingLayerJSpaceAndWitnessShells.lean`, and `PostFP32TilesMooseLiftsAndWholeBrain2PC.lean`, `4` modules / `38` theorems, `0` `sorry`/`admit`/`axiom`, SHA-256 locked in `SPEC_LOCK.json`).
-- `mote/` — Full Phase-1 engine & runtime package (CUDA `SM_86` `v1`/`v2` kernels, `cerebellum_4claw.py`, `functional_eval.py`, `witness_jspace.py`, `zpd_curriculum.py`, `phase1_cluster.py`, `vocal_waveguide.py`, `live_devices.py`, `observatory.py`, and `python3 -m mote` CLI).
+- `lean/MoteInvariants/` — Zero-Mathlib Lean `v4.14.0` formal proofs (`6` modules / `52` theorems: `ColumnMoEAndClusterTopology.lean`, `OctonionicAgencyAndCommunicatingCells.lean`, `IsingLayerJSpaceAndWitnessShells.lean`, `PostFP32TilesMooseLiftsAndWholeBrain2PC.lean`, `OzakiGramFreeGenomicTernaryAndGodement.lean`, and `HypergridPascalGrayAndAnchoring.lean`; `0` `sorry`/`admit`/`axiom`, SHA-256 locked in `SPEC_LOCK.json`).
+- `mote/` — Full Whole-Brain Substrate `1.0` engine & runtime package (CUDA `SM_86` `v1`/`v2` kernels, `v3_genomic_ternary`/`v3_hybrid_pfc_nf4`/`v2_full_nf4_86b` `2 MiB` slabs, `cerebellum_4claw.py` `2 B`/`0.75 B` modes, `scale_bench.py`, `zpd_dag.py`, `functional_eval.py`, `witness_jspace.py`, `zpd_curriculum.py`, `phase1_cluster.py`, `vocal_waveguide.py`, `live_devices.py`, `observatory.py`, and `python3 -m mote` CLI).
 - `tests/` — Unit & formal-lock verification suite (`unittest`).
 
-## Quick Start (`v0.9.0` Verification & Boot CLI)
+## Quick Start (`v1.0.0` Verification, Scale Bench & Boot CLI)
 
 ```bash
 export CUDA_HOME=/usr/local/cuda
@@ -40,6 +54,7 @@ export PATH="$HOME/.elan/bin:/usr/local/cuda/bin:$PATH"
 (cd lean/MoteInvariants && lake build)
 PYTHONPATH=. python3 -m unittest discover -s tests -v
 python3 -m mote zpd-validate
+python3 -m mote scale-bench
 # PC #2 (H_R companion daemon, fixed ports 29500/29501):
 python3 -m mote hr-daemon --device auto --motes auto
 # PC #1 (Tori awake 40 Hz executive loop):
@@ -48,4 +63,4 @@ python3 -m mote awake --hr-ch0 10.10.10.2 --hr-ch1 192.168.4.49 --audio pipewire
 
 ## License & Grounded Framing
 
-Licensed under the Apache License, Version 2.0 (`Copyright 2026 Michael Rainwater`). See [NOTICE](NOTICE) for sibling attributions and scientific citations. `Mote` and `Tori` make **no claims** of consciousness, sentience, or biological quantum computing.
+Licensed under the Apache License, Version 2.0 (`Copyright 2026 Michael Rainwater`). See [NOTICE](NOTICE) for sibling attributions and scientific citations. `Mote` and `Tori` make **no claims** of consciousness, sentience, biological quantum computing, or global RH/GRH results.

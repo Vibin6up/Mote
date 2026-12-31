@@ -163,9 +163,15 @@ class GyrencephalicGrowthController:
         """Losslessly consolidate BF16 delta, pack full 256x12b omega + ahp_mask into 2,560 B (or 1,536 B on v2)."""
         if count <= 0:
             return 0
-        from mote.slab_pager import pack_mote_batch_to_1536b_v2, pack_mote_batch_to_2560b
+        from mote.slab_pager import (
+            is_hybrid_nf4_area,
+            pack_mote_batch_to_768b_v3,
+            pack_mote_batch_to_1536b_v2,
+            pack_mote_batch_to_2560b,
+        )
 
-        is_v2 = bool(getattr(pool, "is_v2", False)) or (omega_pool is None and pool is not None)
+        pool_fmt = str(getattr(pool, "tile_format", "")) if pool is not None else ""
+        is_v2 = bool(getattr(pool, "is_v2", False)) or (omega_pool is None)
         candidates = [
             r for r in self.records.values() if r.is_awake and not r.is_neonatal_core
         ]
@@ -207,20 +213,39 @@ class GyrencephalicGrowthController:
                     moose_u = meta[cid : cid + 1, 12:16].contiguous().view(torch.bfloat16) if meta is not None else None
                     moose_f = meta[cid : cid + 1, 16] if meta is not None else None
                     two_o = meta[cid : cid + 1, 17:18].contiguous().view(torch.uint8)[:, 0] if meta is not None else None
-                    packed = pack_mote_batch_to_1536b_v2(
-                        psi_bx256x4=psi_pool[cid : cid + 1],
-                        scales_bx8_fp16=scales_fp16[cid : cid + 1],
-                        w_out_scale_b_fp16=w_out_scale_fp16[cid : cid + 1],
-                        omega_bx256=om_vec,
-                        area_id_b=col_area_ids[cid : cid + 1],
-                        archetype_b=col_archetypes[cid : cid + 1],
-                        generation_b=torch.tensor([rec.generation], dtype=torch.int32),
-                        nf4_taps_bx256_i32=nf4_taps_u32[cid : cid + 1],
-                        ahp_mask_b=ahp_t,
-                        moose_u_bx4_bf16=moose_u,
-                        moose_f_b_fp16=moose_f,
-                        two_o_code_b=two_o,
+                    use_v3_row = (pool_fmt == "v3_genomic_ternary") or (
+                        pool_fmt == "v3_hybrid_pfc_nf4" and not is_hybrid_nf4_area(int(col_area_ids[cid].item()))
                     )
+                    if use_v3_row:
+                        packed = pack_mote_batch_to_768b_v3(
+                            psi_bx256x4=psi_pool[cid : cid + 1],
+                            area_id_b=col_area_ids[cid : cid + 1],
+                            archetype_b=col_archetypes[cid : cid + 1],
+                            generation_b=torch.tensor([rec.generation], dtype=torch.int32),
+                            w_out_scale_b_fp16=w_out_scale_fp16[cid : cid + 1],
+                            omega_bx256=om_vec,
+                            scales_bx8_fp16=scales_fp16[cid : cid + 1],
+                            nf4_taps_bx256_i32=nf4_taps_u32[cid : cid + 1] & 0xFFFFFF,
+                            ahp_mask_b=ahp_t,
+                            moose_u_bx4_bf16=moose_u,
+                            moose_f_b_fp16=moose_f,
+                            two_o_code_b=two_o,
+                        )
+                    else:
+                        packed = pack_mote_batch_to_1536b_v2(
+                            psi_bx256x4=psi_pool[cid : cid + 1],
+                            scales_bx8_fp16=scales_fp16[cid : cid + 1],
+                            w_out_scale_b_fp16=w_out_scale_fp16[cid : cid + 1],
+                            omega_bx256=om_vec,
+                            area_id_b=col_area_ids[cid : cid + 1],
+                            archetype_b=col_archetypes[cid : cid + 1],
+                            generation_b=torch.tensor([rec.generation], dtype=torch.int32),
+                            nf4_taps_bx256_i32=nf4_taps_u32[cid : cid + 1],
+                            ahp_mask_b=ahp_t,
+                            moose_u_bx4_bf16=moose_u,
+                            moose_f_b_fp16=moose_f,
+                            two_o_code_b=two_o,
+                        )
                 else:
                     assert omega_pool is not None
                     packed = pack_mote_batch_to_2560b(
@@ -264,7 +289,26 @@ class GyrencephalicGrowthController:
         blob = self.quiescent_blobs.pop(cid, None)
         if blob is None:
             return False
-        if len(blob) == 1536:
+        if len(blob) == 768:
+            from mote.slab_pager import unpack_mote_batch_from_768b_v3
+
+            raw_row = torch.frombuffer(bytearray(blob), dtype=torch.uint8).view(1, 768)
+            unpacked = unpack_mote_batch_from_768b_v3(raw_row)
+            psi_pool[cid].copy_(unpacked["psi"][0].to(dtype=psi_pool.dtype, device=psi_pool.device))
+            taps_lo = unpacked["nf4_taps_u32"][0].to(nf4_taps_u32.device) & 0xFFFFFF
+            nf4_taps_u32[cid].copy_(taps_lo)
+            scales_fp16[cid].copy_(unpacked["scales_fp16"][0].to(scales_fp16.device))
+            w_out_scale_fp16[cid] = unpacked["w_out_scale_fp16"][0].to(w_out_scale_fp16.device)
+            meta = getattr(pool, "scales_meta_fp16", None)
+            if meta is not None:
+                meta[cid, 12:16].view(torch.bfloat16).copy_(unpacked["moose_u_bf16"][0].to(meta.device))
+                meta[cid, 16] = unpacked["moose_f_fp16"][0].to(meta.device)
+                meta[cid, 17:18].view(torch.uint8)[0] = unpacked["two_o_code"][0].to(meta.device)
+            if pool is not None and hasattr(pool, "encode_v2_omega"):
+                pool.encode_v2_omega(cid, unpacked["omega_256"][0].to(nf4_taps_u32.device))  # type: ignore[attr-defined]
+            elif omega_pool is not None:
+                omega_pool[cid].copy_(unpacked["omega_256"][0].to(omega_pool.device))
+        elif len(blob) == 1536:
             from mote.slab_pager import unpack_mote_batch_from_1536b_v2
 
             raw_row = torch.frombuffer(bytearray(blob), dtype=torch.uint8).view(1, 1536)
@@ -334,7 +378,7 @@ class GyrencephalicGrowthController:
     ) -> GrowthTickReport:
         """Advance ages, update LP EMAs, run zero-shock readout budding, hibernate & criticality."""
         self.tick += 1
-        is_v2 = bool(getattr(pool, "is_v2", False)) or (omega_pool is None and pool is not None)
+        is_v2 = bool(getattr(pool, "is_v2", False)) or (omega_pool is None)
         for rec in self.records.values():
             if rec.is_awake:
                 rec.age_ticks += 1
@@ -602,3 +646,131 @@ def euler_binomial_wave_damper(series: Tensor, k_taps: int = 32) -> Tensor:
     if n <= k:
         return (series * w_tail).sum(dim=-1)
     return series[..., :-k].sum(dim=-1) + (series[..., -k:] * w_tail).sum(dim=-1)
+
+
+# ---------------------------------------------------------------------------
+# QCPF v2.0.0 Module 24: Pascal Lax Gray fusion & clamped lower-tri PL shear
+# ---------------------------------------------------------------------------
+
+
+def pascal_lax_gray_matrix(
+    dim: int,
+    *,
+    inverse: bool = False,
+    dtype: torch.dtype = torch.float64,
+    device: torch.device | str = "cpu",
+) -> Tensor:
+    """Lower-triangular Pascal Lax Gray shear matrix `P[i,j]=C(i,j)` (or signed inverse)."""
+    n = int(dim)
+    if n <= 0:
+        raise ValueError(f"dim must be positive, got {n}.")
+    mat = torch.zeros((n, n), dtype=dtype, device=device)
+    for i in range(n):
+        for j in range(i + 1):
+            val = float(math.comb(i, j))
+            if inverse and ((i - j) & 1) == 1:
+                val = -val
+            mat[i, j] = val
+    return mat
+
+
+def pascal_lax_gray_fuse(z: Tensor, *, block_size: int = 16) -> Tensor:
+    """Apply causal Pascal Lax Gray fusion `y = P z` along the last dimension.
+
+    Uses exact `int64` arithmetic for integer inputs and `float64` block-lower-triangular
+    causal Pascal blocks (default `block_size=16`) for floating-point inputs so large
+    dimensions (`dim > 32`) stay numerically exact (`err < 1e-9`) while preserving strict
+    `n -> m` neurogenesis stabilization and stream-order sensitivity.
+    """
+    if z.dim() == 0 or int(z.shape[-1]) <= 0:
+        raise ValueError(f"Expected non-empty >= 1D tensor, got shape {tuple(z.shape)}.")
+    n = int(z.shape[-1])
+    bs = max(1, int(block_size))
+    is_int = not z.is_floating_point() and not z.is_complex()
+    work_dt = torch.int64 if is_int else torch.float64
+    zw = z.to(work_dt)
+    if n <= bs:
+        p = pascal_lax_gray_matrix(n, inverse=False, dtype=work_dt, device=z.device)
+        return zw @ p.T
+    out_chunks: List[Tensor] = []
+    for off in range(0, n, bs):
+        cur = min(bs, n - off)
+        p = pascal_lax_gray_matrix(cur, inverse=False, dtype=work_dt, device=z.device)
+        out_chunks.append(zw[..., off : off + cur] @ p.T)
+    return torch.cat(out_chunks, dim=-1)
+
+
+def pascal_lax_gray_unfuse(y: Tensor, *, block_size: int = 16) -> Tensor:
+    """Exact two-sided signed binomial inverse `z = P^{-1} y` along the last dimension."""
+    if y.dim() == 0 or int(y.shape[-1]) <= 0:
+        raise ValueError(f"Expected non-empty >= 1D tensor, got shape {tuple(y.shape)}.")
+    n = int(y.shape[-1])
+    bs = max(1, int(block_size))
+    is_int = not y.is_floating_point() and not y.is_complex()
+    work_dt = torch.int64 if is_int else torch.float64
+    yw = y.to(work_dt)
+    if n <= bs:
+        pinv = pascal_lax_gray_matrix(n, inverse=True, dtype=work_dt, device=y.device)
+        return yw @ pinv.T
+    out_chunks: List[Tensor] = []
+    for off in range(0, n, bs):
+        cur = min(bs, n - off)
+        pinv = pascal_lax_gray_matrix(cur, inverse=True, dtype=work_dt, device=y.device)
+        out_chunks.append(yw[..., off : off + cur] @ pinv.T)
+    return torch.cat(out_chunks, dim=-1)
+
+
+def clamped_pl_lower_triangular_shear(
+    x: Tensor,
+    shear_tril: Tensor,
+    *,
+    collar_r: float = 2.0,
+) -> Tensor:
+    """Division-free clamped lower-triangular PL shear bijection (far-field collar `[-r, r]`).
+
+    Matches `Mote.HypergridPascalGrayAndAnchoring.plShear3`:
+      `y_i = x_i + sum_{j < i} S_{ij} * clamp(y_j, -r, r)`.
+    """
+    r = float(collar_r)
+    if not math.isfinite(r) or r < 0.0:
+        raise ValueError(f"collar_r must be finite and non-negative, got {collar_r}.")
+    if x.dim() == 0 or int(x.shape[-1]) <= 0:
+        raise ValueError(f"Expected non-empty >= 1D tensor, got shape {tuple(x.shape)}.")
+    n = int(x.shape[-1])
+    if tuple(shear_tril.shape) != (n, n):
+        raise ValueError(f"Expected shear_tril shape ({n}, {n}), got {tuple(shear_tril.shape)}.")
+    xf = x.float() if x.dtype not in (torch.float32, torch.float64) else x
+    st = shear_tril.to(dtype=xf.dtype, device=xf.device)
+    y_cols: List[Tensor] = []
+    for i in range(n):
+        yi = xf[..., i]
+        for j in range(i):
+            yi = yi + st[i, j] * y_cols[j].clamp(-r, r)
+        y_cols.append(yi)
+    return torch.stack(y_cols, dim=-1)
+
+
+def clamped_pl_lower_triangular_unshear(
+    y: Tensor,
+    shear_tril: Tensor,
+    *,
+    collar_r: float = 2.0,
+) -> Tensor:
+    """Exact two-sided inverse of `clamped_pl_lower_triangular_shear` (zero division)."""
+    r = float(collar_r)
+    if not math.isfinite(r) or r < 0.0:
+        raise ValueError(f"collar_r must be finite and non-negative, got {collar_r}.")
+    if y.dim() == 0 or int(y.shape[-1]) <= 0:
+        raise ValueError(f"Expected non-empty >= 1D tensor, got shape {tuple(y.shape)}.")
+    n = int(y.shape[-1])
+    if tuple(shear_tril.shape) != (n, n):
+        raise ValueError(f"Expected shear_tril shape ({n}, {n}), got {tuple(shear_tril.shape)}.")
+    yf = y.float() if y.dtype not in (torch.float32, torch.float64) else y
+    st = shear_tril.to(dtype=yf.dtype, device=yf.device)
+    x_cols: List[Tensor] = []
+    for i in range(n):
+        xi = yf[..., i]
+        for j in reversed(range(i)):
+            xi = xi - st[i, j] * yf[..., j].clamp(-r, r)
+        x_cols.append(xi)
+    return torch.stack(x_cols, dim=-1)

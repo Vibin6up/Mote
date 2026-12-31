@@ -13,20 +13,140 @@ from __future__ import annotations
 
 import itertools
 import math
-from typing import Dict, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 import torch
 from torch import Tensor
 
-from mote.nf4 import FP16_MIN_NORMAL, nf4_lut16_tensor, philox_2x32_uniform
+from mote.nf4 import FP16_MIN_NORMAL, nf4_lut16_tensor, philox_2x32_uniform, ternary_deadzone_snap
 
 MOSSY_FIBERS_CANONICAL: int = 64
 CLAWS_PER_GRANULE: int = 4
 GRANULE_4CLAW_PATTERNS: int = math.comb(MOSSY_FIBERS_CANONICAL, CLAWS_PER_GRANULE)  # 635,376
 BYTES_PER_CEREBELLAR_CELL: int = 2  # 4 x 4-bit NF4 (Purkinje, Golgi, stellate, basket)
+CEREBELLUM_MODE_NF4_2B: str = "nf4_2byte"
+CEREBELLUM_MODE_SPARSE_TERNARY_6BIT: str = "sparse_ternary_6bit"
+VALID_CEREBELLUM_MODES: Tuple[str, ...] = (CEREBELLUM_MODE_NF4_2B, CEREBELLUM_MODE_SPARSE_TERNARY_6BIT)
 PHASE1_CEREBELLAR_SEED_CELLS: int = 50_000_000
 WHOLE_BRAIN_CEREBELLAR_CELLS: int = 69_030_000_000
 MICROZONE_SCALE_GROUP: int = 4_096
+
+# Exact 33-element bijection over all 2-sparse 4-zone ternary vectors {-1, 0, +1}^4 (nnz <= 2):
+#   1 (nnz=0) + 4*2 (nnz=1) + 6*4 (nnz=2) = 33 <= 64 (6 bits/cell = 0.75 B/cell -> 48.22 GiB @ 69.03B).
+TWO_SPARSE_4ZONE_TERNARY_LUT33: Tuple[Tuple[int, int, int, int], ...] = tuple(
+    v
+    for v in itertools.product((-1, 0, 1), repeat=4)
+    if sum(1 for x in v if x != 0) <= 2
+)
+if len(TWO_SPARSE_4ZONE_TERNARY_LUT33) != 33:
+    raise AssertionError(f"Expected 33 2-sparse ternary vectors, got {len(TWO_SPARSE_4ZONE_TERNARY_LUT33)}.")
+_TWO_SPARSE_LUT_TO_CODE: Dict[Tuple[int, int, int, int], int] = {
+    v: i for i, v in enumerate(TWO_SPARSE_4ZONE_TERNARY_LUT33)
+}
+
+
+def encode_2sparse_4zone_6bit(vec_nx4: Tensor) -> Tensor:
+    """Bijectively encode 2-sparse 4-zone ternary vectors `{-1, 0, +1}^4` into `6-bit` codes `[0, 32]`.
+
+    Any row with `nnz > 2` projects cleanly onto its top-2 magnitude zones before encoding.
+    """
+    t = vec_nx4.detach().cpu().to(torch.float32)
+    single = t.dim() == 1
+    if single:
+        if int(t.numel()) != 4:
+            raise ValueError(f"Expected 4 zones, got shape {tuple(t.shape)}.")
+        t = t.unsqueeze(0)
+    elif t.dim() != 2 or int(t.shape[1]) != 4:
+        raise ValueError(f"Expected shape (N, 4) or (4,), got {tuple(t.shape)}.")
+    # Clamp strictly to {-1, 0, +1} keeping at most 2 non-zero zones by magnitude.
+    n = int(t.shape[0])
+    if n == 0:
+        return torch.empty((0,), dtype=torch.uint8)
+    if not bool(torch.isfinite(t).all().item()):
+        raise ValueError("Non-finite NaN/Inf values in encode_2sparse_4zone_6bit input.")
+    s = torch.sign(t).to(torch.int64)
+    nnz = (s != 0).sum(dim=-1)
+    if bool((nnz > 2).any().item()):
+        s = s.clone()
+        over = (nnz > 2).nonzero(as_tuple=False).reshape(-1).tolist()
+        for idx in over:
+            row_abs = t[idx].abs()
+            top2 = torch.topk(row_abs, k=2).indices
+            mask = torch.zeros((4,), dtype=torch.bool)
+            mask[top2] = True
+            s[idx] = torch.where(mask, s[idx], torch.zeros_like(s[idx]))
+    # Encode directly via precomputed 3^4 = 81 lookup table for pure vectorized speed!
+    lut_81 = _ENCODED_81_TO_33
+    pows = torch.tensor((27, 9, 3, 1), dtype=torch.int64)
+    b3_idx = ((s + 1) * pows.unsqueeze(0)).sum(dim=-1)
+    codes = lut_81[b3_idx].to(torch.uint8)
+    return codes[0] if single else codes
+
+
+def _build_lut81_to_33() -> Tensor:
+    lut = torch.zeros((81,), dtype=torch.int64)
+    for v, code in _TWO_SPARSE_LUT_TO_CODE.items():
+        idx = (v[0] + 1) * 27 + (v[1] + 1) * 9 + (v[2] + 1) * 3 + (v[3] + 1)
+        lut[idx] = code
+    return lut
+
+
+_ENCODED_81_TO_33: Tensor = _build_lut81_to_33()
+
+
+def decode_2sparse_4zone_6bit(codes_u8: Tensor) -> Tensor:
+    """Decode `6-bit` codes `[0, 32]` back to exact `(N, 4)` `int8` 2-sparse ternary vectors."""
+    c = codes_u8.detach().cpu().to(torch.int64)
+    single = c.dim() == 0
+    if single:
+        c = c.unsqueeze(0)
+    if c.numel() > 0 and (bool((c < 0).any().item()) or bool((c >= 33).any().item())):
+        raise ValueError("6-bit 2-sparse cerebellar codes must lie strictly in [0, 32].")
+    tbl = torch.tensor(TWO_SPARSE_4ZONE_TERNARY_LUT33, dtype=torch.int8)
+    out = tbl[c.reshape(-1)].reshape(*c.shape, 4)
+    return out[0] if single else out
+
+
+def pack_6bit_codes_to_bytes(codes_u8: Tensor) -> Tensor:
+    """Pack `N` `6-bit` codes into exact `ceil(3N / 4)` bytes (`4` cells per `3` bytes = `0.75 B/cell`)."""
+    c = codes_u8.detach().cpu().to(torch.uint8).reshape(-1)
+    n = int(c.numel())
+    if n == 0:
+        return torch.empty((0,), dtype=torch.uint8)
+    if bool((c >= 64).any().item()):
+        raise ValueError("6-bit codes must lie in [0, 63].")
+    pad = (-n) % 4
+    if pad:
+        c = torch.cat([c, torch.zeros((pad,), dtype=torch.uint8)], dim=0)
+    g = c.to(torch.int32).view(-1, 4)
+    c0, c1, c2, c3 = g[:, 0], g[:, 1], g[:, 2], g[:, 3]
+    out = torch.empty((int(g.shape[0]) * 3,), dtype=torch.uint8)
+    out[0::3] = (c0 | ((c1 & 0x03) << 6)).to(torch.uint8)
+    out[1::3] = (((c1 >> 2) & 0x0F) | ((c2 & 0x0F) << 4)).to(torch.uint8)
+    out[2::3] = (((c2 >> 4) & 0x03) | (c3 << 2)).to(torch.uint8)
+    return out[: (n * 3 + 3) // 4]
+
+
+def unpack_6bit_codes_from_bytes(packed_u8: Tensor, n_cells: int) -> Tensor:
+    """Unpack exact `ceil(3N / 4)` bytes back into `N` `6-bit` `uint8` codes."""
+    n = int(n_cells)
+    if n == 0:
+        return torch.empty((0,), dtype=torch.uint8)
+    expected = (n * 3 + 3) // 4
+    raw = packed_u8.detach().cpu().to(torch.uint8).reshape(-1)
+    if int(raw.numel()) < expected:
+        raise ValueError(f"Expected >= {expected} packed bytes for {n} cells, got {raw.numel()}.")
+    raw = raw[:expected]
+    pad_b = (-expected) % 3
+    if pad_b:
+        raw = torch.cat([raw, torch.zeros((pad_b,), dtype=torch.uint8)], dim=0)
+    g = raw.to(torch.int32).view(-1, 3)
+    b0, b1, b2 = g[:, 0], g[:, 1], g[:, 2]
+    c0 = b0 & 0x3F
+    c1 = ((b0 >> 6) & 0x03) | ((b1 & 0x0F) << 2)
+    c2 = ((b1 >> 4) & 0x0F) | ((b2 & 0x03) << 4)
+    c3 = (b2 >> 2) & 0x3F
+    return torch.stack((c0, c1, c2, c3), dim=-1).reshape(-1)[:n].to(torch.uint8)
 
 
 def _comb_table_4(n_max: int = MOSSY_FIBERS_CANONICAL) -> Tuple[Tuple[int, ...], ...]:
@@ -141,18 +261,16 @@ def _quantize_nf4_nibble_sr(
 
 
 class MarrAlbus4ClawCerebellum:
-    """Procedural 4-claw mossy-to-granule sparse cerebellum with `2 B/cell` NF4 storage.
+    """Procedural 4-claw mossy-to-granule sparse cerebellum (`2 B/cell` NF4 or `0.75 B/cell` 6-bit).
 
-    Each stored cerebellar cell packs 4 x 4-bit NF4 nibbles into 2 bytes:
-      - byte 0 low  nibble (0..3): Purkinje parallel-fiber synaptic weight
-      - byte 0 high nibble (4..7): Golgi feedback threshold modulation
-      - byte 1 low  nibble (0..3): stellate dendritic inhibition weight
-      - byte 1 high nibble (4..7): basket somatic shunt weight
+    Modes:
+      - `nf4_2byte` (default): `4 x 4-bit NF4` nibbles per cell (`2 B/cell`, `138.06 GB` @ `69.03B`).
+      - `sparse_ternary_6bit`: exact `33 <= 64` bijection over 2-sparse 4-zone ternary vectors
+        packed `4` cells per `3` bytes (`0.75 B/cell`, **`48.22 GiB`** @ `69.03B`).
     Mossy-to-granule connectivity is 100% procedural (`0 B` mossy weights, zero dense matrix).
     """
 
     mossy_weight_bytes: int = 0
-    bytes_per_cell: int = BYTES_PER_CEREBELLAR_CELL
 
     def __init__(
         self,
@@ -161,42 +279,125 @@ class MarrAlbus4ClawCerebellum:
         n_outputs: int = 16,
         device: torch.device | str = "cpu",
         seed: int = 20261230,
+        cerebellum_mode: str = CEREBELLUM_MODE_NF4_2B,
     ) -> None:
         if n_cells <= 0:
             raise ValueError("n_cells must be positive.")
         if n_outputs <= 0:
             raise ValueError("n_outputs must be positive.")
+        if cerebellum_mode not in VALID_CEREBELLUM_MODES:
+            raise ValueError(
+                f"Unknown cerebellum_mode {cerebellum_mode!r}; expected one of {VALID_CEREBELLUM_MODES}."
+            )
         self.n_cells = int(n_cells)
         self.n_outputs = int(n_outputs)
         self.device = torch.device(device)
+        self.cerebellum_mode = str(cerebellum_mode)
+        self.is_6bit = self.cerebellum_mode == CEREBELLUM_MODE_SPARSE_TERNARY_6BIT
+        self.bytes_per_cell: float = 0.75 if self.is_6bit else float(BYTES_PER_CEREBELLAR_CELL)
         self._sr_step = 0
-
-        # Exact 2 B/cell compact storage (`4 x 4-bit NF4` per cell).
-        # Initialize Purkinje=7 (0.0), Golgi=9 (+0.16), stellate=8 (+0.08), basket=8 (+0.08).
-        self.cell_nf4_u8 = torch.empty((self.n_cells, 2), dtype=torch.uint8, device=self.device)
-        self.cell_nf4_u8[:, 0] = 7 | (9 << 4)
-        self.cell_nf4_u8[:, 1] = 8 | (8 << 4)
 
         n_zones = max(1, (self.n_cells + MICROZONE_SCALE_GROUP - 1) // MICROZONE_SCALE_GROUP)
         self.zone_scales_fp16 = torch.full((n_zones, 4), 0.25, dtype=torch.float16, device=self.device)
-        # Seed mild deterministic variation on Purkinje nibble (index 6..8 around 0.0)
         gen = torch.Generator(device="cpu").manual_seed(seed)
-        init_jit = torch.randint(6, 9, (self.n_cells,), generator=gen, dtype=torch.uint8).to(self.device)
-        self.cell_nf4_u8[:, 0] = init_jit | (9 << 4)
+
+        if self.is_6bit:
+            # Exact 0.75 B/cell packed 6-bit 2-sparse storage (4 cells per 3 bytes).
+            # Initialize (Purkinje in {-1,0,+1}, Golgi=+1, stellate=0, basket=0) -> strictly nnz <= 2!
+            self.cell_nf4_u8 = torch.empty((0, 2), dtype=torch.uint8, device=self.device)
+            z0 = torch.randint(-1, 2, (self.n_cells,), generator=gen, dtype=torch.int64)
+            z1 = torch.ones((self.n_cells,), dtype=torch.int64)
+            init_vec = torch.stack((z0, z1, torch.zeros_like(z0), torch.zeros_like(z0)), dim=-1)
+            codes = encode_2sparse_4zone_6bit(init_vec)
+            self.cell_6bit_packed_u8 = pack_6bit_codes_to_bytes(codes).to(self.device)
+            self._lut33_f32 = torch.tensor(TWO_SPARSE_4ZONE_TERNARY_LUT33, dtype=torch.float32, device=self.device)
+        else:
+            # Exact 2 B/cell compact storage (`4 x 4-bit NF4` per cell).
+            self.cell_6bit_packed_u8 = torch.empty((0,), dtype=torch.uint8, device=self.device)
+            self._lut33_f32 = torch.empty((0, 4), dtype=torch.float32, device=self.device)
+            self.cell_nf4_u8 = torch.empty((self.n_cells, 2), dtype=torch.uint8, device=self.device)
+            self.cell_nf4_u8[:, 0] = 7 | (9 << 4)
+            self.cell_nf4_u8[:, 1] = 8 | (8 << 4)
+            init_jit = torch.randint(6, 9, (self.n_cells,), generator=gen, dtype=torch.uint8).to(self.device)
+            self.cell_nf4_u8[:, 0] = init_jit | (9 << 4)
 
     @property
     def storage_bytes(self) -> int:
+        if self.is_6bit:
+            return int(self.cell_6bit_packed_u8.numel() * self.cell_6bit_packed_u8.element_size())
         return int(self.cell_nf4_u8.numel() * self.cell_nf4_u8.element_size())
 
     @property
     def total_storage_bytes(self) -> int:
         return self.storage_bytes + int(self.zone_scales_fp16.numel() * self.zone_scales_fp16.element_size())
 
+    def _read_6bit_codes(self, cell_ids: Tensor) -> Tensor:
+        """O(|cell_ids|) indexed read of 6-bit codes from `cell_6bit_packed_u8`."""
+        ids = cell_ids.to(device=self.device, dtype=torch.long)
+        grp = ids >> 2
+        lane = ids & 3
+        base = grp * 3
+        max_b = int(self.cell_6bit_packed_u8.numel()) - 1
+        b0 = self.cell_6bit_packed_u8[base.clamp(max=max_b)].to(torch.int32)
+        b1 = self.cell_6bit_packed_u8[(base + 1).clamp(max=max_b)].to(torch.int32)
+        b2 = self.cell_6bit_packed_u8[(base + 2).clamp(max=max_b)].to(torch.int32)
+        c0 = b0 & 0x3F
+        c1 = ((b0 >> 6) & 0x03) | ((b1 & 0x0F) << 2)
+        c2 = ((b1 >> 4) & 0x0F) | ((b2 & 0x03) << 4)
+        c3 = (b2 >> 2) & 0x3F
+        out = torch.where(lane == 0, c0, torch.where(lane == 1, c1, torch.where(lane == 2, c2, c3)))
+        return out.to(torch.uint8)
+
+    def _write_6bit_codes(self, uniq_cell_ids: Tensor, new_codes_u8: Tensor) -> None:
+        """O(|uniq_g|) race-free indexed write of 6-bit codes (zero full-slab GPU<->CPU copy!)."""
+        if uniq_cell_ids.numel() == 0:
+            return
+        ids_l = uniq_cell_ids.detach().cpu().to(torch.long).tolist()
+        codes_l = new_codes_u8.detach().cpu().to(torch.int32).tolist()
+        max_b = int(self.cell_6bit_packed_u8.numel()) - 1
+        by_grp: Dict[int, List[Tuple[int, int]]] = {}
+        for cid, cv in zip(ids_l, codes_l):
+            by_grp.setdefault(cid >> 2, []).append((cid & 3, cv & 0x3F))
+        uniq_g = sorted(by_grp.keys())
+        # Touch ONLY the <= 3 * len(uniq_g) modified bytes directly on device!
+        byte_idx: List[int] = []
+        for g in uniq_g:
+            base = g * 3
+            for off in range(3):
+                if base + off <= max_b:
+                    byte_idx.append(base + off)
+        bi_t = torch.tensor(byte_idx, dtype=torch.long, device=self.device)
+        sub_cpu = self.cell_6bit_packed_u8[bi_t].detach().cpu().tolist()
+        pos_map = {b_i: k for k, b_i in enumerate(byte_idx)}
+        for g in uniq_g:
+            base = g * 3
+            b0 = int(sub_cpu[pos_map[base]])
+            b1 = int(sub_cpu[pos_map[base + 1]]) if (base + 1) in pos_map else 0
+            b2 = int(sub_cpu[pos_map[base + 2]]) if (base + 2) in pos_map else 0
+            c = [
+                b0 & 0x3F,
+                ((b0 >> 6) & 0x03) | ((b1 & 0x0F) << 2),
+                ((b1 >> 4) & 0x0F) | ((b2 & 0x03) << 4),
+                (b2 >> 2) & 0x3F,
+            ]
+            for lane, val in by_grp[g]:
+                c[lane] = val
+            sub_cpu[pos_map[base]] = c[0] | ((c[1] & 0x03) << 6)
+            if (base + 1) in pos_map:
+                sub_cpu[pos_map[base + 1]] = ((c[1] >> 2) & 0x0F) | ((c[2] & 0x0F) << 4)
+            if (base + 2) in pos_map:
+                sub_cpu[pos_map[base + 2]] = ((c[2] >> 4) & 0x03) | (c[3] << 2)
+        self.cell_6bit_packed_u8[bi_t] = torch.tensor(sub_cpu, dtype=torch.uint8, device=self.device)
+
     def _unpack_cells(self, cell_ids: Tensor) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
-        raw = self.cell_nf4_u8[cell_ids]  # (M, 2) uint8
-        lut = nf4_lut16_tensor(self.device)
         zones = (cell_ids // MICROZONE_SCALE_GROUP).clamp(0, int(self.zone_scales_fp16.shape[0]) - 1)
         sc = self.zone_scales_fp16[zones].float()  # (M, 4)
+        if self.is_6bit:
+            codes = self._read_6bit_codes(cell_ids).long()
+            vals = self._lut33_f32[codes] * sc
+            return vals[:, 0], vals[:, 1], vals[:, 2], vals[:, 3]
+        raw = self.cell_nf4_u8[cell_ids]  # (M, 2) uint8
+        lut = nf4_lut16_tensor(self.device)
         w_purk = lut[(raw[:, 0] & 0x0F).long()] * sc[:, 0]
         w_golgi = lut[((raw[:, 0] >> 4) & 0x0F).long()] * sc[:, 1]
         w_stell = lut[(raw[:, 1] & 0x0F).long()] * sc[:, 2]
@@ -292,6 +493,28 @@ class MarrAlbus4ClawCerebellum:
 
         zones = (uniq_c // MICROZONE_SCALE_GROUP).clamp(0, int(self.zone_scales_fp16.shape[0]) - 1)
         sc_p = self.zone_scales_fp16[zones, 0].float().clamp_min(FP16_MIN_NORMAL)
+        if self.is_6bit:
+            cur_codes = self._read_6bit_codes(uniq_c)
+            cur_vecs = decode_2sparse_4zone_6bit(cur_codes).float().to(self.device)
+            w_cur = cur_vecs[:, 0] * sc_p
+            # Keep fixed microzone scale (no neighbor crosstalk or LTD paralysis!) and apply
+            # unbiased Philox stochastic ternary rounding over [-1, +1] preserving nnz <= 2.
+            x_norm = ((w_cur + delta_agg) / sc_p).clamp(-1.0, 1.0)
+            u = philox_2x32_uniform(x_norm.shape, device=self.device, step_seed=seed)
+            z0_new = torch.where(
+                x_norm >= 0.0,
+                (u < x_norm).to(torch.float32),
+                -(u < -x_norm).to(torch.float32),
+            )
+            # Never erase existing interneuron zones (z1, z2, z3) when inter_nnz >= 2.
+            inter_nnz = (cur_vecs[:, 1:] != 0.0).sum(dim=-1)
+            z0_new = torch.where(inter_nnz >= 2, torch.zeros_like(z0_new), z0_new)
+            upd_vecs = cur_vecs.clone()
+            upd_vecs[:, 0] = z0_new
+            new_codes = encode_2sparse_4zone_6bit(upd_vecs)
+            self._write_6bit_codes(uniq_c, new_codes)
+            return float(raw_delta.abs().mean().item())
+
         raw_b0 = self.cell_nf4_u8[uniq_c, 0]
         w_cur = lut[(raw_b0 & 0x0F).long()] * sc_p
         w_new = torch.clamp(w_cur + delta_agg, min=-65_504.0, max=65_504.0)
@@ -327,23 +550,30 @@ class MarrAlbus4ClawCerebellum:
         *,
         warm_ram_gib_budget: float = 216.0,
         cortical_warm_bytes: int = 11_667_000_000 * 6,
+        cerebellum_mode: str = CEREBELLUM_MODE_NF4_2B,
     ) -> Dict[str, object]:
-        """Verify memory fit from Phase-1 seed (`50M`) up to `69.03B` human cerebellum (`2 B/cell`)."""
+        """Verify memory fit from Phase-1 seed (`50M`) up to `69.03B` human cerebellum."""
+        if cerebellum_mode not in VALID_CEREBELLUM_MODES:
+            raise ValueError(f"Unknown cerebellum_mode {cerebellum_mode!r}.")
         n = int(n_cells)
-        cell_bytes = n * BYTES_PER_CEREBELLAR_CELL
+        is_6b = cerebellum_mode == CEREBELLUM_MODE_SPARSE_TERNARY_6BIT
+        cell_bytes = ((n * 3) + 3) // 4 if is_6b else n * BYTES_PER_CEREBELLAR_CELL
+        b_per_cell: float = 0.75 if is_6b else float(BYTES_PER_CEREBELLAR_CELL)
         zone_count = (n + MICROZONE_SCALE_GROUP - 1) // MICROZONE_SCALE_GROUP
         zone_scale_bytes = zone_count * 4 * 2  # 4 x FP16 per microzone
         budget_bytes = int(warm_ram_gib_budget * (1024 ** 3))
         total_warm = cortical_warm_bytes + cell_bytes + zone_scale_bytes
         return {
             "n_cells": n,
+            "cerebellum_mode": cerebellum_mode,
             "mossy_fibers": MOSSY_FIBERS_CANONICAL,
             "claws_per_granule": CLAWS_PER_GRANULE,
             "granule_4claw_patterns": GRANULE_4CLAW_PATTERNS,
             "mossy_weight_bytes": 0,
-            "bytes_per_cell": BYTES_PER_CEREBELLAR_CELL,
+            "bytes_per_cell": b_per_cell,
             "cell_storage_bytes": cell_bytes,
             "cell_storage_gb": cell_bytes / 1e9,
+            "cell_storage_gib": cell_bytes / (1024 ** 3),
             "zone_scale_bytes": zone_scale_bytes,
             "total_warm_bytes_with_cortex": total_warm,
             "warm_budget_bytes": budget_bytes,

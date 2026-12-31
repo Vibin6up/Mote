@@ -76,6 +76,15 @@ def _cmd_zpd_validate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_scale_bench(args: argparse.Namespace) -> int:
+    from mote.scale_bench import format_five_rung_report, run_five_rung_scale_benchmark
+
+    dev = _resolve_device(args.device)
+    res = run_five_rung_scale_benchmark(device=dev, dma_iters=int(args.dma_iters))
+    print(format_five_rung_report(res))
+    return 0
+
+
 def compute_dynamic_pool_motes(
     *,
     device: str,
@@ -291,6 +300,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional external read-only SHA-256-pinned Tier-B mount (spec_id:path:sha256)",
     )
     p_zpd.set_defaults(func=_cmd_zpd_validate)
+
+    p_sb = sub.add_parser("scale-bench", help="Run live 5-rung Whole-Brain Substrate 1.0 hardware scale benchmark")
+    p_sb.add_argument("--device", default="auto")
+    p_sb.add_argument("--dma-iters", type=int, default=8)
+    p_sb.set_defaults(func=_cmd_scale_bench)
 
     return parser
 

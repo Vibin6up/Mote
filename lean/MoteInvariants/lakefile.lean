@@ -17,5 +17,7 @@ lean_lib «MoteInvariants» where
     `ColumnMoEAndClusterTopology,
     `OctonionicAgencyAndCommunicatingCells,
     `IsingLayerJSpaceAndWitnessShells,
-    `PostFP32TilesMooseLiftsAndWholeBrain2PC
+    `PostFP32TilesMooseLiftsAndWholeBrain2PC,
+    `OzakiGramFreeGenomicTernaryAndGodement,
+    `HypergridPascalGrayAndAnchoring
   ]

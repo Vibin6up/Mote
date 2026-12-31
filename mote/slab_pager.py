@@ -27,23 +27,59 @@ from mote.column_spec import (
     MOTE_QUIESCENT_BYTES,
     MOTE_V2_ACTIVE_BYTES,
     MOTE_V2_QUIESCENT_BYTES,
+    MOTE_V3_QUIESCENT_BYTES,
     TILE_FORMAT_V1,
+    TILE_FORMAT_V2_FULL_NF4_86B,
     TILE_FORMAT_V2_POST_FP32,
+    TILE_FORMAT_V3_GENOMIC_TERNARY,
+    TILE_FORMAT_V3_HYBRID_PFC_NF4,
     VALID_TILE_FORMATS,
 )
 from mote.holon_store import EXTENT_ALIGN_BYTES, CoWMerkleCartridgeStore
-from mote.nf4 import FP16_MIN_NORMAL, AwakePlasticityOverlay, nf4_lut16_tensor
+from mote.nf4 import (
+    FP16_MIN_NORMAL,
+    AwakePlasticityOverlay,
+    genomic_w_dna_prior,
+    nf4_lut16_tensor,
+    pack_base3_6tap_10bit,
+    pack_mote_taps_nf4_u32,
+    pack_spinors_nf3_384b,
+    ternary_deadzone_snap,
+    unpack_base3_6tap_10bit,
+    unpack_mote_taps_nf4_u32,
+    unpack_spinors_nf3_384b,
+)
 
 # Cold 2 MiB extent framing:
 #   v1: 512 B header +   819 * 2,560 B = 2,097,152 B (1,536 B slack)
 #   v2: 512 B header + 1,365 * 1,536 B = 2,097,152 B exact (0 wasted bytes!)
+#   v3: 512 B header + 2,730 *   768 B = 2,097,152 B exact (0 wasted bytes!)
 COLD_EXTENT_HEADER_BYTES = 512
 MOTES_PER_COLD_EXTENT = (EXTENT_ALIGN_BYTES - COLD_EXTENT_HEADER_BYTES) // MOTE_QUIESCENT_BYTES  # 819
 MOTES_PER_COLD_EXTENT_V2 = (EXTENT_ALIGN_BYTES - COLD_EXTENT_HEADER_BYTES) // MOTE_V2_QUIESCENT_BYTES  # 1,365
+MOTES_PER_COLD_EXTENT_V3 = (EXTENT_ALIGN_BYTES - COLD_EXTENT_HEADER_BYTES) // MOTE_V3_QUIESCENT_BYTES  # 2,730
 _EXTENT_HDR_STRUCT = struct.Struct("<4sIII")
 _EXTENT_MAGIC = b"MTPG"
 _V2_QUIESCENT_MAGIC = 0xB6
 _V2_ACTIVE_MAGIC = 0xC4
+_V3_GENOMIC_MAGIC = 0xD3
+
+# High-value executive / episodic / workspace areas kept in 1,536 B NF4 inside v3_hybrid_pfc_nf4
+HYBRID_PFC_HPC_GNW_AREA_IDS: frozenset[int] = frozenset(
+    {
+        11,  # FEF
+        22, 23, 24,  # BA45, BA44_Broca, IFS_GODIVA
+        30, 31, 32, 33, 34, 35, 36, 37,  # DLPFC_BA46/9, FPC, preSMA, rIFC, dACC, OFC, vmPFC
+        41, 43,  # mPFC_dmn, Claustrum_GNW
+        44, 45, 46, 47, 48, 49,  # LEC, MEC, DG, CA3, CA1_btsp, Subiculum
+        55,  # Thal_Pulvinar_MD
+    }
+)
+
+
+def is_hybrid_nf4_area(area_id: int) -> bool:
+    """Return True if `area_id` stays in 1,536 B NF4 inside `v3_hybrid_pfc_nf4` unified slabs."""
+    return (int(area_id) & 63) in HYBRID_PFC_HPC_GNW_AREA_IDS
 
 
 def encode_cold_extent_ref(
@@ -155,6 +191,16 @@ def _unpack_omega_256x12b(tail_bx384: Tensor, om_min_fp16: Tensor, om_span_fp16:
     return om_min_fp16.float().unsqueeze(-1) + q12 * om_span_fp16.float().unsqueeze(-1)
 
 
+def _row_bytes_cpu(t: Tensor, b: int, dtype: torch.dtype, cols: int, width_b: int) -> Tensor:
+    """Force stride(-1) == 1 even on (1, 1) strided views before byte reinterpretation."""
+    x = t.detach().cpu().to(dtype).reshape(b, cols).clone(memory_format=torch.contiguous_format)
+    if x.stride(-1) != 1:
+        buf = torch.empty((b, cols), dtype=dtype)
+        buf.copy_(x)
+        x = buf
+    return x.view(torch.uint8).reshape(b, width_b)
+
+
 def pack_mote_batch_to_2560b(
     *,
     psi_bx256x4: Tensor,
@@ -194,21 +240,21 @@ def pack_mote_batch_to_2560b(
         else torch.zeros((b,), dtype=torch.uint8)
     )
 
-    # Vectorized header assembly (zero Python per-row torch.tensor allocations!)
+    # Vectorized header assembly (stride-1 safe even on sliced views!)
     hdr = out[:, 1024:1152]
-    hdr[:, 0:16] = scales_bx8_fp16.detach().cpu().to(torch.float16).reshape(b, 8).view(torch.uint8).reshape(b, 16)
-    hdr[:, 16:18] = w_out_scale_b_fp16.detach().cpu().to(torch.float16).reshape(b, 1).view(torch.uint8).reshape(b, 2)
-    hdr[:, 18:20] = omega_mean_b.detach().cpu().to(torch.float16).reshape(b, 1).view(torch.uint8).reshape(b, 2)
-    hdr[:, 20:24] = area_id_b.detach().cpu().to(torch.int32).reshape(b, 1).view(torch.uint8).reshape(b, 4)
+    hdr[:, 0:16] = _row_bytes_cpu(scales_bx8_fp16, b, torch.float16, 8, 16)
+    hdr[:, 16:18] = _row_bytes_cpu(w_out_scale_b_fp16, b, torch.float16, 1, 2)
+    hdr[:, 18:20] = _row_bytes_cpu(omega_mean_b, b, torch.float16, 1, 2)
+    hdr[:, 20:24] = _row_bytes_cpu(area_id_b, b, torch.int32, 1, 4)
     hdr[:, 24] = archetype_b.detach().cpu().to(torch.uint8).reshape(b)
-    hdr[:, 25:29] = generation_b.detach().cpu().to(torch.int32).reshape(b, 1).view(torch.uint8).reshape(b, 4)
-    hdr[:, 29:31] = om_min_f16.reshape(b, 1).view(torch.uint8).reshape(b, 2)
-    hdr[:, 31:33] = om_span_f16.reshape(b, 1).view(torch.uint8).reshape(b, 2)
+    hdr[:, 25:29] = _row_bytes_cpu(generation_b, b, torch.int32, 1, 4)
+    hdr[:, 29:31] = _row_bytes_cpu(om_min_f16, b, torch.float16, 1, 2)
+    hdr[:, 31:33] = _row_bytes_cpu(om_span_f16, b, torch.float16, 1, 2)
     hdr[:, 33] = ahp_u8
     hdr[:, 34] = _OMEGA_PACK_MAGIC
 
     # Pack (B, 256) int32 taps (1,024 B) in [1152:2176]; [2176:2560] stores 256x12-bit omega!
-    taps_u8 = nf4_taps_bx256_i32.detach().cpu().to(torch.int32).reshape(b, 256).view(torch.uint8).view(b, 1024)
+    taps_u8 = _row_bytes_cpu(nf4_taps_bx256_i32, b, torch.int32, 256, 1024)
     out[:, 1152:2176] = taps_u8
     return out
 
@@ -484,22 +530,22 @@ def pack_mote_batch_to_4096b_v2(
     out[:, 2048:3072] = packed_w.view(torch.uint8).reshape(b, 1024)
 
     meta = out[:, 3072:4096]
-    meta[:, 0:16] = scales_bx8_fp16.detach().cpu().to(torch.float16).reshape(b, 8).view(torch.uint8).reshape(b, 16)
-    meta[:, 16:18] = w_out_scale_b_fp16.detach().cpu().to(torch.float16).reshape(b, 1).view(torch.uint8).reshape(b, 2)
-    meta[:, 18:20] = om_min_f16.reshape(b, 1).view(torch.uint8).reshape(b, 2)
-    meta[:, 20:22] = om_span_f16.reshape(b, 1).view(torch.uint8).reshape(b, 2)
+    meta[:, 0:16] = _row_bytes_cpu(scales_bx8_fp16, b, torch.float16, 8, 16)
+    meta[:, 16:18] = _row_bytes_cpu(w_out_scale_b_fp16, b, torch.float16, 1, 2)
+    meta[:, 18:20] = _row_bytes_cpu(om_min_f16, b, torch.float16, 1, 2)
+    meta[:, 20:22] = _row_bytes_cpu(om_span_f16, b, torch.float16, 1, 2)
     # 2-byte pad at [22:24] keeps moose_u_bf16 8-byte aligned at offset 24 (matches scales_meta_fp16[:, 12:16]).
     if moose_u_bx4_bf16 is not None:
-        meta[:, 24:32] = moose_u_bx4_bf16.detach().cpu().to(torch.bfloat16).reshape(b, 4).view(torch.uint8).reshape(b, 8)
+        meta[:, 24:32] = _row_bytes_cpu(moose_u_bx4_bf16, b, torch.bfloat16, 4, 8)
     else:
         ident = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.bfloat16).unsqueeze(0).expand(b, 4).contiguous()
         meta[:, 24:32] = ident.view(torch.uint8).reshape(b, 8)
     if moose_f_b_fp16 is not None:
-        meta[:, 32:34] = moose_f_b_fp16.detach().cpu().to(torch.float16).reshape(b, 1).view(torch.uint8).reshape(b, 2)
+        meta[:, 32:34] = _row_bytes_cpu(moose_f_b_fp16, b, torch.float16, 1, 2)
     else:
         meta[:, 32:34] = torch.ones((b, 1), dtype=torch.float16).view(torch.uint8).reshape(b, 2)
-    meta[:, 36:40] = area_id_b.detach().cpu().to(torch.int32).reshape(b, 1).view(torch.uint8).reshape(b, 4)
-    meta[:, 40:44] = generation_b.detach().cpu().to(torch.int32).reshape(b, 1).view(torch.uint8).reshape(b, 4)
+    meta[:, 36:40] = _row_bytes_cpu(area_id_b, b, torch.int32, 1, 4)
+    meta[:, 40:44] = _row_bytes_cpu(generation_b, b, torch.int32, 1, 4)
     meta[:, 44] = archetype_b.detach().cpu().to(torch.uint8).reshape(b)
     meta[:, 45] = (
         ahp_mask_b.detach().cpu().to(torch.uint8).reshape(b)
@@ -545,6 +591,236 @@ def unpack_mote_batch_from_4096b_v2(rows_bx4096_u8: Tensor) -> Dict[str, Tensor]
     }
 
 
+def pack_mote_batch_to_768b_v3(
+    *,
+    psi_bx256x4: Tensor,
+    area_id_b: Tensor,
+    archetype_b: Tensor,
+    generation_b: Tensor,
+    w_out_scale_b_fp16: Tensor,
+    omega_bx256: Tensor,
+    scales_bx8_fp16: Optional[Tensor] = None,
+    nf4_taps_bx256_i32: Optional[Tensor] = None,
+    weights_bx256x6: Optional[Tensor] = None,
+    ternary_deltas_bx256x6: Optional[Tensor] = None,
+    alpha_scales_bx8_fp16: Optional[Tensor] = None,
+    ternary_tau: float = 0.04,
+    ahp_mask_b: Optional[Tensor] = None,
+    moose_u_bx4_bf16: Optional[Tensor] = None,
+    moose_f_b_fp16: Optional[Tensor] = None,
+    two_o_code_b: Optional[Tensor] = None,
+) -> Tensor:
+    """Vectorized pack of B v3 Genomic-Ternary Motes into exact `(B, 768)` `uint8` (`3.0 B/n`).
+
+    Layout (exact 768 B = 320 + 384 + 64, packing 2,730 Motes + 512 B header = 2 MiB exact):
+      [0:320]   320 B  base-3 6-tap 10-bit ternary plastic deltas over 0 B Philox w_DNA prior
+      [320:704] 384 B  4 x NF3 resting spinors (12 bits/n, cos > 0.985)
+      [704:768]  64 B  header (alpha_scales, psi_scales, w_out_scale, om_min/span, Moose U/f,
+                       generation, 8x per-warp d_omega, magic=0xD3, two_o_code, area_id, flags)
+    """
+    b = int(psi_bx256x4.shape[0])
+    out = torch.zeros((b, MOTE_V3_QUIESCENT_BYTES), dtype=torch.uint8)
+    if b == 0:
+        return out
+
+    area_i32 = area_id_b.detach().cpu().to(torch.int32).reshape(b)
+    arch_u8 = archetype_b.detach().cpu().to(torch.uint8).reshape(b)
+
+    if ternary_deltas_bx256x6 is not None:
+        t_del = ternary_deltas_bx256x6.detach().cpu().to(torch.int8).reshape(b, 256, 6)
+        if alpha_scales_bx8_fp16 is not None:
+            alpha_fp16 = alpha_scales_bx8_fp16.detach().cpu().to(torch.float16).reshape(b, 8)
+        else:
+            alpha_fp16 = torch.full((b, 8), 0.05, dtype=torch.float16)
+    else:
+        if weights_bx256x6 is not None:
+            w_act = weights_bx256x6.detach().cpu().float().reshape(b, 256, 6)
+        elif nf4_taps_bx256_i32 is not None and scales_bx8_fp16 is not None:
+            w_act = unpack_mote_taps_nf4_u32(
+                nf4_taps_bx256_i32.detach().cpu().reshape(b, 256),
+                scales_bx8_fp16.detach().cpu().reshape(b, 8),
+            )
+        else:
+            raise ValueError("Provide ternary_deltas_bx256x6, weights_bx256x6, or (nf4_taps, scales).")
+        w_dna = genomic_w_dna_prior(area_i32, arch_u8, device="cpu")
+        diff_w = (w_act - w_dna).view(b, 8, 32, 6)
+        # Snap directly in raw diff units (exact |diff| < tau -> 0) and set alpha_fp16 to the
+        # L2-optimal mean magnitude over active taps (eliminates amax outlier inflation & ratcheting).
+        tau_eff = max(1e-6, float(ternary_tau))
+        t_del_w = ternary_deadzone_snap(diff_w, tau_eff)
+        act = t_del_w != 0
+        cnt = act.sum(dim=(2, 3))
+        mean_a = (diff_w.abs() * act.float()).sum(dim=(2, 3)) / cnt.clamp_min(1).float()
+        alpha_fp16 = torch.where(
+            cnt > 0,
+            mean_a.clamp(min=FP16_MIN_NORMAL, max=65_504.0),
+            torch.full_like(mean_a, FP16_MIN_NORMAL),
+        ).to(torch.float16)
+        t_del = t_del_w.reshape(b, 256, 6)
+
+    out[:, 0:320] = pack_base3_6tap_10bit(t_del)
+    psi_384, psi_sc_fp16 = pack_spinors_nf3_384b(psi_bx256x4)
+    out[:, 320:704] = psi_384
+
+    om_full = omega_bx256.detach().float().cpu().reshape(b, 256)
+    om_warp = om_full.view(b, 8, 32).mean(dim=-1)
+    om_min = om_warp.amin(dim=-1)
+    om_span = (om_warp.amax(dim=-1) - om_min).clamp_min(1e-6)
+    om_min_f16 = om_min.to(torch.float16)
+    om_span_f16 = om_span.to(torch.float16)
+    d_om_warp_u8 = torch.clamp(
+        ((om_warp - om_min_f16.float().unsqueeze(-1)) / om_span_f16.float().clamp_min(1e-6).unsqueeze(-1) * 255.0).round(),
+        0,
+        255,
+    ).to(torch.uint8)
+
+    hdr = out[:, 704:768]
+    hdr[:, 0:16] = _row_bytes_cpu(alpha_fp16, b, torch.float16, 8, 16)
+    hdr[:, 16:32] = _row_bytes_cpu(psi_sc_fp16, b, torch.float16, 8, 16)
+    hdr[:, 32:34] = _row_bytes_cpu(w_out_scale_b_fp16, b, torch.float16, 1, 2)
+    hdr[:, 34:36] = _row_bytes_cpu(om_min_f16, b, torch.float16, 1, 2)
+    hdr[:, 36:38] = _row_bytes_cpu(om_span_f16, b, torch.float16, 1, 2)
+    if moose_f_b_fp16 is not None:
+        hdr[:, 38:40] = _row_bytes_cpu(moose_f_b_fp16, b, torch.float16, 1, 2)
+    else:
+        hdr[:, 38:40] = torch.ones((b, 1), dtype=torch.float16).view(torch.uint8).reshape(b, 2)
+    if moose_u_bx4_bf16 is not None:
+        hdr[:, 40:48] = _row_bytes_cpu(moose_u_bx4_bf16, b, torch.bfloat16, 4, 8)
+    else:
+        ident = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.bfloat16).unsqueeze(0).expand(b, 4).contiguous()
+        hdr[:, 40:48] = ident.view(torch.uint8).reshape(b, 8)
+    hdr[:, 48:52] = _row_bytes_cpu(generation_b, b, torch.int32, 1, 4)
+    hdr[:, 52:60] = d_om_warp_u8
+    hdr[:, 60] = _V3_GENOMIC_MAGIC
+    hdr[:, 61] = (
+        two_o_code_b.detach().cpu().to(torch.uint8).reshape(b)
+        if two_o_code_b is not None
+        else torch.zeros((b,), dtype=torch.uint8)
+    )
+    ahp_u8 = (
+        ahp_mask_b.detach().cpu().to(torch.uint8).reshape(b)
+        if ahp_mask_b is not None
+        else torch.zeros((b,), dtype=torch.uint8)
+    )
+    # Full 8-bit ahp_mask: low 6 bits in hdr[63] bits 2..7, high 2 bits in hdr[62] bits 6..7.
+    hdr[:, 62] = (area_i32 & 63).to(torch.uint8) | ((ahp_u8 >> 6) << 6)
+    hdr[:, 63] = (arch_u8 & 0x03) | ((ahp_u8 & 0x3F) << 2)
+    return out
+
+
+def unpack_mote_batch_from_768b_v3(rows_bx768_u8: Tensor) -> Dict[str, Tensor]:
+    """Vectorized unpack of `(B, 768)` `uint8` v3 Genomic-Ternary rows back into active fields."""
+    if rows_bx768_u8.dim() != 2 or int(rows_bx768_u8.shape[1]) != MOTE_V3_QUIESCENT_BYTES:
+        raise ValueError(f"Expected (B, {MOTE_V3_QUIESCENT_BYTES}) uint8 tensor, got {tuple(rows_bx768_u8.shape)}.")
+    raw = rows_bx768_u8.detach().cpu().contiguous()
+    b = int(raw.shape[0])
+    hdr = raw[:, 704:768].contiguous()
+    if b > 0 and not bool((hdr[:, 60] == _V3_GENOMIC_MAGIC).all().item()):
+        raise ValueError("Invalid v3 Genomic-Ternary tile magic byte (expected 0xD3).")
+
+    alpha_fp16 = hdr[:, 0:16].clone().view(torch.float16).reshape(b, 8)
+    psi_sc_fp16 = hdr[:, 16:32].clone().view(torch.float16).reshape(b, 8)
+    wo_fp16 = hdr[:, 32:34].clone().view(torch.float16).reshape(b)
+    om_min_fp16 = hdr[:, 34:36].clone().view(torch.float16).reshape(b)
+    om_span_fp16 = hdr[:, 36:38].clone().view(torch.float16).reshape(b)
+    moose_f_fp16 = hdr[:, 38:40].clone().view(torch.float16).reshape(b)
+    moose_u_bf16 = hdr[:, 40:48].clone().view(torch.bfloat16).reshape(b, 4)
+    gen_i32 = hdr[:, 48:52].clone().view(torch.int32).reshape(b)
+    d_om_warp_u8 = hdr[:, 52:60].clone()
+    two_o_u8 = hdr[:, 61].clone()
+    area_i32 = (hdr[:, 62] & 63).to(torch.int32)
+    flags_u8 = hdr[:, 63]
+    arch_u8 = flags_u8 & 0x03
+    ahp_u8 = ((flags_u8 >> 2) & 0x3F) | ((hdr[:, 62] >> 6) << 6)
+
+    t_del = unpack_base3_6tap_10bit(raw[:, 0:320])
+    psi = unpack_spinors_nf3_384b(raw[:, 320:704], psi_sc_fp16)
+
+    w_dna = genomic_w_dna_prior(area_i32, arch_u8, device="cpu")
+    w_recon = w_dna + t_del.float() * alpha_fp16.float().view(b, 8, 1, 1).expand(b, 8, 32, 6).reshape(b, 256, 6)
+    nf4_taps_i32, nf4_scales_fp16 = (
+        pack_mote_taps_nf4_u32(w_recon)
+        if b > 0
+        else (torch.empty((0, 256), dtype=torch.int32), torch.empty((0, 8), dtype=torch.float16))
+    )
+
+    om_warp = om_min_fp16.float().unsqueeze(-1) + (d_om_warp_u8.float() / 255.0) * om_span_fp16.float().unsqueeze(-1)
+    om_256 = om_warp.unsqueeze(-1).expand(b, 8, 32).reshape(b, 256).contiguous()
+    return {
+        "psi": psi,
+        "weights_256x6": w_recon,
+        "ternary_deltas": t_del,
+        "alpha_scales_fp16": alpha_fp16,
+        "scales_fp16": nf4_scales_fp16,
+        "nf4_taps_u32": nf4_taps_i32,
+        "w_out_scale_fp16": wo_fp16,
+        "omega_mean": om_256.mean(dim=-1) if b > 0 else torch.empty((0,), dtype=torch.float32),
+        "omega_256": om_256,
+        "om_min_fp16": om_min_fp16,
+        "om_span_fp16": om_span_fp16,
+        "area_id": area_i32,
+        "archetype": arch_u8,
+        "generation": gen_i32,
+        "ahp_mask": ahp_u8,
+        "moose_u_bf16": moose_u_bf16,
+        "moose_f_fp16": moose_f_fp16,
+        "two_o_code": two_o_u8,
+    }
+
+
+def pack_hybrid_2mib_extent(rows: Sequence[bytes], *, page_id: int = 0) -> Tuple[bytes, List[int]]:
+    """Pack mixed `768 B` (Genomic-Ternary) and `1,536 B` (NF4) rows into one exact `2 MiB` extent.
+
+    Header layout (512 B):
+      [0:16]   `<4sIII` (`MTPG`, `fmt_ver=4`, `page_id`, `n_subslots_used`)
+      [16:358] `2,730`-bit bitmap (`342 B`): bit `s == 1` marks a `1,536 B` NF4 Mote starting at sub-slot `s`
+    Returns `(extent_2mib_bytes, subslot_offsets)`.
+    """
+    buf = bytearray(EXTENT_ALIGN_BYTES)
+    offsets: List[int] = []
+    cur = 0
+    for row in rows:
+        n = len(row)
+        if n == MOTE_V3_QUIESCENT_BYTES:
+            width = 1
+        elif n == MOTE_V2_QUIESCENT_BYTES:
+            width = 2
+        else:
+            raise ValueError(f"Hybrid extent accepts only 768 B or 1,536 B rows, got {n} B.")
+        if cur + width > MOTES_PER_COLD_EXTENT_V3:
+            raise OverflowError(f"Hybrid extent overflow: need {cur + width} sub-slots > {MOTES_PER_COLD_EXTENT_V3}.")
+        pos = COLD_EXTENT_HEADER_BYTES + cur * MOTE_V3_QUIESCENT_BYTES
+        buf[pos : pos + n] = row
+        if width == 2:
+            buf[16 + (cur >> 3)] |= 1 << (cur & 7)
+        offsets.append(cur)
+        cur += width
+    _EXTENT_HDR_STRUCT.pack_into(buf, 0, _EXTENT_MAGIC, 4, int(page_id) & 0xFFFFFFFF, cur)
+    return bytes(buf), offsets
+
+
+def unpack_hybrid_2mib_extent(extent_bytes: bytes) -> Tuple[int, List[Tuple[int, bytes]]]:
+    """Unpack a `fmt_ver=4` unified `2 MiB` hybrid extent -> `(page_id, [(subslot, row_bytes), ...])`."""
+    if len(extent_bytes) != EXTENT_ALIGN_BYTES:
+        raise ValueError(f"Expected {EXTENT_ALIGN_BYTES} B extent, got {len(extent_bytes)} B.")
+    magic, fmt_ver, page_id, n_sub = _EXTENT_HDR_STRUCT.unpack_from(extent_bytes, 0)
+    if magic != _EXTENT_MAGIC or fmt_ver != 4:
+        raise ValueError(f"Expected hybrid extent MTPG v4, got magic={magic!r} fmt_ver={fmt_ver}.")
+    if n_sub > MOTES_PER_COLD_EXTENT_V3:
+        raise ValueError(f"Corrupt hybrid extent subslot count {n_sub} > {MOTES_PER_COLD_EXTENT_V3}.")
+    entries: List[Tuple[int, bytes]] = []
+    cur = 0
+    while cur < n_sub:
+        is_nf4 = ((extent_bytes[16 + (cur >> 3)] >> (cur & 7)) & 1) == 1
+        width = 2 if is_nf4 else 1
+        if cur + width > n_sub:
+            raise ValueError(f"Truncated 2-subslot NF4 entry at subslot {cur}/{n_sub}.")
+        pos = COLD_EXTENT_HEADER_BYTES + cur * MOTE_V3_QUIESCENT_BYTES
+        entries.append((cur, extent_bytes[pos : pos + width * MOTE_V3_QUIESCENT_BYTES]))
+        cur += width
+    return int(page_id), entries
+
+
 class MultiTierSlabPager:
     """Flat-array VRAM <-> DDR <-> NVMe slab pager with zero Python-dict blobs & strict dwell guard."""
 
@@ -569,9 +845,26 @@ class MultiTierSlabPager:
         self.tile_format = str(inferred_fmt)
         if self.tile_format not in VALID_TILE_FORMATS:
             raise ValueError(f"Unknown tile_format {self.tile_format!r}; expected one of {VALID_TILE_FORMATS}.")
-        self.is_v2 = self.tile_format == TILE_FORMAT_V2_POST_FP32
-        self.quiescent_bytes = MOTE_V2_QUIESCENT_BYTES if self.is_v2 else MOTE_QUIESCENT_BYTES
-        self.motes_per_cold_extent = MOTES_PER_COLD_EXTENT_V2 if self.is_v2 else MOTES_PER_COLD_EXTENT
+        self.is_v2 = self.tile_format in (TILE_FORMAT_V2_POST_FP32, TILE_FORMAT_V2_FULL_NF4_86B)
+        self.is_v3_genomic = self.tile_format == TILE_FORMAT_V3_GENOMIC_TERNARY
+        self.is_v3_hybrid = self.tile_format == TILE_FORMAT_V3_HYBRID_PFC_NF4
+        self.is_post_fp32 = self.is_v2 or self.is_v3_genomic or self.is_v3_hybrid
+        if self.is_v3_genomic:
+            self.quiescent_bytes = MOTE_V3_QUIESCENT_BYTES
+            self.motes_per_cold_extent = MOTES_PER_COLD_EXTENT_V3
+            self._warm_subslot_stride = MOTE_V3_QUIESCENT_BYTES
+        elif self.is_v3_hybrid:
+            self.quiescent_bytes = MOTE_V3_QUIESCENT_BYTES  # sub-slot base unit (PFC/HPC/GNW uses 2)
+            self.motes_per_cold_extent = MOTES_PER_COLD_EXTENT_V3
+            self._warm_subslot_stride = MOTE_V3_QUIESCENT_BYTES
+        elif self.is_v2:
+            self.quiescent_bytes = MOTE_V2_QUIESCENT_BYTES
+            self.motes_per_cold_extent = MOTES_PER_COLD_EXTENT_V2
+            self._warm_subslot_stride = MOTE_V2_QUIESCENT_BYTES
+        else:
+            self.quiescent_bytes = MOTE_QUIESCENT_BYTES
+            self.motes_per_cold_extent = MOTES_PER_COLD_EXTENT
+            self._warm_subslot_stride = MOTE_QUIESCENT_BYTES
         self.max_virtual_motes = int(max_virtual_motes)
         self.warm_ram_capacity_motes = int(warm_ram_capacity_motes)
         if self.warm_ram_capacity_motes <= 0 or self.max_virtual_motes <= 0:
@@ -588,6 +881,14 @@ class MultiTierSlabPager:
             torch.cuda.Stream(device=self.pool.device) if self.use_cuda else None
         )
 
+        # In hybrid mode, each logical Mote slot reserves 2 sub-slots (1,536 B max) for O(1) swap safety
+        # while cold 2 MiB extents pack exact variable-width (768 B / 1,536 B) entries with 0 waste.
+        self._warm_row_width_u8 = torch.full((self.warm_ram_capacity_motes,), 1, dtype=torch.uint8)
+        self.page_table_warm_width_u8 = torch.zeros((self.max_virtual_motes,), dtype=torch.uint8)
+        self._warm_storage_bytes_per_slot = (
+            MOTE_V2_QUIESCENT_BYTES if self.is_v3_hybrid else self.quiescent_bytes
+        )
+
         # Flat int32 page tables (zero Python dict blobs!)
         self.page_table_vram = torch.full((self.max_virtual_motes,), -1, dtype=torch.int32)
         self.page_table_warm = torch.full((self.max_virtual_motes,), -1, dtype=torch.int32)
@@ -598,9 +899,9 @@ class MultiTierSlabPager:
         self.mote_generation = torch.zeros((self.max_virtual_motes,), dtype=torch.int32)
         self.last_touch_tick = torch.zeros((self.max_virtual_motes,), dtype=torch.int32)
 
-        # Contiguous warm RAM slab `(warm_ram_capacity_motes, quiescent_bytes)` uint8
+        # Contiguous warm RAM slab `(warm_ram_capacity_motes, slot_bytes)` uint8
         self.warm_slab_u8 = torch.zeros(
-            (self.warm_ram_capacity_motes, self.quiescent_bytes),
+            (self.warm_ram_capacity_motes, self._warm_storage_bytes_per_slot),
             dtype=torch.uint8,
             pin_memory=should_pin,
         )
@@ -674,7 +975,7 @@ class MultiTierSlabPager:
         scan = min(n, 512)
         for step in range(scan):
             idx = (start + step) % n
-            if protected_gids and int(self.vram_owner[idx].item()) in protected_gids:
+            if protected_gids and self._dec_gid(int(self.vram_owner[idx].item())) in protected_gids:
                 continue
             age = cur - int(self.vram_loaded_tick[idx].item())
             if age >= self.min_dwell_ticks and age > best_age:
@@ -683,7 +984,11 @@ class MultiTierSlabPager:
         self._vram_clock_hand = (start + scan) % n
         if best_slot >= 0 or scan == n:
             return best_slot
-        ages = cur - self.vram_loaded_tick
+        ages = (cur - self.vram_loaded_tick).clone()
+        if protected_gids:
+            for idx in range(n):
+                if self._dec_gid(int(self.vram_owner[idx].item())) in protected_gids:
+                    ages[idx] = -1
         best_idx = int(torch.argmax(ages).item())
         return best_idx if int(ages[best_idx].item()) >= self.min_dwell_ticks else -1
 
@@ -705,7 +1010,7 @@ class MultiTierSlabPager:
                 f"Insufficient free warm RAM slots ({len(self._free_warm_stack)} < {count}); "
                 "flush cold extents during sleep first."
             )
-        chosen_list = [self._free_warm_stack.pop() for _ in range(count)]
+        chosen_list = [self._pop_free_warm_slot() for _ in range(count)]
         chosen_slots = torch.tensor(chosen_list, dtype=torch.long)
 
         from mote.column_engine import default_laminar_nf4_taps_u32
@@ -728,7 +1033,54 @@ class MultiTierSlabPager:
             arch = torch.zeros((sz,), dtype=torch.uint8)
             gens = torch.zeros((sz,), dtype=torch.int32)
             taps = base_taps.unsqueeze(0).expand(sz, 256).contiguous()
-            if self.is_v2:
+            if self.is_v3_genomic:
+                packed = pack_mote_batch_to_768b_v3(
+                    psi_bx256x4=psi,
+                    area_id_b=area,
+                    archetype_b=arch,
+                    generation_b=gens,
+                    w_out_scale_b_fp16=wo,
+                    omega_bx256=om_256,
+                    scales_bx8_fp16=scales,
+                    nf4_taps_bx256_i32=taps & 0xFFFFFF,
+                )
+                self.warm_slab_u8[slots] = packed
+                self.page_table_warm_width_u8[gids] = 1
+            elif self.is_v3_hybrid:
+                for i in range(sz):
+                    ai = int(area[i].item())
+                    ws_i = int(slots[i].item())
+                    g_i = int(gids[i].item())
+                    if is_hybrid_nf4_area(ai):
+                        r_nf4 = pack_mote_batch_to_1536b_v2(
+                            psi_bx256x4=psi[i : i + 1],
+                            scales_bx8_fp16=scales[i : i + 1],
+                            w_out_scale_b_fp16=wo[i : i + 1],
+                            omega_bx256=om_256[i : i + 1],
+                            area_id_b=area[i : i + 1],
+                            archetype_b=arch[i : i + 1],
+                            generation_b=gens[i : i + 1],
+                            nf4_taps_bx256_i32=taps[i : i + 1] & 0xFFFFFF,
+                        )[0]
+                        self.warm_slab_u8[ws_i].copy_(r_nf4)
+                        self._warm_row_width_u8[ws_i] = 2
+                        self.page_table_warm_width_u8[g_i] = 2
+                    else:
+                        r_g = pack_mote_batch_to_768b_v3(
+                            psi_bx256x4=psi[i : i + 1],
+                            area_id_b=area[i : i + 1],
+                            archetype_b=arch[i : i + 1],
+                            generation_b=gens[i : i + 1],
+                            w_out_scale_b_fp16=wo[i : i + 1],
+                            omega_bx256=om_256[i : i + 1],
+                            scales_bx8_fp16=scales[i : i + 1],
+                            nf4_taps_bx256_i32=taps[i : i + 1] & 0xFFFFFF,
+                        )[0]
+                        self.warm_slab_u8[ws_i, :MOTE_V3_QUIESCENT_BYTES].copy_(r_g)
+                        self.warm_slab_u8[ws_i, MOTE_V3_QUIESCENT_BYTES:].zero_()
+                        self._warm_row_width_u8[ws_i] = 1
+                        self.page_table_warm_width_u8[g_i] = 1
+            elif self.is_v2:
                 packed = pack_mote_batch_to_1536b_v2(
                     psi_bx256x4=psi,
                     scales_bx8_fp16=scales,
@@ -739,6 +1091,7 @@ class MultiTierSlabPager:
                     generation_b=gens,
                     nf4_taps_bx256_i32=taps,
                 )
+                self.warm_slab_u8[slots] = packed
             else:
                 packed = pack_mote_batch_to_2560b(
                     psi_bx256x4=psi,
@@ -751,7 +1104,7 @@ class MultiTierSlabPager:
                     generation_b=gens,
                     nf4_taps_bx256_i32=taps,
                 )
-            self.warm_slab_u8[slots] = packed
+                self.warm_slab_u8[slots] = packed
             self.page_table_warm[gids] = slots.to(torch.int32)
             gids_i32 = torch.where(gids < 0x80000000, gids, gids - 0x100000000).to(torch.int32)
             self.warm_owner[slots] = gids_i32
@@ -795,7 +1148,7 @@ class MultiTierSlabPager:
             self.dwell_blocks_total += 1
             return False
 
-        # Fold BF16 fast weights back into NF4 (preserving d_omega high byte on v2!) & release awake slot.
+        # Fold BF16 fast weights back into NF4 (preserving d_omega high byte on v2/v3!) & release awake slot.
         if overlay is not None:
             awake_slot = int(self.pool.col_awake_slots[vs].item())
             if 0 <= awake_slot < overlay.max_awake:
@@ -804,29 +1157,50 @@ class MultiTierSlabPager:
                     awake_slot,
                     self.pool.nf4_taps_u32,
                     self.pool.scales_fp16,
-                    preserve_high_byte=self.is_v2,
+                    preserve_high_byte=self.is_post_fp32,
                 )
         self.pool.release_awake_slot(vs, overlay=overlay)
 
-        if self.is_v2:
+        row_width = 1
+        if self.is_post_fp32:
             om_v2 = self.pool.decode_v2_omega(vs).unsqueeze(0)
             moose_u = self.pool.scales_meta_fp16[vs : vs + 1, 12:16].view(torch.bfloat16).reshape(1, 4)
             moose_f = self.pool.scales_meta_fp16[vs : vs + 1, 16]
             two_o = self.pool.scales_meta_fp16[vs, 17:18].view(torch.uint8)[0:1].clone()
-            row = pack_mote_batch_to_1536b_v2(
-                psi_bx256x4=self.pool.psi_pool_bf16[vs : vs + 1].float(),
-                scales_bx8_fp16=self.pool.scales_meta_fp16[vs : vs + 1, :8],
-                w_out_scale_b_fp16=self.pool.scales_meta_fp16[vs : vs + 1, 8],
-                omega_bx256=om_v2,
-                area_id_b=self.pool.col_area_ids[vs : vs + 1],
-                archetype_b=self.pool.col_archetypes[vs : vs + 1],
-                generation_b=self.mote_generation[gid : gid + 1],
-                ahp_mask_b=self.pool.col_ahp_mask[vs : vs + 1],
-                nf4_taps_bx256_i32=self.pool.nf4_domega_u32[vs : vs + 1] & 0xFFFFFF,
-                moose_u_bx4_bf16=moose_u,
-                moose_f_b_fp16=moose_f,
-                two_o_code_b=two_o,
-            )[0]
+            area_id_val = int(self.pool.col_area_ids[vs].item())
+            use_v3_row = self.is_v3_genomic or (self.is_v3_hybrid and not is_hybrid_nf4_area(area_id_val))
+            if use_v3_row:
+                row = pack_mote_batch_to_768b_v3(
+                    psi_bx256x4=self.pool.psi_pool_bf16[vs : vs + 1].float(),
+                    area_id_b=self.pool.col_area_ids[vs : vs + 1],
+                    archetype_b=self.pool.col_archetypes[vs : vs + 1],
+                    generation_b=self.mote_generation[gid : gid + 1],
+                    w_out_scale_b_fp16=self.pool.scales_meta_fp16[vs : vs + 1, 8],
+                    omega_bx256=om_v2,
+                    scales_bx8_fp16=self.pool.scales_meta_fp16[vs : vs + 1, :8],
+                    nf4_taps_bx256_i32=self.pool.nf4_domega_u32[vs : vs + 1] & 0xFFFFFF,
+                    ahp_mask_b=self.pool.col_ahp_mask[vs : vs + 1],
+                    moose_u_bx4_bf16=moose_u,
+                    moose_f_b_fp16=moose_f,
+                    two_o_code_b=two_o,
+                )[0]
+                row_width = 1
+            else:
+                row = pack_mote_batch_to_1536b_v2(
+                    psi_bx256x4=self.pool.psi_pool_bf16[vs : vs + 1].float(),
+                    scales_bx8_fp16=self.pool.scales_meta_fp16[vs : vs + 1, :8],
+                    w_out_scale_b_fp16=self.pool.scales_meta_fp16[vs : vs + 1, 8],
+                    omega_bx256=om_v2,
+                    area_id_b=self.pool.col_area_ids[vs : vs + 1],
+                    archetype_b=self.pool.col_archetypes[vs : vs + 1],
+                    generation_b=self.mote_generation[gid : gid + 1],
+                    ahp_mask_b=self.pool.col_ahp_mask[vs : vs + 1],
+                    nf4_taps_bx256_i32=self.pool.nf4_domega_u32[vs : vs + 1] & 0xFFFFFF,
+                    moose_u_bx4_bf16=moose_u,
+                    moose_f_b_fp16=moose_f,
+                    two_o_code_b=two_o,
+                )[0]
+                row_width = 2
         else:
             row = pack_mote_batch_to_2560b(
                 psi_bx256x4=self.pool.psi_pool[vs : vs + 1],
@@ -847,7 +1221,17 @@ class MultiTierSlabPager:
             prev_owner = self._dec_gid(int(self.warm_owner[ws].item()))
             if prev_owner >= 0 and prev_owner != gid:
                 self.page_table_warm[prev_owner] = -1
-        self.warm_slab_u8[ws].copy_(row)
+        if self.is_v3_hybrid and row_width == 1:
+            self.warm_slab_u8[ws, :MOTE_V3_QUIESCENT_BYTES].copy_(row)
+            self.warm_slab_u8[ws, MOTE_V3_QUIESCENT_BYTES:].zero_()
+            self._warm_row_width_u8[ws] = 1
+            self.page_table_warm_width_u8[gid] = 1
+        elif self.is_v3_hybrid:
+            self.warm_slab_u8[ws].copy_(row)
+            self._warm_row_width_u8[ws] = 2
+            self.page_table_warm_width_u8[gid] = 2
+        else:
+            self.warm_slab_u8[ws].copy_(row)
         self.warm_owner[ws] = self._enc_gid(gid)
         self.page_table_warm[gid] = ws
         self.page_table_vram[gid] = -1
@@ -873,15 +1257,30 @@ class MultiTierSlabPager:
         page_id, row_idx = decode_cold_extent_ref(packed_ref, slots_per_extent=self.motes_per_cold_extent)
         raw = self.cold_store.read_live_page(page_id)
         magic, fmt_ver, hdr_pid, count = _EXTENT_HDR_STRUCT.unpack_from(raw, 0)
-        expected_ver = 2 if self.is_v2 else 1
+        if self.is_v3_hybrid:
+            expected_ver = 4
+        elif self.is_v3_genomic:
+            expected_ver = 3
+        elif self.is_v2:
+            expected_ver = 2
+        else:
+            expected_ver = 1
         if magic != _EXTENT_MAGIC or fmt_ver != expected_ver:
             raise ValueError(
                 f"Cold extent header mismatch on page {page_id}: magic={magic!r}, fmt_ver={fmt_ver}, expected_ver={expected_ver}."
             )
-        if hdr_pid != page_id or not (0 <= row_idx < count):
+        if hdr_pid != page_id or count > self.motes_per_cold_extent or not (0 <= row_idx < count):
             raise IndexError(
-                f"Cold extent slot out of bounds on page {page_id} (hdr_pid={hdr_pid}, row_idx={row_idx}, count={count})."
+                f"Cold extent slot out of bounds on page {page_id} (hdr_pid={hdr_pid}, row_idx={row_idx}, count={count}, max={self.motes_per_cold_extent})."
             )
+        if self.is_v3_hybrid:
+            is_nf4 = ((raw[16 + (row_idx >> 3)] >> (row_idx & 7)) & 1) == 1
+            width = 2 if is_nf4 else 1
+            if row_idx + width > count:
+                raise ValueError(f"Truncated hybrid NF4 cold entry at subslot {row_idx}/{count}.")
+            nbytes = width * MOTE_V3_QUIESCENT_BYTES
+            off = COLD_EXTENT_HEADER_BYTES + row_idx * MOTE_V3_QUIESCENT_BYTES
+            return torch.frombuffer(bytearray(raw[off : off + nbytes]), dtype=torch.uint8).clone()
         off = COLD_EXTENT_HEADER_BYTES + row_idx * self.quiescent_bytes
         return torch.frombuffer(bytearray(raw[off : off + self.quiescent_bytes]), dtype=torch.uint8).clone()
 
@@ -899,12 +1298,12 @@ class MultiTierSlabPager:
             gids = [int(x) for x in global_mote_ids.detach().cpu().reshape(-1).tolist()]
         else:
             gids = [int(x) for x in global_mote_ids]
-        prot_set: set[int] = set()
+        prot_set: set[int] = set(gids)
         if protected_ids is not None:
             if isinstance(protected_ids, Tensor):
-                prot_set = {int(x) for x in protected_ids.detach().cpu().reshape(-1).tolist()}
+                prot_set.update(int(x) for x in protected_ids.detach().cpu().reshape(-1).tolist())
             else:
-                prot_set = {int(x) for x in protected_ids}
+                prot_set.update(int(x) for x in protected_ids)
 
         slots_out: List[int] = []
         deferred: List[int] = []
@@ -921,7 +1320,10 @@ class MultiTierSlabPager:
             # Stage incoming row BEFORE evicting target_vs so exclusive 1-for-1 hot<->warm swap never clobbers gid!
             ws = int(self.page_table_warm[gid].item())
             if ws >= 0:
-                row = self.warm_slab_u8[ws : ws + 1].clone()
+                if self.is_v3_hybrid and int(self._warm_row_width_u8[ws].item()) == 1:
+                    row = self.warm_slab_u8[ws : ws + 1, :MOTE_V3_QUIESCENT_BYTES].clone()
+                else:
+                    row = self.warm_slab_u8[ws : ws + 1].clone()
                 from_warm_slot = ws
             else:
                 row = self._read_cold_mote_row(gid).unsqueeze(0)
@@ -941,6 +1343,8 @@ class MultiTierSlabPager:
                     self._free_warm_stack.append(from_warm_slot)
                 if not self.evict_vram_slot_to_warm(target_vs, current_tick, overlay=overlay, router=router):
                     if from_warm_slot >= 0:
+                        if self._free_warm_stack and self._free_warm_stack[-1] == from_warm_slot:
+                            self._free_warm_stack.pop()
                         self.warm_owner[from_warm_slot] = self._enc_gid(gid)
                         self.page_table_warm[gid] = from_warm_slot
                     deferred.append(gid)
@@ -951,17 +1355,38 @@ class MultiTierSlabPager:
                 # Free warm slot when promoting into exclusive VRAM residency.
                 self.warm_owner[from_warm_slot] = -1
                 self.page_table_warm[gid] = -1
+                self.page_table_warm_width_u8[gid] = 0
                 self._free_warm_stack.append(from_warm_slot)
 
-            unpacked = (
-                unpack_mote_batch_from_1536b_v2(row)
-                if self.is_v2
-                else unpack_mote_batch_from_2560b(row)
-            )
+            row_len = int(row.shape[1])
+            if row_len == MOTE_V3_QUIESCENT_BYTES:
+                unpacked = unpack_mote_batch_from_768b_v3(row)
+            elif row_len == MOTE_V2_QUIESCENT_BYTES:
+                unpacked = unpack_mote_batch_from_1536b_v2(row)
+            else:
+                unpacked = unpack_mote_batch_from_2560b(row)
             dev = self.pool.device
             self.pool.release_awake_slot(target_vs, overlay=overlay)
             self.pool.acquire_awake_slot(target_vs, overlay=overlay)
-            if self.is_v2:
+            if self.is_post_fp32 and self.prefetch_stream is not None:
+                with torch.cuda.stream(self.prefetch_stream):
+                    self.pool.psi_pool_bf16[target_vs].copy_(unpacked["psi"][0].to(dev, dtype=torch.bfloat16, non_blocking=True))
+                    self.pool.scales_meta_fp16[target_vs, :8].copy_(unpacked["scales_fp16"][0].to(dev, non_blocking=True))
+                    self.pool.scales_meta_fp16[target_vs, 8].copy_(unpacked["w_out_scale_fp16"][0].to(dev, non_blocking=True))
+                    self.pool.scales_meta_fp16[target_vs, 9].copy_(unpacked["om_min_fp16"][0].to(dev, non_blocking=True))
+                    self.pool.scales_meta_fp16[target_vs, 10].copy_(unpacked["om_span_fp16"][0].to(dev, non_blocking=True))
+                    self.pool.scales_meta_fp16[target_vs, 12:16].view(torch.bfloat16).copy_(
+                        unpacked["moose_u_bf16"][0].to(dev, non_blocking=True)
+                    )
+                    self.pool.scales_meta_fp16[target_vs, 16].copy_(unpacked["moose_f_fp16"][0].to(dev, non_blocking=True))
+                    two_o_val = int(unpacked["two_o_code"][0].item()) & 0xFF
+                    self.pool.scales_meta_fp16[target_vs, 17:18].view(torch.uint8)[0] = two_o_val
+                    self.pool.nf4_domega_u32[target_vs].copy_(unpacked["nf4_taps_u32"][0].to(dev, non_blocking=True))
+                    self.pool.encode_v2_omega(target_vs, unpacked["omega_256"][0])
+                    self.pool.col_area_ids[target_vs].copy_(unpacked["area_id"][0].to(dev, non_blocking=True))
+                    self.pool.col_archetypes[target_vs].copy_(unpacked["archetype"][0].to(dev, non_blocking=True))
+                    self.pool.col_ahp_mask[target_vs].copy_(unpacked["ahp_mask"][0].to(dev, non_blocking=True))
+            elif self.is_post_fp32:
                 self.pool.psi_pool_bf16[target_vs].copy_(unpacked["psi"][0].to(dev, dtype=torch.bfloat16))
                 self.pool.scales_meta_fp16[target_vs, :8].copy_(unpacked["scales_fp16"][0].to(dev))
                 self.pool.scales_meta_fp16[target_vs, 8].copy_(unpacked["w_out_scale_fp16"][0].to(dev))
@@ -1022,9 +1447,67 @@ class MultiTierSlabPager:
         if self.cold_store is None:
             raise RuntimeError("No CoWMerkleCartridgeStore attached for cold flushing.")
 
-        valid_slots = [int(s) for s in warm_slots if int(self.warm_owner[int(s)].item()) != -1]
+        # Deduplicate warm_slots so duplicate indices never trigger page_table_cold[-1] overwrite.
+        valid_slots = [
+            s for s in dict.fromkeys(int(x) for x in warm_slots)
+            if int(self.warm_owner[s].item()) != -1
+        ]
         if not valid_slots:
             return []
+
+        if self.is_v3_hybrid:
+            # Variable-width 2 MiB extents (fmt_ver=4, 2,730 sub-slots max)
+            batches: List[List[int]] = []
+            cur_b: List[int] = []
+            cur_w = 0
+            for ws in valid_slots:
+                w = int(self._warm_row_width_u8[ws].item())
+                if w not in (1, 2):
+                    w = 2
+                if cur_b and cur_w + w > MOTES_PER_COLD_EXTENT_V3:
+                    batches.append(cur_b)
+                    cur_b = []
+                    cur_w = 0
+                cur_b.append(ws)
+                cur_w += w
+            if cur_b:
+                batches.append(cur_b)
+            n_extents = len(batches)
+            projected = self.cold_bytes_written + n_extents * EXTENT_ALIGN_BYTES
+            if projected > self.max_nvme_quota_bytes:
+                raise OSError(
+                    f"Cold NVMe quota exceeded: {projected} B > {self.max_nvme_quota_bytes} B."
+                )
+            written_pages: List[int] = []
+            self.cold_store.awake_mode = False
+            self.cold_store.begin_shadow_epoch()
+            for batch_slots in batches:
+                page_id = self.next_cold_page_id
+                self.next_cold_page_id += 1
+                row_blobs: List[bytes] = []
+                gids_b: List[int] = []
+                for ws in batch_slots:
+                    w = int(self._warm_row_width_u8[ws].item())
+                    if w == 1:
+                        row_blobs.append(self.warm_slab_u8[ws, :MOTE_V3_QUIESCENT_BYTES].numpy().tobytes())
+                    else:
+                        row_blobs.append(self.warm_slab_u8[ws].numpy().tobytes())
+                    gids_b.append(self._dec_gid(int(self.warm_owner[ws].item())))
+                ext_bytes, sub_offsets = pack_hybrid_2mib_extent(row_blobs, page_id=page_id)
+                for ws, gid, sub_off in zip(batch_slots, gids_b, sub_offsets):
+                    self.page_table_cold[gid] = encode_cold_extent_ref(
+                        page_id, sub_off, slots_per_extent=MOTES_PER_COLD_EXTENT_V3
+                    )
+                    self.page_table_warm[gid] = -1
+                    self.page_table_warm_width_u8[gid] = 0
+                    self.warm_owner[ws] = -1
+                    self._free_warm_stack.append(ws)
+                self.cold_store.stage_dirty_extent(page_id, ext_bytes)
+                self.cold_bytes_written += EXTENT_ALIGN_BYTES
+                written_pages.append(page_id)
+            self.cold_store.commit_shadow_epoch(external_gate_passed=True)
+            self.cold_store.awake_mode = True
+            return written_pages
 
         n_extents = (len(valid_slots) + self.motes_per_cold_extent - 1) // self.motes_per_cold_extent
         projected = self.cold_bytes_written + n_extents * EXTENT_ALIGN_BYTES
@@ -1033,10 +1516,10 @@ class MultiTierSlabPager:
                 f"Cold NVMe quota exceeded: {projected} B > {self.max_nvme_quota_bytes} B."
             )
 
-        written_pages: List[int] = []
+        written_pages = []
         self.cold_store.awake_mode = False
         self.cold_store.begin_shadow_epoch()
-        fmt_ver = 2 if self.is_v2 else 1
+        fmt_ver = 3 if self.is_v3_genomic else (2 if self.is_v2 else 1)
         for off in range(0, len(valid_slots), self.motes_per_cold_extent):
             batch_slots = valid_slots[off : off + self.motes_per_cold_extent]
             page_id = self.next_cold_page_id
@@ -1051,6 +1534,7 @@ class MultiTierSlabPager:
                     page_id, r_idx, slots_per_extent=self.motes_per_cold_extent
                 )
                 self.page_table_warm[gid] = -1
+                self.page_table_warm_width_u8[gid] = 0
                 self.warm_owner[ws] = -1
                 self._free_warm_stack.append(ws)
             self.cold_store.stage_dirty_extent(page_id, bytes(buf))
@@ -1066,6 +1550,8 @@ class MultiTierSlabPager:
             "simd_isa": self.simd_isa,
             "tile_format": self.tile_format,
             "quiescent_bytes": int(self.quiescent_bytes),
+            "warm_slot_bytes": int(self._warm_storage_bytes_per_slot),
+            "warm_slab_bytes": int(self.warm_slab_u8.numel()),
             "motes_per_cold_extent": int(self.motes_per_cold_extent),
             "allocated_virtual_motes": int(self.allocated_virtual_motes),
             "vram_resident": int((self.vram_owner != -1).sum().item()),

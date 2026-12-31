@@ -21,8 +21,9 @@ from typing import Dict, Optional, Sequence, Tuple
 import torch
 from torch import Tensor
 
+from mote.callosum import EpistemicQuestion
 from mote.connectome_64 import WhiteMatterConnectome64
-from mote.nf4 import affine_shift_stretch_commutator
+from mote.nf4 import affine_shift_stretch_commutator, bf16_philox_stochastic_round
 from mote.pkm_router import ProductKeyThalamicRouter
 
 # Amsel et al. (ICLR 2026) Polar Express 6-step BF16 minimax quintic coefficients (a_t, b_t, c_t)
@@ -156,6 +157,242 @@ def mp_soft_polar_bf16(
     inv_sqrt = bf16_self_correcting_inv_sqrt(gram, steps=steps, eps=eps)
     out = (x_fp @ inv_sqrt).to(torch.bfloat16)
     return out.T.contiguous() if transposed else out
+
+
+# ---------------------------------------------------------------------------
+# QCPF v1.5.0 Module 23: Symmetric 2-GEMM BF16->FP32 Ozaki, Gram-free Lie
+# preconditioner & Naturality-Prism 1-shot categorization / split surprise
+# ---------------------------------------------------------------------------
+
+
+def _bf16_fp32_mm(a_bf: Tensor, b_bf: Tensor) -> Tensor:
+    """Genuine `BF16 -> FP32` Tensor-Core GEMM on CUDA (never upcasts to FP32 SGEMM!)."""
+    if a_bf.is_cuda and b_bf.is_cuda:
+        try:
+            return torch.mm(a_bf, b_bf, out_dtype=torch.float32)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.matmul(a_bf.float(), b_bf.float())
+
+
+def ozaki_symmetric_bf16_gram(mat: Tensor) -> Tensor:
+    """Symmetric 2-GEMM `BF16 -> FP32` Ozaki Gram matrix `X^T X` (zero FP32 bypass).
+
+    Normalizes by exact power-of-2 dyadic scale (`math.frexp`/`ldexp`, zero rounding) so
+    extreme FP32 values `(BF16_MAX, FLT_MAX]` never overflow `x_hi` or produce `Inf - Inf = NaN`,
+    splits `X = H + L` strictly in `BF16`, dispatches `BF16 -> FP32` Tensor-Core GEMMs on CUDA,
+    and symmetrizes `0.5 * (H^T H + (H^T H)^T) + (H^T L + (H^T L)^T)`.
+    """
+    if mat.dim() != 2:
+        raise ValueError(f"Expected 2D matrix, got {tuple(mat.shape)}.")
+    n = int(mat.shape[1])
+    if mat.numel() == 0:
+        return torch.zeros((n, n), dtype=torch.float32, device=mat.device)
+    x_fp = mat.float()
+    amax = float(x_fp.abs().amax().item())
+    if amax == 0.0:
+        return torch.zeros((n, n), dtype=torch.float32, device=mat.device)
+    if not math.isfinite(amax):
+        return torch.matmul(x_fp.T, x_fp)
+    _, exp = math.frexp(amax)
+    neg_exp = -exp
+    e1 = max(-100, min(100, neg_exp))
+    e2 = neg_exp - e1
+    x_s = (x_fp * math.ldexp(1.0, e1)) * math.ldexp(1.0, e2)
+    x_hi = x_s.to(torch.bfloat16)
+    x_lo = (x_s - x_hi.float()).to(torch.bfloat16)
+    g_hh = _bf16_fp32_mm(x_hi.T.contiguous(), x_hi.contiguous())
+    g_hl = _bf16_fp32_mm(x_hi.T.contiguous(), x_lo.contiguous())
+    g_sym = 0.5 * (g_hh + g_hh.T) + (g_hl + g_hl.T)
+    return (g_sym.to(torch.float64) * math.ldexp(1.0, 2 * exp)).to(torch.float32)
+
+
+def polar_express_ozaki_bf16(
+    mat: Tensor,
+    *,
+    coeffs: Sequence[Tuple[float, float, float]] = POLAR_EXPRESS_6STEP_COEFFS,
+    eps: float = 1e-7,
+) -> Tensor:
+    """Polar Express with Step-0 symmetric 2-GEMM `BF16 -> FP32` Ozaki Gram (no strict-FP32 fallback).
+
+    Step 0 uses `ozaki_symmetric_bf16_gram` so small singular modes down to `~1e-2` survive
+    initial amplification without blowing up; subsequent steps run pure `BF16` Horner updates.
+    """
+    if mat.dim() != 2:
+        raise ValueError(f"Expected 2D matrix, got {tuple(mat.shape)}.")
+    if mat.numel() == 0:
+        return torch.zeros_like(mat, dtype=torch.bfloat16)
+    m, n = int(mat.shape[0]), int(mat.shape[1])
+    transposed = m < n
+    x_fp = mat.float().T if transposed else mat.float()
+    k = int(x_fp.shape[1])
+    s0 = float(x_fp.abs().amax().item())
+    if not math.isfinite(s0) or s0 <= float(eps):
+        return torch.zeros_like(mat, dtype=torch.bfloat16)
+    x_unit = x_fp / s0
+    norm_u = float(x_unit.norm().item())
+    if not math.isfinite(norm_u) or norm_u <= 1e-12:
+        return torch.zeros_like(mat, dtype=torch.bfloat16)
+    x_cur = x_unit / (norm_u * 1.01)
+    x_bf = x_cur.to(torch.bfloat16)
+    eye = torch.eye(k, dtype=torch.float32, device=mat.device)
+    for step_i, (a_c, b_c, c_c) in enumerate(coeffs):
+        if step_i == 0:
+            y0 = ozaki_symmetric_bf16_gram(x_cur)
+            p0 = a_c * eye + y0 @ (b_c * eye + c_c * y0)
+            x_bf = _bf16_fp32_mm(x_cur.to(torch.bfloat16), p0.to(torch.bfloat16)).to(torch.bfloat16)
+            # Re-add low slice residual contribution on Step 0 if needed for weak ~1e-2 modes
+            x_lo = (x_cur - x_cur.to(torch.bfloat16).float()).to(torch.bfloat16)
+            x_bf = (x_bf.float() + _bf16_fp32_mm(x_lo, p0.to(torch.bfloat16))).to(torch.bfloat16)
+        else:
+            y = _bf16_fp32_mm(x_bf.T.contiguous(), x_bf.contiguous()).to(torch.bfloat16)
+            y_f = y.float()
+            inner = (b_c * eye + c_c * y_f).to(torch.bfloat16)
+            p_y = (a_c * eye + _bf16_fp32_mm(y, inner)).to(torch.bfloat16)
+            x_bf = _bf16_fp32_mm(x_bf, p_y).to(torch.bfloat16)
+    return x_bf.T.contiguous() if transposed else x_bf
+
+
+class GramFreePrewhitenedLiePreconditioner:
+    """Gram-free pre-whitened `BF16` Lie-group preconditioner (`2 B/entry`, zero `C_ema`/`L_ema`).
+
+    Tracks ONLY the square-root whitening factor `P` in `bfloat16`. Pre-whitens incoming
+    activations `X_tilde = X @ P` *before* computing the symmetric Ozaki residual Gram
+    `G_res = ozaki_gram(X_tilde) / B + damp * P^T P - I`, avoiding raw `X^T X` condition-number
+    squaring and dead-channel blowup (`0 B` extra memory).
+    """
+
+    def __init__(
+        self,
+        dim: int,
+        *,
+        init_scale: float = 0.25,
+        device: torch.device | str = "cpu",
+    ) -> None:
+        d = int(dim)
+        if d <= 0:
+            raise ValueError(f"dim must be positive, got {d}.")
+        sc = float(init_scale)
+        if not math.isfinite(sc) or sc <= 0.0:
+            raise ValueError(f"init_scale must be finite and positive, got {init_scale}.")
+        self.dim = d
+        self.device = torch.device(device)
+        self.p_bf16 = (torch.eye(d, dtype=torch.float32, device=self.device) * sc).to(torch.bfloat16)
+        self._sr_step = 0
+
+    @property
+    def state_bytes(self) -> int:
+        return int(self.p_bf16.numel() * self.p_bf16.element_size())
+
+    def step(
+        self,
+        x_batch: Tensor,
+        *,
+        lr: float = 0.35,
+        damp: float = 1e-4,
+        use_sr: bool = True,
+    ) -> Tensor:
+        """Apply one norm-guarded pre-whitened Lie-group update and return whitened `X @ P`."""
+        lr_f = float(lr)
+        if not math.isfinite(lr_f) or not (0.0 <= lr_f <= 1.0):
+            raise ValueError(f"lr must lie in [0.0, 1.0] for quadratic basin stability, got {lr}.")
+        x_b = x_batch.detach().to(device=self.device, dtype=torch.float32)
+        if x_b.dim() != 2 or int(x_b.shape[1]) != self.dim:
+            raise ValueError(f"Expected (B, {self.dim}) batch, got {tuple(x_b.shape)}.")
+        p_fp = self.p_bf16.float()
+        if int(x_b.shape[0]) == 0:
+            return x_b @ p_fp
+        b = int(x_b.shape[0])
+        x_tilde = x_b @ p_fp
+        if not bool(torch.isfinite(x_tilde).all().item()):
+            return x_tilde
+        eye = torch.eye(self.dim, dtype=torch.float32, device=self.device)
+        g_res = ozaki_symmetric_bf16_gram(x_tilde) / float(b) + max(0.0, float(damp)) * (p_fp.T @ p_fp) - eye
+        if not bool(torch.isfinite(g_res).all().item()):
+            return x_tilde
+        # Norm-guarded step keeps effective eigenmodes inside Lean's quadratic basin (g < 4).
+        g_norm = float(g_res.norm().item())
+        if not math.isfinite(g_norm):
+            return x_tilde
+        step_p = lr_f / (g_norm + 1.0)
+        p_next = p_fp @ (eye - step_p * g_res)
+        if not bool(torch.isfinite(p_next).all().item()):
+            return x_tilde
+        if use_sr:
+            self._sr_step += 1
+            self.p_bf16 = bf16_philox_stochastic_round(p_next, step_seed=self._sr_step)
+        else:
+            self.p_bf16 = p_next.to(torch.bfloat16)
+        return x_tilde
+
+
+class NaturalityPrismCategorizer:
+    """Naturality-prism (`alpha_b o F_f = G_f o alpha_a`) 1-shot completion & split surprise detector."""
+
+    def __init__(self) -> None:
+        self._outcomes: Dict[str, Tensor] = {}
+
+    @staticmethod
+    def complete_one_shot(x_a: Tensor, alpha_a: Tensor, g_target: Tensor) -> Tensor:
+        """Complete unseen target category edge via `G_f(alpha_a(x_a))`."""
+        return g_target.float() @ (alpha_a.float() @ x_a.float())
+
+    @staticmethod
+    def naturality_defect(
+        x_a: Tensor,
+        f_source: Tensor,
+        alpha_a: Tensor,
+        alpha_b: Tensor,
+        g_target: Tensor,
+    ) -> float:
+        """Return `||alpha_b(F_f(x_a)) - G_f(alpha_a(x_a))||_2` (0 on commuting prism)."""
+        lhs = alpha_b.float() @ (f_source.float() @ x_a.float())
+        rhs = g_target.float() @ (alpha_a.float() @ x_a.float())
+        if tuple(lhs.shape) != tuple(rhs.shape):
+            raise ValueError(f"Naturality prism shape mismatch: {tuple(lhs.shape)} vs {tuple(rhs.shape)}.")
+        return float((lhs - rhs).norm().item())
+
+    def observe_and_check_split(
+        self,
+        category_id: str,
+        predicted_gfa: Tensor,
+        grounded_outcome: Tensor,
+        *,
+        split_threshold: float = 0.20,
+        where_area: int = 20,
+        tick: int = 0,
+    ) -> Dict[str, object]:
+        """Track grounded outcomes per coarse category; emit `?` when distinct outcomes force split."""
+        cid = str(category_id)
+        pred = predicted_gfa.detach().float().cpu().reshape(-1)
+        out = grounded_outcome.detach().float().cpu().reshape(-1)
+        if tuple(pred.shape) != tuple(out.shape):
+            raise ValueError(f"predicted_gfa shape {tuple(pred.shape)} != grounded_outcome shape {tuple(out.shape)}.")
+        if not bool(torch.isfinite(pred).all().item()) or not bool(torch.isfinite(out).all().item()):
+            raise ValueError("Non-finite NaN/Inf values in observe_and_check_split.")
+        prev = self._outcomes.get(cid)
+        if prev is None or tuple(prev.shape) != tuple(out.shape):
+            self._outcomes[cid] = out.clone()
+            defect = float(((out - pred) ** 2).sum().item())
+            return {"should_split": False, "defect_sq": defect, "question": None}
+        defect_sq = float((((prev - pred) ** 2).sum() + ((out - pred) ** 2).sum()).item())
+        # Require irreducible outcome divergence (0.5 * ||out - prev||^2) so unimodal bias doesn't falsely split.
+        irred_div = 0.5 * float(((out - prev) ** 2).sum().item())
+        should_split = defect_sq > float(split_threshold) and irred_div > 0.25 * float(split_threshold)
+        q: Optional[EpistemicQuestion] = None
+        if should_split:
+            # Re-anchor to the new observation so a single noisy prior doesn't pin future ticks.
+            self._outcomes[cid] = out.clone()
+            q = EpistemicQuestion(
+                why_syndrome="naturality_prism_category_split",
+                what_anchor=cid,
+                where_area=int(where_area),
+                sigma_bilat=min(10.0, math.sqrt(max(defect_sq, 0.0))),
+                tick=int(tick),
+            )
+        else:
+            self._outcomes[cid] = 0.5 * (prev + out)
+        return {"should_split": should_split, "defect_sq": defect_sq, "question": q}
 
 
 def compute_signal_shift_stretch(

@@ -18,13 +18,23 @@ DEFAULT_L2_BUDGET_BYTES: int = 4_325_376  # 4.125 MiB exact GA102 max persisting
 
 TILE_FORMAT_V1: str = "v1_fp32"
 TILE_FORMAT_V2_POST_FP32: str = "v2_post_fp32"
-VALID_TILE_FORMATS: Tuple[str, ...] = (TILE_FORMAT_V1, TILE_FORMAT_V2_POST_FP32)
+TILE_FORMAT_V2_FULL_NF4_86B: str = "v2_full_nf4_86b"
+TILE_FORMAT_V3_GENOMIC_TERNARY: str = "v3_genomic_ternary"
+TILE_FORMAT_V3_HYBRID_PFC_NF4: str = "v3_hybrid_pfc_nf4"
+V2_ACTIVE_TILE_FORMATS: Tuple[str, ...] = (
+    TILE_FORMAT_V2_POST_FP32,
+    TILE_FORMAT_V2_FULL_NF4_86B,
+    TILE_FORMAT_V3_GENOMIC_TERNARY,
+    TILE_FORMAT_V3_HYBRID_PFC_NF4,
+)
+VALID_TILE_FORMATS: Tuple[str, ...] = (TILE_FORMAT_V1,) + V2_ACTIVE_TILE_FORMATS
 
 MOTE_ACTIVE_BYTES: int = 8_192        # v1 32.0 B/neuron active tile
 MOTE_QUIESCENT_BYTES: int = 2_560     # v1 10.0 B/neuron resting int8x4 + chord tile
-MOTE_V2_ACTIVE_BYTES: int = 4_096     # v2 Post-FP32 16.0 B/neuron active tile
+MOTE_V2_ACTIVE_BYTES: int = 4_096     # v2/v3 Post-FP32 16.0 B/neuron active tile
 MOTE_V2_QUIESCENT_BYTES: int = 1_536  # v2 Post-FP32 6.0 B/neuron lossless quiescent tile
-MOTE_V2_K_ACTIVE_MAX: int = 512       # v2 doubles GA102 pinned L2 active budget (131,072 neurons/tick)
+MOTE_V3_QUIESCENT_BYTES: int = 768    # v3 Genomic-Ternary 3.0 B/neuron (320+384+64) warm tile
+MOTE_V2_K_ACTIVE_MAX: int = 512       # v2/v3 doubles GA102 pinned L2 active budget (131,072 neurons/tick)
 
 # Reference human neuron counts (Herculano-Houzel & Azevedo, J. Comp. Neurol. 2009)
 HUMAN_CEREBRAL_CORTEX_NEURONS: int = 16_340_000_000
@@ -37,6 +47,29 @@ PHASE1_TARGET_BRAIN_NEURONS: int = (
     + PHASE1_MOTOR_EMBODIMENT_SEED_NEURONS
 )  # 17,080,000,000
 HUMAN_WHOLE_BRAIN_NEURONS: int = 86_060_000_000
+HUMAN_WHOLE_BRAIN_86_11B_NEURONS: int = (
+    PHASE1_TARGET_BRAIN_NEURONS + HUMAN_CEREBELLUM_NEURONS
+)  # 86,110,000,000 (full 17.08B cortex/subcortex/seed + 69.03B cerebellum)
+
+
+def auto_select_whole_brain_tile_mode(
+    available_cluster_ram_gib: float,
+    *,
+    prefer_hybrid_below_160: bool = False,
+) -> str:
+    """Auto-select whole-brain warm slab format from available cluster DDR RAM (GiB).
+
+    - >= 160 GiB available (e.g., 192 GiB = 128 + 64 GiB): `v2_full_nf4_86b` (Full-NF4 128.29 GiB)
+    - >= 132 GiB and `prefer_hybrid_below_160`: `v3_hybrid_pfc_nf4` (NF4 PFC/HPC/GNW + 768 B rest;
+      cold 2 MiB extents pack at ~101.40 GiB, uniform warm slots reserve up to 128.29 GiB)
+    - Otherwise (e.g., 2x64 GiB = ~109 GiB avail or solo 128 GiB): `v3_genomic_ternary` (88.25 GiB)
+    """
+    avail = float(available_cluster_ram_gib)
+    if avail >= 160.0:
+        return TILE_FORMAT_V2_FULL_NF4_86B
+    if prefer_hybrid_below_160 and avail >= 132.0:
+        return TILE_FORMAT_V3_HYBRID_PFC_NF4
+    return TILE_FORMAT_V3_GENOMIC_TERNARY
 
 # All 8 wired brain subsystems present from Day 1 (motor seed starts compact and buds in Phase 2)
 BRAIN_SUBSYSTEM_ARCHITECTURE: Tuple[str, ...] = (
@@ -249,7 +282,20 @@ class MoteColumnSpec:
             raise ValueError(
                 f"Unknown tile_format {self.tile_format!r}; expected one of {VALID_TILE_FORMATS}."
             )
-        if self.tile_format == TILE_FORMAT_V2_POST_FP32:
+        if self.tile_format in (TILE_FORMAT_V3_GENOMIC_TERNARY, TILE_FORMAT_V3_HYBRID_PFC_NF4):
+            defaults = {
+                "active_psi_bytes": 2_048,
+                "active_meta_bytes": 1_024,
+                "active_nf4_bytes": 1_024,
+                "quiescent_psi_int8_bytes": 384,
+                "quiescent_nf4_bytes": 320,
+                "quiescent_d_omega_bytes": 0,
+                "quiescent_header_bytes": 64,
+                "k_active": MOTE_V2_K_ACTIVE_MAX,
+                "bytes_per_neuron_nf4": 16,
+                "bytes_per_neuron_quiescent_nf4": 3,
+            }
+        elif self.tile_format in (TILE_FORMAT_V2_POST_FP32, TILE_FORMAT_V2_FULL_NF4_86B):
             defaults = {
                 "active_psi_bytes": 2_048,
                 "active_meta_bytes": 1_024,
@@ -311,7 +357,13 @@ class MoteColumnSpec:
         )
 
     def fits_l2_budget(self) -> bool:
-        if self.tile_format == TILE_FORMAT_V2_POST_FP32:
+        if self.tile_format in (TILE_FORMAT_V3_GENOMIC_TERNARY, TILE_FORMAT_V3_HYBRID_PFC_NF4):
+            bytes_ok = (
+                self.mote_hot_bytes == MOTE_V2_ACTIVE_BYTES
+                and self.mote_quiescent_bytes == MOTE_V3_QUIESCENT_BYTES
+                and 1 <= self.k_active <= MOTE_V2_K_ACTIVE_MAX
+            )
+        elif self.tile_format in (TILE_FORMAT_V2_POST_FP32, TILE_FORMAT_V2_FULL_NF4_86B):
             bytes_ok = (
                 self.mote_hot_bytes == MOTE_V2_ACTIVE_BYTES
                 and self.mote_quiescent_bytes == MOTE_V2_QUIESCENT_BYTES

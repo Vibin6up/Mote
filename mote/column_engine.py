@@ -14,6 +14,7 @@ from mote.column_spec import (
     MOTE_V2_K_ACTIVE_MAX,
     TILE_FORMAT_V1,
     TILE_FORMAT_V2_POST_FP32,
+    V2_ACTIVE_TILE_FORMATS,
     VALID_TILE_FORMATS,
     MoteColumnSpec,
     Tier0L2ControlPlaneSpec,
@@ -597,7 +598,7 @@ class SparseMoteColumnPool:
                 raise ValueError(f"Unknown tile_format {fmt!r}; expected one of {VALID_TILE_FORMATS}.")
             self.spec = MoteColumnSpec(tile_format=fmt)
         self.tile_format = self.spec.tile_format
-        self.is_v2 = self.tile_format == TILE_FORMAT_V2_POST_FP32
+        self.is_v2 = self.tile_format in V2_ACTIVE_TILE_FORMATS
         self.k_active_max = MOTE_V2_K_ACTIVE_MAX if self.is_v2 else 256
         self.device = torch.device(device)
         self.control_plane = control_plane or Tier0ControlPlane(device=self.device)

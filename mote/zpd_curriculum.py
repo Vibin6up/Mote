@@ -376,6 +376,21 @@ class ZPDCartridgeManifest:
             for nid, n in self.nodes.items()
         }
 
+    def validate_anchoring(self, *, root_anchors: Optional[Sequence[str]] = None) -> Dict[str, object]:
+        """Verify source-positive DAG anchoring & zero floating components."""
+        from mote.zpd_dag import validate_source_positive_dag_anchoring
+
+        hard_edges = [
+            (pr, nid)
+            for nid, node in self.nodes.items()
+            for pr in node.hard_prereqs
+        ]
+        return validate_source_positive_dag_anchoring(
+            list(self.nodes.keys()),
+            hard_edges,
+            root_anchors=root_anchors,
+        )
+
 
 def load_zpd_manifest_file(path: str | Path, *, vendored: bool = True) -> ZPDCartridgeManifest:
     """Load, license-check (incl. resolved symlink target), and Tarjan-validate a Tier-A JSON ZPD manifest."""

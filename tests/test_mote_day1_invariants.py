@@ -53,7 +53,7 @@ class TestMoteFoundationInvariants(unittest.TestCase):
         self.assertEqual(lock["package"], "MoteInvariants")
         self.assertEqual(lock["lean_version"], "4.14.0")
         self.assertFalse(lock["mathlib"])
-        self.assertEqual(len(lock["files"]), 4)
+        self.assertEqual(len(lock["files"]), 6)
 
         lake_bin = shutil.which("lake")
         if lake_bin is None:
@@ -86,7 +86,7 @@ class TestMoteFoundationInvariants(unittest.TestCase):
             for thm in lock["theorems"][filename]:
                 self.assertIn(f"theorem {thm}", text)
                 total_theorems += 1
-        self.assertEqual(total_theorems, 38)
+        self.assertEqual(total_theorems, 52)
 
     def test_02_c6320p_dual_imc_and_flat_mcdram_rules(self) -> None:
         for invalid in (0, 3, 5, 7):
@@ -274,6 +274,10 @@ class TestMoteFoundationInvariants(unittest.TestCase):
                 self.assertIn("Apache License, Version 2.0", text, f"Missing license in {path}")
             checked += 1
         self.assertGreaterEqual(checked, 8)
+        for doc_name in ("README.md", "NOTICE", "ARCHITECTURE_MASTER_PLAN.md"):
+            doc_txt = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
+            self.assertIn("@cirnosad", doc_txt, f"Missing @cirnosad attribution in {doc_name}")
+            self.assertIn("@MpoukasNikos", doc_txt, f"Missing @MpoukasNikos attribution in {doc_name}")
 
 
 if __name__ == "__main__":

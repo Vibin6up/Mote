@@ -23,13 +23,24 @@ import torch
 from torch import Tensor
 
 from mote.bilateral import bilateral_16d_syndrome, chebyshev_harmonic_chord_16d, su2_orthant_bitmask
-from mote.callosum import CallosumSeqLock, CallosumSnapshot, EpistemicQuestion, FanoCallosalFrameSync
+from mote.callosum import (
+    CallosumSeqLock,
+    CallosumSnapshot,
+    EpistemicQuestion,
+    FanoCallosalFrameSync,
+    pack_sparse_maybe_spinors,
+    unpack_sparse_maybe_spinors,
+)
 from mote.column_engine import SparseMoteColumnPool
 from mote.column_spec import (
     HUMAN_CEREBELLUM_NEURONS,
+    HUMAN_WHOLE_BRAIN_86_11B_NEURONS,
     HUMAN_WHOLE_BRAIN_NEURONS,
     PHASE1_TARGET_BRAIN_NEURONS,
+    TILE_FORMAT_V2_FULL_NF4_86B,
     TILE_FORMAT_V2_POST_FP32,
+    TILE_FORMAT_V3_GENOMIC_TERNARY,
+    auto_select_whole_brain_tile_mode,
 )
 from mote.connectome_64 import CANONICAL_64_AREAS
 from mote.dream_node import ShadowDreamVerifierNode
@@ -308,6 +319,13 @@ class RightHemisphereCompanionService:
             if explicit_shutdown and not self.persistent_daemon:
                 break
 
+    def decode_last_ch1_sparse_spinors(self, *, device: str = "cpu") -> Optional[Tensor]:
+        """Decode the most recently received zero-bias `[Maybe Spinor]` sparse `Ch1` packet."""
+        for blob in reversed(tuple(self.received_ch1_blobs)):
+            if len(blob) >= 12 and blob[:4] in (b"MSPB", b"MSPF"):
+                return unpack_sparse_maybe_spinors(blob, device=device)
+        return None
+
     def stop(self) -> None:
         self._stop_evt.set()
         self.fabric.close()
@@ -510,6 +528,19 @@ class Phase1BilateralClusterRunner:
             return EpistemicQuestion("remote_lobe_offline", "ch1_dma_bus", 0, 1.0, self.tori.tick)
         return self.fabric.send_dma_ch1(slab_bytes, col_id=col_id, tick=self.tori.tick)
 
+    def replicate_sparse_spinors_ch1(
+        self,
+        spinors_nx4: Tensor,
+        *,
+        col_id: int = 0,
+        active_eps: float = 1e-7,
+        use_bf16: bool = True,
+    ) -> Tuple[Optional[EpistemicQuestion], int]:
+        """Compact & send a zero-bias `[Maybe Spinor]` packet over `Ch1` (`4x-12x` smaller)."""
+        pkt = pack_sparse_maybe_spinors(spinors_nx4, active_eps=active_eps, use_bf16=use_bf16)
+        q = self.replicate_quiescent_slab_ch1(pkt, col_id=col_id)
+        return q, len(pkt)
+
     def close(self) -> None:
         if self.connected:
             try:
@@ -540,7 +571,7 @@ class DualPCRamConfig:
     tile_format: str = TILE_FORMAT_V2_POST_FP32
     active_bytes_per_neuron: int = 16
     warm_bytes_per_neuron: int = 6
-    cerebellar_bytes_per_cell: int = 2
+    cerebellar_bytes_per_cell: float = 2.0
     warm_cortical_subcortical_neurons: int = 0
     cerebellar_cells: int = 50_000_000
 
@@ -554,7 +585,7 @@ class DualPCRamConfig:
             tile_format=TILE_FORMAT_V2_POST_FP32,
             active_bytes_per_neuron=16,
             warm_bytes_per_neuron=6,
-            cerebellar_bytes_per_cell=2,
+            cerebellar_bytes_per_cell=2.0,
             warm_cortical_subcortical_neurons=0,
             cerebellar_cells=50_000_000,
         )
@@ -569,10 +600,73 @@ class DualPCRamConfig:
             tile_format=TILE_FORMAT_V2_POST_FP32,
             active_bytes_per_neuron=16,
             warm_bytes_per_neuron=6,
-            cerebellar_bytes_per_cell=2,
+            cerebellar_bytes_per_cell=2.0,
             warm_cortical_subcortical_neurons=11_667_000_000,
             cerebellar_cells=HUMAN_CEREBELLUM_NEURONS,
         )
+
+    @classmethod
+    def for_current_2pc_128gib_genomic_86b(cls) -> "DualPCRamConfig":
+        """Current 2 PCs (2x64 GiB DDR + 2x RTX 3090 = 41 GiB VRAM) running full 86.11B in 88.25 GiB."""
+        return cls(
+            label="current_2pc_128gib_genomic_ternary_86b",
+            gpu_count=2,
+            usable_hot_vram_gib=41.0,
+            usable_warm_ram_gib=109.0,
+            tile_format=TILE_FORMAT_V3_GENOMIC_TERNARY,
+            active_bytes_per_neuron=16,
+            warm_bytes_per_neuron=3,
+            cerebellar_bytes_per_cell=0.75,
+            warm_cortical_subcortical_neurons=14_330_000_000,
+            cerebellar_cells=HUMAN_CEREBELLUM_NEURONS,
+        )
+
+    @classmethod
+    def for_asymmetric_192gib_full_nf4_86b(cls) -> "DualPCRamConfig":
+        """Overnight 192 GiB (128+64) + 2x RTX 3090 running Full-NF4 86.11B in 128.29 GiB."""
+        return cls(
+            label="asymmetric_192gib_full_nf4_86b",
+            gpu_count=2,
+            usable_hot_vram_gib=41.0,
+            usable_warm_ram_gib=173.0,
+            tile_format=auto_select_whole_brain_tile_mode(173.0),
+            active_bytes_per_neuron=16,
+            warm_bytes_per_neuron=6,
+            cerebellar_bytes_per_cell=0.75,
+            warm_cortical_subcortical_neurons=14_330_000_000,
+            cerebellar_cells=HUMAN_CEREBELLUM_NEURONS,
+        )
+
+    @classmethod
+    def for_solo_single_pc_128gib_86b(cls, *, gpu_count: int = 1, usable_hot_vram_gib: Optional[float] = None) -> "DualPCRamConfig":
+        """Solo single-PC 6upLabs PC (128 GiB DDR5 = 113 GiB usable) running 86.11B Genomic-Ternary."""
+        g_cnt = int(gpu_count)
+        if g_cnt < 1:
+            raise ValueError(f"gpu_count must be >= 1, got {gpu_count}.")
+        hot_gib = float(20.5 * g_cnt) if usable_hot_vram_gib is None else float(usable_hot_vram_gib)
+        if hot_gib <= 0.0:
+            raise ValueError(f"usable_hot_vram_gib must be positive, got {hot_gib}.")
+        hot_b = int(hot_gib * _BYTES_PER_GIB)
+        hot_n = hot_b // 16
+        warm_n = max(0, (PHASE1_TARGET_BRAIN_NEURONS) - hot_n)
+        return cls(
+            label=f"solo_pc_128gib_{g_cnt}x3090_genomic_86b",
+            gpu_count=g_cnt,
+            usable_hot_vram_gib=hot_gib,
+            usable_warm_ram_gib=113.0,
+            tile_format=TILE_FORMAT_V3_GENOMIC_TERNARY,
+            active_bytes_per_neuron=16,
+            warm_bytes_per_neuron=3,
+            cerebellar_bytes_per_cell=0.75,
+            warm_cortical_subcortical_neurons=warm_n,
+            cerebellar_cells=HUMAN_CEREBELLUM_NEURONS,
+        )
+
+    @property
+    def cerebellar_storage_bytes(self) -> int:
+        if abs(self.cerebellar_bytes_per_cell - 0.75) < 1e-9:
+            return (self.cerebellar_cells * 3 + 3) // 4
+        return int(round(self.cerebellar_cells * self.cerebellar_bytes_per_cell))
 
     @property
     def hot_vram_bytes(self) -> int:
@@ -594,7 +688,7 @@ class DualPCRamConfig:
     def split_warm_bytes_required(self) -> int:
         return (
             self.warm_cortical_subcortical_neurons * self.warm_bytes_per_neuron
-            + self.cerebellar_cells * self.cerebellar_bytes_per_cell
+            + self.cerebellar_storage_bytes
         )
 
     @property
@@ -607,10 +701,11 @@ class DualPCRamConfig:
         warm_used_ok = (
             self.split_warm_bytes_required <= self.warm_ram_bytes
             if self.warm_cortical_subcortical_neurons > 0
-            else (self.cerebellar_cells * self.cerebellar_bytes_per_cell <= self.warm_ram_bytes)
+            else (self.cerebellar_storage_bytes <= self.warm_ram_bytes)
         )
         fits_phase1 = self.live_capacity_neurons >= PHASE1_TARGET_BRAIN_NEURONS and warm_used_ok
         fits_whole = self.live_capacity_neurons >= HUMAN_WHOLE_BRAIN_NEURONS and warm_used_ok
+        fits_86_11b = self.live_capacity_neurons >= HUMAN_WHOLE_BRAIN_86_11B_NEURONS and warm_used_ok
         return {
             "label": self.label,
             "tile_format": self.tile_format,
@@ -620,12 +715,78 @@ class DualPCRamConfig:
             "hot_neurons": self.hot_neurons,
             "warm_only_neurons": self.max_warm_only_neurons,
             "cerebellar_cells": self.cerebellar_cells,
+            "cerebellar_bytes_per_cell": self.cerebellar_bytes_per_cell,
             "split_warm_bytes_required": self.split_warm_bytes_required,
+            "split_warm_gib_required": self.split_warm_bytes_required / _BYTES_PER_GIB,
             "warm_budget_ok": warm_used_ok,
             "live_capacity_neurons": self.live_capacity_neurons,
             "fits_phase1_17_08b": fits_phase1,
             "fits_whole_brain_86_06b": fits_whole,
+            "fits_whole_brain_86_11b": fits_86_11b,
         }
+
+
+@dataclass(frozen=True)
+class AsymmetricClusterShardConfig:
+    """Asymmetric 2:1 RAM & PCIe-weighted shard balancer (9950X PCIe 4.0 vs 1950X PCIe 3.0)."""
+
+    node1_label: str = "9950X_pcie4"
+    node1_ram_gib: float = 128.0
+    node1_pcie_gb_s: float = 27.06
+    node2_label: str = "1950X_pcie3"
+    node2_ram_gib: float = 64.0
+    node2_pcie_gb_s: float = 12.10
+
+    def __post_init__(self) -> None:
+        if self.node1_ram_gib < 0.0 or self.node2_ram_gib < 0.0:
+            raise ValueError("Node RAM capacities must be non-negative.")
+        if (self.node1_ram_gib + self.node2_ram_gib) <= 0.0:
+            raise ValueError("Total cluster RAM capacity must be strictly positive.")
+        if self.node1_pcie_gb_s < 0.0 or self.node2_pcie_gb_s < 0.0:
+            raise ValueError("Node PCIe bandwidths must be non-negative.")
+
+    @property
+    def total_ram_gib(self) -> float:
+        return self.node1_ram_gib + self.node2_ram_gib
+
+    @property
+    def node1_ram_fraction(self) -> float:
+        return self.node1_ram_gib / self.total_ram_gib
+
+    @property
+    def node2_ram_fraction(self) -> float:
+        return self.node2_ram_gib / self.total_ram_gib
+
+    @property
+    def node1_pcie_fraction(self) -> float:
+        tot = self.node1_pcie_gb_s + self.node2_pcie_gb_s
+        return self.node1_pcie_gb_s / tot if tot > 0.0 else 0.5
+
+    @property
+    def node2_pcie_fraction(self) -> float:
+        tot = self.node1_pcie_gb_s + self.node2_pcie_gb_s
+        return self.node2_pcie_gb_s / tot if tot > 0.0 else 0.5
+
+    def partition_motes(self, total_motes: int) -> Tuple[int, int]:
+        n = int(total_motes)
+        if n < 0:
+            raise ValueError(f"total_motes must be non-negative, got {n}.")
+        n1 = int(round(n * self.node1_ram_fraction))
+        return n1, n - n1
+
+    def selected_tile_format(
+        self,
+        *,
+        os_reserve_gib_total: float = 19.0,
+        prefer_hybrid_below_160: bool = False,
+    ) -> str:
+        res = float(os_reserve_gib_total)
+        if res < 0.0:
+            raise ValueError(f"os_reserve_gib_total must be non-negative, got {res}.")
+        return auto_select_whole_brain_tile_mode(
+            max(0.0, self.total_ram_gib - res),
+            prefer_hybrid_below_160=prefer_hybrid_below_160,
+        )
 
 
 def format_dual_pc_sizing_report(cfg: DualPCRamConfig) -> str:

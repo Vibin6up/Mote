@@ -33,6 +33,12 @@ are 100% clean-room original work under the Apache License, Version 2.0, with
 zero third-party source code, PTX, or weights copied.
 
 Key Conceptual & Scientific Attribution:
+  - Korobochka (@cirnosad, https://x.com/cirnosad) (2025-2026): "Relativistic
+    Soliton Mechanics", "Quantum Mechanics from the Schwinger Limit", and the
+    SpinorFlow reference architecture (clean-room literature & breadcrumbs;
+    zero external code, PTX, weights, or prose copied).
+  - Νίκος Μπούκας (@MpoukasNikos, https://x.com/MpoukasNikos): special thanks
+    for key breadcrumbs contributing across QCPF, Holofield, and Mote.
   - Herculano-Houzel, S. (2009, 2012, 2017); Olkowicz, S., et al. (2016) —
     Isotropic fractionator cortical/forebrain vs. whole-brain neuron counts.
   - Mountcastle, V. B. (1997). "The columnar organization of the neocortex."
@@ -115,3 +121,23 @@ Key Conceptual & Scientific Attribution:
     (1971) / Litwin-Kumar, A., et al. (2017, 4-claw cerebellar expansion);
     Wright, M. C. (2026, EFMW-CI-001 & COLLAPSE-IDENTIFIABILITY-001 functional
     ablation & identifiability references only).
+  - QCPF v1.5.0 Module 23 & v2.0.0 Module 24 (clean-room mathematical
+    literature references; zero external code or prose copied, zero
+    consciousness or global RH/GRH claims):
+    Ozaki, K., Ogita, T., Oishi, S., & Rump, S. M. (2012, error-free matrix
+    splitting); Ootomo, H., Ozaki, K., & Yokota, R. (SC24 / IJHPCA, 2024,
+    Tensor-Core Ozaki emulation); Li, X.-L. (2015-2024, PSGD Lie-group
+    preconditioner); Zador, A. M. (2019, Nature Comm. 10:3770, genomic
+    bottleneck prior); Petersen, C. C. H., et al. (1998, PNAS 95:4732) &
+    Brunel, N., et al. (2004, Neuron 43:745, discrete/ternary consolidated
+    synapses & silent cerebellar zones); Eilenberg, S., & Mac Lane, S. (1945)
+    & Godement, R. (1958, 2-category naturality prisms & horizontal interchange;
+    pedagogical visualization nod to @kirancodes, Dec 2026); Ciceksiz,
+    Falgas-Ravry, Lato, & Sharifzadeh (arXiv:2604.12641) & Dunn, J.
+    (staccDOTsol/hypergrid-v2-2d-exact-lean, MIT, Dec 30, 2026, 2D hypergrid
+    t1 + t2 - 1 anchor skeleton); Bustillo Vazquez, P. (arXiv:2612.47110v1,
+    pbustillo05/molecules, MIT, Dec 2026) / Gantmakher & Krein (1937) /
+    Loewner (1955) / Whitney (1952, Pascal Lax Gray & clamped PL shears,
+    source-positive DAG wave-front anchoring); Zhang, L., Cho, S., & Li, E.
+    (TPColor/categorical-local-langlands-conjecture, MIT, Dec 30, 2026,
+    finite char-2 center-collapse vs. odd-radix ternary & Koszul sign).
