@@ -180,3 +180,8 @@ Key Conceptual & Scientific Attribution:
       3/4-1/4 viscous absorption floor, principal-strain Krylov chirality
       discriminant bound, V4 Lamb-vector/helicity soliton-steering ellipse, and
       V1-V4 trace-free 3D gradient witnesses.
+  - SpecOrth (FP8-Spec-Orth / SpecOrth-Public, MIT License, Michael Rainwater /
+    6upLabs, Jan 2027): shape-routed SpecOrth-FP16 polar solver (`SC6_45` direct
+    and `SC7_TF71` two-block Gram-space tall routes), deterministic Schatten-32/128
+    moment scaling, Philox FP16 stochastic rounding, and dual `(O_2, P_2)` polar
+    verification gate (zero Triton dependency; native PyTorch integration).

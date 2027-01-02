@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 import torch
 from torch import Tensor
 
+from mote.cortical_plasticity import evaluate_polar_dual_gate, specorth_polar_fp16
 from mote.holon_store import ObliqueNullspaceHolon
 from mote.io_cradle import SourceTag
 from mote.nf4 import FP16_MIN_NORMAL, pack_mote_taps_nf4_u32, unpack_mote_taps_nf4_u32
@@ -192,6 +193,7 @@ class SleepCycleReport:
     rem_hypotheses_staged: int
     consolidated_slots: int
     downscale_factor: float
+    polar_dual_gate: Optional[Dict[str, object]] = None
 
 
 # Dedicated high page_id namespace for dream summary extents (NEVER collides with cold Mote page_id=0!).
@@ -225,6 +227,7 @@ class ShadowDreamVerifierNode:
         inject_corrupt_dream: bool = False,
         seed: int = 2026,
         adapter_guard: Optional[object] = None,
+        specorth_consolidate_delta: bool = False,
     ) -> SleepCycleReport:
         # 1. Enforce strict disjointness before touching any shadow buffer
         assert_disjoint_splits(replay_episodes, blind_probes)
@@ -243,6 +246,7 @@ class ShadowDreamVerifierNode:
 
         # 3. Vectorized NREM consolidation: ONLY touches dirty awake slots (zero unconditional 0.985^N erasure!)
         consolidated_slots = 0
+        polar_dual_gate: Optional[Dict[str, object]] = None
         dirty_slots_committed: Optional[Tensor] = None
         new_residuals_committed: Optional[Tensor] = None
         if int(valid_cids.numel()) > 0:
@@ -260,6 +264,20 @@ class ShadowDreamVerifierNode:
                     delta, allow_batch = adapter_guard(base, delta)
                     if not allow_batch:
                         delta = torch.zeros_like(delta)
+                warp_dirty = delta.view(-1, 8, 32, 6).abs().amax(dim=(2, 3)) > 1e-12
+                if specorth_consolidate_delta and bool(warp_dirty.any().item()):
+                    delta_2d = delta.reshape(-1, 6)
+                    orig_norm = float(delta_2d.norm().item())
+                    if orig_norm > 1e-12:
+                        q_bf16, sp_info = specorth_polar_fp16(delta_2d, return_info=True, step_seed=seed)  # type: ignore[misc]
+                        q_f = q_bf16.float()
+                        q_norm = float(q_f.norm().item())
+                        if math.isfinite(q_norm) and q_norm > 1e-12 and bool(torch.isfinite(q_f).all().item()):
+                            gate_raw = evaluate_polar_dual_gate(q_bf16, delta_2d)
+                            polar_dual_gate = {**gate_raw, "route": sp_info["route"]}  # type: ignore[index]
+                            delta_orth = (q_f * (orig_norm / q_norm)).view_as(delta)
+                            wd_mask = warp_dirty.view(-1, 8, 1, 1).expand(-1, 8, 32, 6).reshape_as(delta)
+                            delta = torch.where(wd_mask, delta_orth, torch.zeros_like(delta))
                 target_w = base + delta
                 p_new, s_new = pack_mote_taps_nf4_u32(target_w, stochastic_round=True, generator=gen)
                 # Preserve upper 8 bits (d_omega on v2_post_fp32 / v3_* tiles) during NREM sleep!
@@ -268,7 +286,6 @@ class ShadowDreamVerifierNode:
                 if getattr(tori.pool, "is_v2", False):
                     new_row = (new_row & 0xFFFFFF) | (old_row & ~0xFFFFFF)
                 # Preserve untouched warps bit-identically (zero stochastic drift on zero-delta warps!).
-                warp_dirty = delta.view(-1, 8, 32, 6).abs().amax(dim=(2, 3)) > 1e-12
                 # Gentle Tononi downscaling strictly on dirty warps exceeding baseline scale (> 0.25)
                 s_damped = torch.where(
                     warp_dirty & (s_new.float() > 0.25),
@@ -385,6 +402,7 @@ class ShadowDreamVerifierNode:
                 rem_hypotheses_staged=0,
                 consolidated_slots=0,
                 downscale_factor=self.downscale_factor,
+                polar_dual_gate=polar_dual_gate,
             )
 
         # Promote O(K_awake) shadow buffers into live Tori state
@@ -430,4 +448,5 @@ class ShadowDreamVerifierNode:
             rem_hypotheses_staged=len(rem_candidates),
             consolidated_slots=consolidated_slots,
             downscale_factor=self.downscale_factor,
+            polar_dual_gate=polar_dual_gate,
         )

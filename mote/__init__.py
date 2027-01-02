@@ -112,6 +112,7 @@ from mote.nf4 import (
     bf16_philox_stochastic_round,
     bf16_stochastic_add_,
     check_16384_mac_int32_l1_guard,
+    fp16_philox_stochastic_round,
     genomic_w_dna_prior,
     half_address_xor_parity_recover,
     nf3_lut8_tensor,
@@ -265,6 +266,8 @@ from mote.connectome_64 import (
 )
 from mote.cortical_plasticity import (
     POLAR_EXPRESS_6STEP_COEFFS,
+    SPECORTH_SC6_45,
+    SPECORTH_SC7_TF71,
     CorticalPredictiveDictionarySuite,
     GramFreePrewhitenedLiePreconditioner,
     InterArealTractPlasticity,
@@ -275,11 +278,15 @@ from mote.cortical_plasticity import (
     apply_regulated_adapter_counterterm,
     bf16_self_correcting_inv_sqrt,
     compute_signal_shift_stretch,
+    evaluate_polar_dual_gate,
     marchenko_pastur_noise_edge,
     mp_soft_polar_bf16,
+    orthogonalize_plasticity_update,
     ozaki_symmetric_bf16_gram,
     polar_express_bf16,
     polar_express_ozaki_bf16,
+    specorth_polar_fp16,
+    specorth_route,
 )
 from mote.dream_node import DREAM_SUMMARY_PAGE_ID
 from mote.live_devices import PartitionedBlockFDAFAEC
@@ -682,6 +689,14 @@ __all__ = [
     "validate_feedback_safe_weighted_rank",
     "verify_packed_modular_right_inverse_certificate",
     "wit_product_streaming_verify_fold",
+    # SpecOrth-FP16 integration exports
+    "SPECORTH_SC6_45",
+    "SPECORTH_SC7_TF71",
+    "evaluate_polar_dual_gate",
+    "fp16_philox_stochastic_round",
+    "orthogonalize_plasticity_update",
+    "specorth_polar_fp16",
+    "specorth_route",
     # v1.2.0 / QCPF v2.2.0 Module 27 & Full-Puzzle Integration Audit exports
     "FiniteSAlgebraCertificate",
     "Laminar3DVorticityReport",

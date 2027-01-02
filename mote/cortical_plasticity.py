@@ -23,7 +23,11 @@ from torch import Tensor
 
 from mote.callosum import EpistemicQuestion
 from mote.connectome_64 import WhiteMatterConnectome64
-from mote.nf4 import affine_shift_stretch_commutator, bf16_philox_stochastic_round
+from mote.nf4 import (
+    affine_shift_stretch_commutator,
+    bf16_philox_stochastic_round,
+    fp16_philox_stochastic_round,
+)
 from mote.pkm_router import ProductKeyThalamicRouter
 
 # Amsel et al. (ICLR 2026) Polar Express 6-step BF16 minimax quintic coefficients (a_t, b_t, c_t)
@@ -160,6 +164,366 @@ def mp_soft_polar_bf16(
     inv_sqrt = bf16_self_correcting_inv_sqrt(gram, steps=steps, eps=eps)
     out = (x_fp @ inv_sqrt).to(torch.bfloat16)
     return out.T.contiguous() if transposed else out
+
+
+# ---------------------------------------------------------------------------
+# SpecOrth-FP16 (MIT, Jan 2027): deterministic Schatten-32/128 scaling,
+# shape-routed direct (SC6_45) & two-block Gram-space tall (SC7_TF71) solver,
+# dual (O_2, P_2) polar gate & plasticity regime router.
+# ---------------------------------------------------------------------------
+
+SPECORTH_SC6_45: Tuple[Tuple[float, float, float], ...] = (
+    (4.667931637037247, -10.727599199455183, 7.18442663009734),
+    (3.686547316832249, -5.28431277499833, 2.207337496588648),
+    (3.686547316832249, -5.28431277499833, 2.207337496588648),
+    (3.686547316832249, -5.28431277499833, 2.207337496588648),
+    (3.190135329369815, -4.22283118655037, 1.7225482430043537),
+    (2.162176243599737, -1.800520194438121, 0.627208357786984),
+)
+
+SPECORTH_SC7_TF71: Tuple[Tuple[float, float, float], ...] = (
+    (3.624446972678438, -6.743018138035162, 4.151379352781629),
+    (3.278800068866858, -4.991992036604668, 2.5151178974055695),
+    (3.278800068866858, -4.991992036604668, 2.5151178974055695),
+    (3.278800068866858, -4.991992036604668, 2.5151178974055695),
+    (3.278800068866858, -4.991992036604668, 2.5151178974055695),
+    (3.1224661339806943, -4.738939517940385, 2.397388281713585),
+    (2.0895572931899773, -1.6922970873200083, 0.5997482853777775),
+)
+
+
+def specorth_route(k: int, d: int) -> str:
+    """Select `"direct"` (`SC6_45`) or `"tall"` (`SC7_TF71`) for canonical shape `k >= d > 0`."""
+    ki, di = int(k), int(d)
+    if not (ki >= di > 0):
+        raise ValueError(f"Canonical tall shape k >= d > 0 required, got ({ki}, {di}).")
+    return "direct" if 5 * ki < 14 * di else "tall"
+
+
+def _fp16_fp32_mm(a_h: Tensor, b_h: Tensor) -> Tensor:
+    """FP16 Tensor-Core GEMM with FP32 accumulation on CUDA (exact FP32 fallback on CPU)."""
+    if a_h.is_cuda and b_h.is_cuda:
+        try:
+            return torch.mm(a_h, b_h, out_dtype=torch.float32)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.matmul(a_h.float(), b_h.float())
+
+
+def _sym_fp16_gram(a_h: Tensor) -> Tensor:
+    """Symmetric `A^T A` computed from FP16 operands with FP32 accumulation."""
+    g = _fp16_fp32_mm(a_h.T.contiguous(), a_h.contiguous())
+    return 0.5 * (g + g.T)
+
+
+def _chunk_sym_fp16_gram(z_h: Tensor) -> Tensor:
+    """Chunked symmetric FP16 Gram `Z^T Z` summing height panels of size `d` in FP32."""
+    k, d = int(z_h.shape[0]), int(z_h.shape[1])
+    if k < d or d <= 0:
+        raise ValueError(f"Expected nonempty tall factor k >= d > 0, got ({k}, {d}).")
+    first_end = (k % d) + d
+    r = _sym_fp16_gram(z_h[:first_end])
+    for off in range(first_end, k, d):
+        r = r + _sym_fp16_gram(z_h[off : off + d])
+    return 0.5 * (r + r.T)
+
+
+def _specorth_moment_scale(h: Tensor, hh: Tensor, direct: bool) -> Tensor:
+    """Deterministic Schatten-128 (`direct`) or Schatten-32 (`tall`) norm estimate of `Z`."""
+    def _fourth(x: Tensor, norm: Tensor) -> Tensor:
+        a = (x * (128.0 / norm)).half()
+        b = _sym_fp16_gram(a).half()
+        return _sym_fp16_gram(b)
+
+    f = hh.sqrt().clamp_min(1e-30)
+    c = _fourth(h, f)
+    g = c.norm().clamp_min(1e-30)
+    base = (f / 128.0).pow(0.25)
+    if not direct:
+        return base * g.pow(1.0 / 16.0)
+    t = _fourth(c, g).norm().clamp_min(1e-30)
+    return base * (g / 128.0).pow(1.0 / 16.0) * t.pow(1.0 / 64.0)
+
+
+def _specorth_bkw_scale(r: Tensor, h: Tensor, alpha: float, *, direct: bool) -> Tensor:
+    """SpecOrth Wolkowicz-Styan + weighted row cap + Schatten-32/128 moment scale."""
+    d = int(r.shape[0])
+    dr = r.diagonal()
+    dh = h.diagonal()
+    tr = dr.sum()
+    th = dh.sum()
+    w = dh.clamp_min(th / (64.0 * float(d))).clamp_min(1e-30).sqrt()
+    rr = r.square().sum()
+    h2 = h.square().sum(dim=1)
+    rows = h.abs() @ w
+    hh = h2.sum()
+
+    def _ws(t_val: Tensor, n2_val: Tensor) -> Tensor:
+        return t_val / float(d) + (
+            ((float(d) - 1.0) / float(d)) * (n2_val - t_val * t_val / float(d)).clamp_min(0.0)
+        ).sqrt()
+
+    ws2 = torch.minimum(
+        1.05 * _ws(tr, rr).sqrt().clamp_max(1.0),
+        1.04 * _ws(th, hh).sqrt().sqrt(),
+    )
+    cw = (rows / w).amax()
+    g_err = (math.ceil(d / 32.0) + 5.0) * (2.0 ** -24)
+    allowance = (g_err / (1.0 - g_err)) * ((1.0 + 2.0 ** -11) ** 2) * rr
+    dr_bound = (2.0 ** -11) * rr.sqrt() + float(d) * (2.0 ** -35)
+
+    def _inflate(x_val: Tensor) -> Tensor:
+        return ((x_val + allowance).sqrt() + dr_bound).sqrt()
+
+    p = _specorth_moment_scale(h, hh, direct)
+    estimate = p * (1.008 if direct else 1.15)
+    cap = torch.minimum(ws2, float(alpha) * _inflate(cw))
+    local = torch.where(dh >= th / (64.0 * float(d)), h2 / dh.clamp_min(1e-30), torch.zeros_like(dh)).amax().sqrt().sqrt()
+    scale = torch.minimum(cap, torch.maximum(estimate, max(1.055, float(alpha)) * local))
+    return scale.clamp_min(1e-12)
+
+
+def _specorth_poly_step(
+    r: Tensor,
+    step_idx: int,
+    coef: Tuple[float, float, float],
+    alpha: float,
+    *,
+    direct: bool,
+) -> Tuple[Tensor, Tensor, Tensor, Optional[Tensor]]:
+    _, b_c, c_c = coef
+    if step_idx == 0:
+        h = _sym_fp16_gram((1024.0 * r).half()) / 1_048_576.0
+        s = _specorth_bkw_scale(r, h, alpha, direct=direct)
+        r_s = r / s.square()
+        p = b_c * r_s + c_c * (h / s.pow(4))
+        return r_s, r_s.half(), p, s
+    rh = r.half()
+    p = b_c * r + c_c * _sym_fp16_gram(rh)
+    return r, rh, p, None
+
+
+def _specorth_tall_block(
+    r_in: Tensor,
+    start: int,
+    *,
+    direct: bool = False,
+) -> Tuple[Tensor, Optional[Tensor]]:
+    r = r_in
+    scale: Optional[Tensor] = None
+    end = 7 if start else 3
+    t: Optional[Tensor] = None
+    for i in range(start, end):
+        coef = SPECORTH_SC7_TF71[i]
+        a_c = coef[0]
+        r, rh, p, s = _specorth_poly_step(r, i, coef, 1.37, direct=direct)
+        if i == 0:
+            scale = s
+        ph = p.half()
+        if i == start or t is None:
+            t = p.clone()
+            t.diagonal().add_(a_c)
+        else:
+            t = a_c * t + _fp16_fp32_mm(t.half(), ph)
+        if i + 1 < end:
+            pr = _fp16_fp32_mm(ph, rh)
+            if i == 3:
+                pr = pr + _fp16_fp32_mm(ph, ((r - rh.float()) * 2048.0).half()) / 2048.0
+            w = a_c * r + pr
+            r_raw = a_c * w + _fp16_fp32_mm(w.half(), ph)
+            r = 0.5 * (r_raw + r_raw.T)
+    assert t is not None
+    return t, scale
+
+
+def specorth_polar_fp16(
+    mat: Tensor,
+    *,
+    route: str = "auto",
+    step_seed: int = 0,
+    key: int = 0x9E3779B9,
+    return_info: bool = False,
+) -> Tensor | Tuple[Tensor, Dict[str, object]]:
+    """SpecOrth-FP16 spectral-aware matrix polar factor (`SC6_45` direct / `SC7_TF71` tall).
+
+    Uses deterministic Schatten-32/128 moment scaling (avoiding the `||X||_F` weak-mode crush),
+    FP16 Tensor-Core GEMMs with FP32 accumulation on CUDA (exact FP32 CPU fallback), two-block
+    Gram-space restart on tall shapes (`5K >= 14d`), and Philox stochastic rounding at initial
+    Gram, restart, and BF16 output store.
+    """
+    if mat.dim() != 2:
+        raise ValueError(f"Expected 2D matrix, got {tuple(mat.shape)}.")
+    if mat.numel() == 0:
+        empty = torch.zeros_like(mat, dtype=torch.bfloat16)
+        return (empty, {"route": "empty", "transposed": False}) if return_info else empty
+
+    m, n = int(mat.shape[0]), int(mat.shape[1])
+    transposed = m < n
+    x_fp = (mat.detach().float().T if transposed else mat.detach().float()).contiguous()
+    k, d = int(x_fp.shape[0]), int(x_fp.shape[1])
+    mx = float(x_fp.abs().amax().item())
+    if not math.isfinite(mx):
+        raise FloatingPointError("Non-finite input in specorth_polar_fp16.")
+    if mx == 0.0:
+        zeros = torch.zeros_like(mat, dtype=torch.bfloat16)
+        return (zeros, {"route": "zero", "transposed": transposed}) if return_info else zeros
+
+    chosen = specorth_route(k, d) if route == "auto" else str(route)
+    if chosen not in ("direct", "tall"):
+        raise ValueError(f"Unknown SpecOrth route {route!r}; expected 'auto', 'direct', or 'tall'.")
+
+    z_unit = x_fp / mx
+    z_norm = float(z_unit.norm().item())
+    if not math.isfinite(z_norm) or z_norm <= 0.0:
+        zeros = torch.zeros_like(mat, dtype=torch.bfloat16)
+        return (zeros, {"route": "zero", "transposed": transposed}) if return_info else zeros
+    z = z_unit / (1.01 * z_norm)
+
+    r0 = _sym_fp16_gram(fp16_philox_stochastic_round(z, step_seed=step_seed, key=key))
+    if chosen == "direct":
+        r = r0
+        scale_val = 1.0
+        for i, coef in enumerate(SPECORTH_SC6_45):
+            if i > 0:
+                r = _sym_fp16_gram(z.half())
+            _, _, p, s = _specorth_poly_step(r, i, coef, 1.025, direct=True)
+            if i == 0 and s is not None:
+                z = z / s
+                scale_val = float(s.item())
+            z = coef[0] * z + _fp16_fp32_mm(z.half(), p.half())
+        out_bf = bf16_philox_stochastic_round(z, step_seed=step_seed + 2, key=key)
+    else:
+        t1, s = _specorth_tall_block(r0, 0, direct=False)
+        assert s is not None
+        scale_val = float(s.item())
+        z_s = z / s
+        hi = z_s.half()
+        lo = ((z_s - hi.float()) * 2048.0).half()
+        th = t1.half()
+        z_mid = _fp16_fp32_mm(hi, th) + _fp16_fp32_mm(lo, th) * (1.0 / 2048.0)
+        del hi, lo
+        z_h = fp16_philox_stochastic_round(z_mid, step_seed=step_seed + 1, key=key)
+        r_mid = _chunk_sym_fp16_gram(z_h)
+        t2, _ = _specorth_tall_block(r_mid, 3, direct=False)
+        z_out = _fp16_fp32_mm(z_h, t2.half())
+        out_bf = bf16_philox_stochastic_round(z_out, step_seed=step_seed + 2, key=key)
+
+    res = out_bf.T.contiguous() if transposed else out_bf
+    if return_info:
+        return res, {"route": chosen, "transposed": transposed, "shape_canonical": (k, d), "scale": scale_val}
+    return res
+
+
+def evaluate_polar_dual_gate(
+    q_approx: Tensor,
+    x_orig: Tensor,
+    *,
+    o2_limit: float = 0.05,
+    p2_limit: float = 0.05,
+    rank_tol: float = 1e-12,
+) -> Dict[str, object]:
+    """Evaluate SpecOrth's dual `(O_2, P_2)` gate against the FP64 thin polar factor of `x_orig`.
+
+    Computes `O_2 = ||Q^T Q - I||_2` and `P_2 = ||Q - U V^T||_2` on the canonical tall
+    orientation (`K >= d`). Handles full-rank, zero, and rank-deficient inputs cleanly.
+    """
+    if q_approx.dim() != 2 or x_orig.dim() != 2 or tuple(q_approx.shape) != tuple(x_orig.shape):
+        raise ValueError(f"Expected matching 2D matrices, got {tuple(q_approx.shape)} vs {tuple(x_orig.shape)}.")
+    if x_orig.numel() == 0:
+        return {
+            "o2": 0.0,
+            "p2": 0.0,
+            "sigma_min": 0.0,
+            "sigma_max": 0.0,
+            "cond": 0.0,
+            "effective_rank": 0,
+            "full_rank": True,
+            "finite_ok": True,
+            "passed": True,
+        }
+    q64 = q_approx.detach().cpu().to(torch.float64)
+    x64 = x_orig.detach().cpu().to(torch.float64)
+    if not bool(torch.isfinite(q64).all().item()) or not bool(torch.isfinite(x64).all().item()):
+        return {
+            "o2": float("inf"),
+            "p2": float("inf"),
+            "sigma_min": 0.0,
+            "sigma_max": float("inf"),
+            "cond": float("inf"),
+            "effective_rank": 0,
+            "full_rank": False,
+            "finite_ok": False,
+            "passed": False,
+        }
+    if int(x64.shape[0]) < int(x64.shape[1]):
+        q64 = q64.T.contiguous()
+        x64 = x64.T.contiguous()
+    d = int(x64.shape[1])
+    u, s, vh = torch.linalg.svd(x64, full_matrices=False)
+    s_max = float(s[0].item()) if s.numel() > 0 else 0.0
+    s_min = float(s[-1].item()) if s.numel() > 0 else 0.0
+    eff_rank = int((s > max(float(rank_tol), float(rank_tol) * s_max)).sum().item()) if s.numel() > 0 else 0
+    full_rank = eff_rank == d and s_max > 0.0
+    cond = (s_max / s_min) if (s_min > 0.0 and s_max > 0.0) else float("inf")
+    eye = torch.eye(d, dtype=torch.float64)
+    o2 = float(torch.linalg.matrix_norm(q64.T @ q64 - eye, ord=2).item())
+    if eff_rank > 0:
+        polar_ref = u[:, :eff_rank] @ vh[:eff_rank, :]
+    else:
+        polar_ref = torch.zeros_like(x64)
+    p2 = float(torch.linalg.matrix_norm(q64 - polar_ref, ord=2).item())
+    finite_ok = math.isfinite(o2) and math.isfinite(p2)
+    passed = finite_ok and (o2 <= float(o2_limit)) and (p2 <= float(p2_limit))
+    return {
+        "o2": o2,
+        "p2": p2,
+        "sigma_min": s_min,
+        "sigma_max": s_max,
+        "cond": cond,
+        "effective_rank": eff_rank,
+        "full_rank": full_rank,
+        "finite_ok": finite_ok,
+        "passed": passed,
+    }
+
+
+def orthogonalize_plasticity_update(
+    mat: Tensor,
+    *,
+    mode: str = "auto",
+    noise_std: Optional[float] = None,
+    step_seed: int = 0,
+    key: int = 0x9E3779B9,
+) -> Tuple[Tensor, str]:
+    """Route plasticity orthogonalization by noise regime and matrix shape.
+
+    - `"mp_soft"` (or `"auto"` with `noise_std > 0`): `mp_soft_polar_bf16` (attenuates MP noise bulk).
+    - `"specorth"` (or `"auto"` when `max(m, n) >= 256` or `5 * max(m, n) >= 14 * min(m, n)`):
+      `specorth_polar_fp16` (`SC6_45` / `SC7_TF71`, orientation-safe up to `kappa <= 1000`).
+    - `"polar_express_ozaki"` (or `"auto"` for small near-square matrices): `polar_express_ozaki_bf16`.
+    """
+    if mat.dim() != 2:
+        raise ValueError(f"Expected 2D matrix, got {tuple(mat.shape)}.")
+    m, n = int(mat.shape[0]), int(mat.shape[1])
+    hi, lo = max(m, n), min(m, n)
+    chosen = str(mode)
+    if chosen == "auto":
+        if noise_std is not None and float(noise_std) > 0.0:
+            chosen = "mp_soft"
+        elif lo > 0 and (hi >= 256 or 5 * hi >= 14 * lo):
+            chosen = "specorth"
+        else:
+            chosen = "polar_express_ozaki"
+    if chosen == "mp_soft":
+        ns = 0.0 if noise_std is None else float(noise_std)
+        return mp_soft_polar_bf16(mat, noise_std=ns), chosen
+    if chosen == "specorth":
+        return specorth_polar_fp16(mat, step_seed=step_seed, key=key), chosen  # type: ignore[return-value]
+    if chosen == "polar_express_ozaki":
+        return polar_express_ozaki_bf16(mat), chosen
+    raise ValueError(
+        f"Unknown orthogonalization mode {mode!r}; expected 'auto', 'mp_soft', 'specorth', or 'polar_express_ozaki'."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -730,6 +1094,31 @@ class LocalPredictiveCodingDictionary:
             "err_before": err_before,
             "err_after": err_after,
             "sparsity": float((z == 0).float().mean().item()),
+        }
+
+    def orthogonalize_atoms(
+        self,
+        *,
+        mode: str = "specorth",
+        step_seed: int = 0,
+    ) -> Dict[str, object]:
+        """Whiten dictionary atoms via `orthogonalize_plasticity_update` and re-normalize columns."""
+        atoms_before = self.atoms.detach().clone()
+        q_bf, chosen = orthogonalize_plasticity_update(atoms_before, mode=mode, step_seed=step_seed)
+        q_f = q_bf.float().to(atoms_before.device)
+        if not bool(torch.isfinite(q_f).all().item()):
+            raise FloatingPointError("Non-finite dictionary atoms produced by orthogonalize_atoms.")
+        gate = evaluate_polar_dual_gate(q_f, atoms_before)
+        col_norms = q_f.norm(dim=0, keepdim=True).clamp_min(1e-6)
+        self.atoms = q_f / col_norms
+        self._cached_lipschitz = None
+        gram_off = (self.atoms.T @ self.atoms) - torch.eye(self.n_atoms, dtype=torch.float32)
+        gram_b = (atoms_before.T @ atoms_before) - torch.eye(self.n_atoms, dtype=torch.float32)
+        return {
+            "mode": chosen,
+            "coherence_before": float(gram_b.abs().amax().item()) if gram_b.numel() > 0 else 0.0,
+            "coherence_after": float(gram_off.abs().amax().item()) if gram_off.numel() > 0 else 0.0,
+            "dual_gate": gate,
         }
 
 

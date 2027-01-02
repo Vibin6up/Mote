@@ -281,6 +281,26 @@ def philox_2x32_uniform(
 _BF16_MAX: float = 3.38953139e38
 
 
+def _sr_philox_uniform(
+    shape: Tuple[int, ...] | torch.Size,
+    *,
+    device: torch.device,
+    step_seed: int,
+    key: int,
+) -> Tensor:
+    """Stateless deterministic uniform `[0, 1)` stream for stochastic rounding.
+
+    Uses PyTorch's native fused CUDA Philox4x32-10 kernel on GPU (avoiding Python-loop
+    launch overhead on large matrices) and `philox_2x32_uniform` on CPU.
+    """
+    if device.type == "cuda":
+        seed64 = (((int(key) & 0xFFFFFFFF) << 32) | (int(step_seed) & 0xFFFFFFFF)) & 0x7FFFFFFFFFFFFFFF
+        gen = torch.Generator(device=device)
+        gen.manual_seed(seed64)
+        return torch.rand(shape, dtype=torch.float32, device=device, generator=gen)
+    return philox_2x32_uniform(shape, device=device, step_seed=step_seed, key=key)
+
+
 def bf16_philox_stochastic_round(
     x_fp32: Tensor,
     *,
@@ -306,9 +326,42 @@ def bf16_philox_stochastic_round(
     span = b_hi - b_lo
     safe_span = torch.where(span > 0.0, span, torch.ones_like(span))
     prob_hi = torch.where(span > 0.0, ((x - b_lo) / safe_span).clamp(0.0, 1.0), torch.zeros_like(x))
-    u = philox_2x32_uniform(x.shape, device=x.device, step_seed=step_seed, key=key)
+    u = _sr_philox_uniform(x.shape, device=x.device, step_seed=step_seed, key=key)
     out = torch.where(u < prob_hi, b_hi_bf, b_lo_bf)
     return torch.where(is_fin, out, x_raw.to(torch.bfloat16))
+
+
+_FP16_MAX: float = 65_504.0
+
+
+def fp16_philox_stochastic_round(
+    x_fp32: Tensor,
+    *,
+    step_seed: int = 0,
+    key: int = 0x9E3779B9,
+) -> Tensor:
+    """Unbiased Philox stochastic rounding from FP32 to FP16 using exact `nextafter` bracketing.
+
+    Preserves exact expectation `E[SR(x)] == x` across positive, negative, zero, subnormal,
+    and power-of-two exponent boundaries while keeping finite inputs strictly finite.
+    """
+    x_raw = x_fp32.float()
+    is_fin = torch.isfinite(x_raw)
+    x = torch.clamp(x_raw, min=-_FP16_MAX, max=_FP16_MAX)
+    h_near = x.to(torch.float16)
+    h_near_f = h_near.float()
+    neg_inf_h = torch.full_like(h_near, float("-inf"))
+    pos_inf_h = torch.full_like(h_near, float("inf"))
+    h_lo_h = torch.where(h_near_f > x, torch.nextafter(h_near, neg_inf_h), h_near)
+    h_hi_h = torch.where(h_near_f < x, torch.nextafter(h_near, pos_inf_h), h_near)
+    h_lo = h_lo_h.float()
+    h_hi = h_hi_h.float()
+    span = h_hi - h_lo
+    safe_span = torch.where(span > 0.0, span, torch.ones_like(span))
+    prob_hi = torch.where(span > 0.0, ((x - h_lo) / safe_span).clamp(0.0, 1.0), torch.zeros_like(x))
+    u = _sr_philox_uniform(x.shape, device=x.device, step_seed=step_seed, key=key)
+    out = torch.where(u < prob_hi, h_hi_h, h_lo_h)
+    return torch.where(is_fin, out, x_raw.to(torch.float16))
 
 
 def bf16_stochastic_add_(
