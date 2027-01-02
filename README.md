@@ -8,37 +8,44 @@
 
 Special thanks to **[@cirnosad](https://x.com/cirnosad)** (*Korobochka*) on X for *SpinorFlow*, *Relativistic Soliton Mechanics* (2025), *Quantum Mechanics from the Schwinger Limit* (2025), and dropping the breadcrumbs that started this trail — and to **Νίκος Μπούκας ([@MpoukasNikos](https://x.com/MpoukasNikos))** for key breadcrumbs guiding `QCPF`, [`Holofield`](https://github.com/Vibin6up/Holofield), and `Mote` *(strictly clean-room mathematical literature & breadcrumb attribution; zero external source code, PTX, weights, or prose copied)*.
 
-## 5-Rung Whole-Brain Substrate Scaling (`v1.0.0` / `QCPF v2.0.0`)
+## 5-Rung Whole-Brain Substrate Scaling (Arithmetic Memory Projections vs. Tested Host Budgets)
+
+*Note: Rungs 1–5 below are **arithmetic memory-layout projections** from exact per-tile byte sizes (`4,096 B` active / `768 B` or `1,536 B` quiescent / `0.75 B` or `2 B` cerebellar cell). Empirically tested single-node allocations in automated CI/pre-launch audits cover up to `1,048,579` cerebellar cells (`6-bit`), `256–384` hot GPU Motes in `RTX 3090` `10,000`-tick burns, and synthetic `2 MiB` cold slab paging; full `69.03B` / `86.11B` live hardware runs remain to be proven experimentally in upcoming research and Gate 5 soak tests.*
 
 | Rung | Scale Target | Warm Mode | RAM Required | Fit & Readiness |
 | :---: | :--- | :--- | :---: | :--- |
-| **1** | **`2.20B`** (Raven/Parrot) | `100%` VRAM (`16 B/n`) | `0 B` DDR (`32.78 GiB` VRAM) | Fits `2× RTX 3090` (`41 GiB`) live |
-| **2** | **`6.38B`** (Full Macaque) | `v2_full_nf4_86b` / `v3_genomic_ternary` | `20.28 GiB` / `10.14 GiB` | Live on `2×64 GiB + 2×3090` |
-| **3** | **`19.08B`** (Human `17.08B` + `2.0B` cb) | `v2_full_nf4_86b` / `v3_genomic_ternary` | `81.47 GiB` / `41.44 GiB` | Live on `2×64 GiB + 2×3090` |
-| **4** | **`86.11B`** (Whole Human Brain) | **`v3_genomic_ternary` + `6-bit` cb** | **`88.25 GiB`** | **Fits `2×64 GiB + 2×3090` (`~109 GiB` avail, `0` swap!)** |
-| **5** | **`86.11B`** (Full-`NF4` Cortex + `0.75 B` cb) | **`v2_full_nf4_86b` (auto `>= 160 GiB`)** | **`128.30 GiB`** | **Auto-ready for `192 GiB` (`128+64`); solo PC `86.11B` (`1× 3090`, `15.705B` warm) = `92.10 GiB <= 93 GiB` (`20 GiB` free on `128 GiB`)** |
+| **1** | **`2.20B`** (Raven/Parrot) | `100%` VRAM (`16 B/n`) | `0 B` DDR (`32.78 GiB` VRAM) | Projected raw payload for `2× RTX 3090` (`41 GiB`) |
+| **2** | **`6.38B`** (Full Macaque) | `v2_full_nf4_86b` / `v3_genomic_ternary` | `20.28 GiB` / `10.14 GiB` | Projected raw payload (`2×64 GiB + 2×3090`) |
+| **3** | **`19.08B`** (Human `17.08B` + `2.0B` cb) | `v2_full_nf4_86b` / `v3_genomic_ternary` | `81.47 GiB` / `41.44 GiB` | Projected raw payload (`2×64 GiB + 2×3090`) |
+| **4** | **`86.11B`** (Whole Human Brain) | **`v3_genomic_ternary` + `6-bit` cb** | **`88.25 GiB`** | Projected raw payload (`2×64 GiB + 2×3090`; unverified live) |
+| **5** | **`86.11B`** (Full-`NF4` Cortex + `0.75 B` cb) | **`v2_full_nf4_86b` (auto `>= 160 GiB`)** | **`128.30 GiB`** | Projected raw payload (`128+64 GiB`; solo `1×3090` `92.10 GiB`; unverified live) |
 
 > **Why `Tori` — Toroidal Omega Resonant Intelligence?**
 > - **$\Omega(\cdot)$ (Big-Omega):** Minimal asymptotic arithmetic tensor complexity per step (zero-SFU quaternion/Cayley FMA floor).
 > - **$\Omega$ (Probability sample space):** Stage-II sub-unit `QCPF` quaternion possibility states ($\Phi = \|\Psi\|^2 \in [0.04, 0.96]$) holding competing hypotheses open prior to collapse and cross-hemisphere verification.
 > - **$\omega$ (First infinite ordinal & carrier frequency):** Unbounded developmental epochs through horizontal gyrencephalic `k -> 2k` mitotic microcolumn budding paired with intrinsic Clifford-torus frequencies $\omega_i$.
 
-## Two-Phase Hardware & Brain-Scale Plan (`NF4` Rich `32 B/n` & Quiescent `10 B/n`)
+## Home Hardware Setup (Why We Dropped the Server Rack)
 
-| Phase | Hardware Configuration | Live Memory | Rich `32 B/n` | Quiescent `10 B/n` | Brain Scope | Status |
-| :--- | :--- | :---: | :---: | :---: | :--- | :---: |
-| **Phase 1 (PoC)** | **2 PCs hooked up today:** `9950X` (`64 GB` DDR5 / `58 GiB` OS, `1× 3090`, `2 TB` NVMe) + `1950X` (`64 GB` DDR4, `1× 3090`, `2 TB` NVMe) + SSDs | **`170 GiB`** (+ `4 TB` NVMe) | **`~5.0B` live** (`17.08B` `< 14%` NVMe) | **`~17.16B` live** | **Full `16.34B` cortex + `0.69B` subcortex + `50M` motor seed (`Mic` + `Speaker` + `Camera`)** | **Complete (`v0.9.0`)** |
-| **Phase 2A** | **`+3rd 3090` + `3× C6300 / 12× C6320p`** (`30` DIMMs: `3×4 + 9×2`) | **`1,346 GiB`** | `~40B – 43B` | `~135B` | Full brain + super-cortical lobes | After Gate `M-05` |
-| **Phase 2B** | Rack expansion (`36` DIMMs: `6×4 + 6×2` `2/4/2/4` alternation) | `1,538 GiB` | `~48B – 51B` | `~155B` | Expanded robotics/association | Optional upgrade |
-| **Phase 2C** | Rack expansion (`48` DIMMs: `12×4` uniform) | `1,922 GiB` | `~60B – 64B` | `~194B` | Multi-domain cluster | Optional upgrade |
-| **Phase 2D** | Rack expansion (`72` DIMMs: `12×6` full 6-channel) | **`2,690 GiB`** | **`~84.8B – 90.3B`** | **`~271.5B`** | **Whole human brain (`86.06B`) & "more than full"** | Full target |
+When we started `Mote`, our early `32 B/n` rich / `10 B/n` quiescent estimates projected we would need **~72 sticks of server RAM across 3 servers (`12×` Dell PowerEdge `C6320p` sleds, `~2,690 GiB` total) plus a 3rd `RTX 3090` running in a rack** to hold an `86.11B` whole-brain substrate.
 
-*Note: Dell PowerEdge C6320p dual-IMC rules (`A1,B1,C1` and `D1,E1,F1`) allow strictly **`{1, 2, 4, 6}`** DIMMs per sled (`3` and `5` fail POST). See [HARDWARE_CLUSTER_SPEC.md](docs/HARDWARE_CLUSTER_SPEC.md) for exact slot maps and `5 Gbps` dual-socket QoS rules.*
+Because of recent mathematical and representation advances we completed and formally checked in Lean 4 (`MoteInvariants` / `QCPF`), we now believe the full substrate will fit on our **existing 2-PC home setup** with no server rack required:
+
+1. **`v3_genomic_ternary` (`768 B` quiescent = `3.0 B/n`, `2,730` Motes/`2 MiB`) & `v2_full_nf4_86b` (`1,536 B` = `6.0 B/n`, `1,365` Motes/`2 MiB`):** Zero-byte procedural/genomic priors and compact post-FP32 / balanced-ternary tiles replaced our early `10–32 B/n` storage budget.
+2. **Procedural `69.03B` Marr–Albus 4-claw cerebellum (`0 B` mossy weights + `0.75 B/cell` 6-bit 2-sparse ternary = `48.22 GiB`):** Eliminated dense mossy-fiber weight tables.
+3. **Pinned `818 KiB` Tier-0 L2 control plane + `2 MiB` flat-slab paging over direct `5 Gbps` LAN:** Keeps active working microcolumns resident on the two `RTX 3090` GPUs while parking quiescent tissue in desktop DDR RAM and NVMe.
+
+Together, these cut the projected `86.11B` payload from `~2,690 GiB` down to **`88.25 GiB`** (`v3_genomic_ternary` + `6-bit` cerebellum) or **`128.30 GiB`** (full-`NF4` cortex on `192 GiB` desktop RAM). **These are currently exact arithmetic memory-layout projections — proving them end-to-end on real hardware is an active goal of our upcoming research and dual-PC Gate 5 soak tests.**
+
+| Configuration | Hardware | Total Live Memory | Target Scope | Status |
+| :--- | :--- | :---: | :--- | :--- |
+| **Current 2-PC Home Setup** | `PC #1` (`Ryzen 9 9950X`, `64 GB` DDR5, `1× RTX 3090`, `2 TB` NVMe) + `PC #2` (`HermesPC` `1950X`, `64 GB` DDR4, `1× RTX 3090`, `2 TB` NVMe) over direct `10.10.10.0/30` `5 Gbps` link | **`128 GiB` DDR + `48 GiB` VRAM** (+ `4 TB` NVMe) | Targets **Rungs 1–4** (projected `88.25 GiB` `86.11B` ternary substrate; `Mic` + `Speaker` + `Camera`) | Active PoC (full `86.11B` live run pending Gate 5 proof) |
+| **Optional Desktop RAM Upgrade** | Same 2 PCs with `128 + 64 GiB` DDR (zero rack) | **`192 GiB` DDR + `48 GiB` VRAM** (+ `4 TB` NVMe) | Unlocks projected **Rung 5** full-`NF4` cortex (`128.30 GiB`) or solo-PC `86.11B` (`92.10 GiB` on `128 GiB` + `1× 3090`) | Optional (no server rack) |
 
 ## Day-1 Documentation & Structure
 
 - [MISSION.md](MISSION.md) — Founding mission, threefold `Ω / ω` definition, household ownership, and grounded scientific non-claims.
-- [docs/HARDWARE_CLUSTER_SPEC.md](docs/HARDWARE_CLUSTER_SPEC.md) — Phase 1 live 2-PC PoC spec, Phase 2 `3rd 3090 + 12× C6320p` rack expansion, C6320p dual-IMC slot maps, and `5 Gbps` QoS protocol.
+- [docs/HARDWARE_CLUSTER_SPEC.md](docs/HARDWARE_CLUSTER_SPEC.md) — Active `2`-PC `5 Gbps` dual-socket QoS protocol plus archived historical notes from the superseded early `C6320p` rack expansion plan.
 - [docs/PHASE1_LIVE_HARDWARE_AUDIT.md](docs/PHASE1_LIVE_HARDWARE_AUDIT.md) — Exact read-only hardware audit of PC #1 (`9950X`, dual `RTL8126` `5GbE`) & PC #2 (`HermesPC` `1950X`), direct `10.10.10.0/30` link, and incoming `5GbE` card upgrade notes.
 - [docs/TORI_BRAIN_BLUEPRINT.md](docs/TORI_BRAIN_BLUEPRINT.md) — Complete Phase-1 full-brain blueprint (`64` areas, `34,816 B` white-matter delay bus, 3-scope plasticity, Kelly–Lochbaum vocal tract, flat slab pager, and Sprints `B1–B5`).
 - [ARCHITECTURE_MASTER_PLAN.md](ARCHITECTURE_MASTER_PLAN.md) — `256`-spinor `Mote` tile anatomy, 5-tier hierarchy, gyrencephalic budding/ATP homeostasis, and two-phase roadmap (`M0`–`M6`).
